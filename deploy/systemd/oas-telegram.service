@@ -1,5 +1,5 @@
 [Unit]
-Description=OAS Telegram Bot
+Description=OAS v2.0 Owner Telegram Bot
 After=network.target
 Wants=network.target
 
@@ -8,15 +8,13 @@ Type=simple
 User=hermes
 Group=hermes
 WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
-Environment=PYTHONPATH=/home/hermes/toolbox24-ops/outreach-agent-os/src
 EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
-ExecStart=/home/hermes/.local/bin/uv run python -m oas.telegram_bot
+ExecStart=/home/hermes/.local/bin/uv run oas telegram
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:/home/hermes/toolbox24-ops/logs/telegram.log
 StandardError=append:/home/hermes/toolbox24-ops/logs/telegram.log
 
-# Security
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

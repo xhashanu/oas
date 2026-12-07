@@ -1,0 +1,694 @@
+"""Async Google Workspace Gmail API transport, token vault lock, and RFC 8058/3464 MIME helpers."""
+
+from __future__ import annotations
+
+import base64
+import email.parser
+import email.policy
+import json
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import formatdate, parseaddr, parsedate_to_datetime
+from typing import Any
+
+import httpx
+import jwt
+
+from oas.config import Settings, validate_display_name
+from oas.db.models import utcnow
+from oas.db.uow import UoWFactory
+from oas.domain.enums import (
+    CALENDAR_READONLY_SCOPE,
+    DRIVE_READONLY_SCOPE,
+    GMAIL_READONLY_SCOPE,
+    SHEETS_READONLY_SCOPE,
+    AccountAuthType,
+    AccountStatus,
+)
+from oas.domain.errors import ExternalRateLimitError, PolicyDeniedError, WorkspaceAuthError
+from oas.domain.guardrails import GuardrailPolicyEngine
+from oas.domain.models import PolicyContext, RuntimeConfig
+from oas.infra.redis_client import EventBusClient
+from oas.infra.vault import VaultCrypto
+from oas.observability import get_logger
+
+logger = get_logger(__name__)
+
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
+SHEETS_API_BASE = "https://sheets.googleapis.com/v4"
+
+_HEADER_INJECTION_RE = re.compile(r"[\r\n]")
+_DSN_STATUS_RE = re.compile(r"(?:^|\n)\s*Status:\s*([0-9]+\.[0-9]+\.[0-9]+)", re.IGNORECASE)
+_DSN_ACTION_RE = re.compile(r"(?:^|\n)\s*Action:\s*([a-zA-Z_-]+)", re.IGNORECASE)
+_DSN_FINAL_RECIP_RE = re.compile(
+    r"(?:^|\n)\s*Final-Recipient:\s*[^;]*;\s*([^\r\n]+)", re.IGNORECASE
+)
+_DSN_DIAG_RE = re.compile(
+    r"(?:^|\n)\s*Diagnostic-Code:\s*([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)", re.IGNORECASE
+)
+_DSN_ORIG_MSGID_RE = re.compile(
+    r"(?:^|\n)\s*(?:Original-Message-ID|Message-ID):\s*(<[^>\r\n]+>)", re.IGNORECASE
+)
+
+
+def _sanitize_header_value(value: str, field_name: str) -> str:
+    if _HEADER_INJECTION_RE.search(value):
+        raise ValueError(f"Header '{field_name}' must not contain CR or LF characters")
+    return value.strip()
+
+
+def build_rfc8058_mime_raw(
+    *,
+    from_name: str,
+    from_email: str,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str | None,
+    message_id: str,
+    unsubscribe_url: str,
+    unsubscribe_email: str,
+    in_reply_to: str | None = None,
+    references: str | None = None,
+) -> str:
+    """Construct strict RFC 5322 + RFC 8058 base64url raw Gmail payload."""
+    clean_from_name = validate_display_name(from_name)
+    clean_from_email = _sanitize_header_value(from_email, "From")
+    clean_to_email = _sanitize_header_value(to_email, "To")
+    clean_subject = _sanitize_header_value(subject, "Subject")
+    clean_msgid = _sanitize_header_value(message_id, "Message-ID")
+    clean_unsub_url = _sanitize_header_value(unsubscribe_url, "List-Unsubscribe")
+    clean_unsub_email = _sanitize_header_value(unsubscribe_email, "List-Unsubscribe")
+
+    msg: Message
+    if body_html:
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(body_text, "plain", "utf-8"))
+        alt.attach(MIMEText(body_html, "html", "utf-8"))
+        msg = alt
+    else:
+        msg = MIMEText(body_text, "plain", "utf-8")
+
+    msg["From"] = f"{clean_from_name} <{clean_from_email}>"
+    msg["To"] = clean_to_email
+    msg["Subject"] = clean_subject
+    msg["Date"] = formatdate(usegmt=True)
+    msg["Message-ID"] = clean_msgid
+    if in_reply_to:
+        msg["In-Reply-To"] = _sanitize_header_value(in_reply_to, "In-Reply-To")
+    if references:
+        msg["References"] = _sanitize_header_value(references, "References")
+
+    # RFC 8058 requires HTTPS URI first and matching List-Unsubscribe-Post header
+    msg["List-Unsubscribe"] = (
+        f"<{clean_unsub_url}>, <mailto:{clean_unsub_email}?subject=unsubscribe>"
+    )
+    msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+def strip_quoted_reply(text: str) -> str:
+    """Strip standard email quote markers to keep reply content concise."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(">"):
+            continue
+        if re.match(r"^On .+ wrote:$", stripped):
+            break
+        if stripped.startswith("-----Original Message-----"):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _extract_plain_body(msg: Message) -> str:
+    if msg.is_multipart():
+        parts: list[str] = []
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition") or "")
+            if ctype == "text/plain" and "attachment" not in disp.lower():
+                payload = part.get_payload(decode=True)
+                if isinstance(payload, bytes):
+                    charset = part.get_content_charset() or "utf-8"
+                    parts.append(payload.decode(charset, errors="replace"))
+        if parts:
+            return "\n".join(parts)
+        return ""
+    payload = msg.get_payload(decode=True)
+    if isinstance(payload, bytes):
+        charset = msg.get_content_charset() or "utf-8"
+        return payload.decode(charset, errors="replace")
+    return str(msg.get_payload() or "")
+
+
+def parse_dsn_bounce(msg: Message) -> dict[str, Any] | None:
+    """Parse RFC 3464 multipart/report delivery-status bounce information if present."""
+    is_report = msg.get_content_type() == "multipart/report"
+    dsn_text = ""
+    orig_headers_text = ""
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype == "message/delivery-status":
+            raw = part.get_payload(decode=True)
+            if isinstance(raw, bytes):
+                dsn_text += raw.decode("utf-8", errors="replace")
+            else:
+                dsn_text += "\n".join(str(p) for p in part.get_payload() or [])
+        elif ctype in {"message/rfc822", "text/rfc822-headers"}:
+            raw = part.get_payload(decode=True)
+            if isinstance(raw, bytes):
+                orig_headers_text += raw.decode("utf-8", errors="replace")
+            else:
+                orig_headers_text += str(part.get_payload() or "")
+
+    if not dsn_text and not is_report:
+        return None
+    if not dsn_text:
+        dsn_text = _extract_plain_body(msg)
+
+    status_match = _DSN_STATUS_RE.search(dsn_text)
+    action_match = _DSN_ACTION_RE.search(dsn_text)
+    recip_match = _DSN_FINAL_RECIP_RE.search(dsn_text)
+    diag_match = _DSN_DIAG_RE.search(dsn_text)
+    orig_msgid_match = _DSN_ORIG_MSGID_RE.search(dsn_text) or _DSN_ORIG_MSGID_RE.search(
+        orig_headers_text
+    )
+
+    if not status_match and not action_match:
+        return None
+
+    smtp_status = status_match.group(1) if status_match else ""
+    action = (action_match.group(1) if action_match else "failed").lower()
+    if smtp_status.startswith("5") or action == "failed" and not smtp_status.startswith("4"):
+        bounce_type = "hard"
+    else:
+        bounce_type = "soft"
+
+    return {
+        "bounce_type": bounce_type,
+        "smtp_status": smtp_status,
+        "final_recipient": recip_match.group(1).strip().lower() if recip_match else None,
+        "diagnostic": (diag_match.group(1).strip() if diag_match else smtp_status or "delivery failed"),
+        "original_message_id": orig_msgid_match.group(1).strip() if orig_msgid_match else None,
+    }
+
+
+def parse_gmail_raw_message(raw_b64url: str, *, gmail_id: str, thread_id: str | None) -> dict[str, Any]:
+    """Decode base64url raw RFC 5322 message from Gmail API into structured fields + DSN data."""
+    padded = raw_b64url + "=" * (-len(raw_b64url) % 4)
+    raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+
+    from_addr = parseaddr(str(msg.get("From", "")))[1].strip().lower()
+    date_header = msg.get("Date")
+    received_at = utcnow()
+    if date_header:
+        try:
+            dt = parsedate_to_datetime(str(date_header))
+            received_at = dt.astimezone(UTC).replace(tzinfo=None)
+        except (ValueError, TypeError):
+            pass
+
+    dsn = parse_dsn_bounce(msg)
+    body_text = strip_quoted_reply(_extract_plain_body(msg))
+    if not body_text and dsn:
+        body_text = str(dsn.get("diagnostic") or "")
+
+    return {
+        "gmail_message_id": gmail_id,
+        "gmail_thread_id": thread_id,
+        "message_id": str(msg.get("Message-ID") or f"<gmail-{gmail_id}@gmail.local>").strip(),
+        "in_reply_to": str(msg.get("In-Reply-To")).strip() if msg.get("In-Reply-To") else None,
+        "references_header": str(msg.get("References")).strip() if msg.get("References") else None,
+        "from_email": from_addr,
+        "subject": str(msg.get("Subject") or ""),
+        "body_text": body_text,
+        "auto_submitted": str(msg.get("Auto-Submitted") or "").lower(),
+        "x_autoreply": str(msg.get("X-Autoreply") or msg.get("X-Auto-Response-Suppress") or "").lower(),
+        "received_at": received_at,
+        "dsn": dsn,
+    }
+
+
+class WorkspaceApiClient:
+    """Async Google Workspace API client with cross-process locked token refresh."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        uow_factory: UoWFactory,
+        vault: VaultCrypto,
+        bus: EventBusClient,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._settings = settings
+        self._uow_factory = uow_factory
+        self._vault = vault
+        self._bus = bus
+        self._external_http = http_client
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._external_http is not None:
+            return self._external_http
+        return httpx.AsyncClient(timeout=20.0)
+
+    async def _ensure_access_token(
+        self, account_id: int, *, force_refresh: bool = False
+    ) -> tuple[str, dict[str, Any]]:
+        """Obtain a valid access token with cross-process Redis/asyncio lock and double-check."""
+        async with self._uow_factory() as uow:
+            acct = await uow.workspaces.get_by_id(account_id)
+            if acct is None:
+                raise WorkspaceAuthError(f"Workspace account #{account_id} not found")
+            acct_dict = {col.name: getattr(acct, col.name) for col in acct.__table__.columns}
+
+        creds = self._vault.decrypt_json(acct_dict["encrypted_creds"])
+        margin = utcnow() + timedelta(seconds=60)
+        expires_at: datetime | None = acct_dict["token_expires_at"]
+        if (
+            not force_refresh
+            and creds.get("access_token")
+            and expires_at is not None
+            and expires_at > margin
+        ):
+            return str(creds["access_token"]), acct_dict
+
+        async with self._bus.distributed_lock(f"oas:lock:token:{account_id}", ttl_seconds=15):
+            # Double-check after acquiring lock in case another process already refreshed
+            async with self._uow_factory() as uow:
+                acct = await uow.workspaces.get_by_id(account_id)
+                if acct is None:
+                    raise WorkspaceAuthError(f"Workspace account #{account_id} not found")
+                acct_dict = {col.name: getattr(acct, col.name) for col in acct.__table__.columns}
+
+            creds = self._vault.decrypt_json(acct_dict["encrypted_creds"])
+            expires_at = acct_dict["token_expires_at"]
+            if (
+                not force_refresh
+                and creds.get("access_token")
+                and expires_at is not None
+                and expires_at > utcnow() + timedelta(seconds=60)
+            ):
+                return str(creds["access_token"]), acct_dict
+
+            refreshed_creds, new_expiry = await self._refresh_google_token(acct_dict, creds)
+            encrypted = self._vault.encrypt_json(refreshed_creds)
+            async with self._uow_factory() as uow:
+                updated = await uow.workspaces.update_fields(
+                    account_id,
+                    encrypted_creds=encrypted,
+                    token_expires_at=new_expiry,
+                    status=AccountStatus.ACTIVE.value,
+                )
+                if updated is not None:
+                    acct_dict = {
+                        col.name: getattr(updated, col.name) for col in updated.__table__.columns
+                    }
+            return str(refreshed_creds["access_token"]), acct_dict
+
+    async def _refresh_google_token(
+        self, acct: dict[str, Any], creds: dict[str, Any]
+    ) -> tuple[dict[str, Any], datetime]:
+        auth_type = acct["auth_type"]
+        if auth_type == AccountAuthType.OAUTH2_INTERNAL.value:
+            refresh_token = creds.get("refresh_token")
+            client_id = creds.get("client_id") or self._settings.google_oauth_client_id
+            client_secret = creds.get("client_secret") or (
+                self._settings.google_oauth_client_secret.get_secret_value()
+                if self._settings.google_oauth_client_secret
+                else None
+            )
+            if not refresh_token or not client_id or not client_secret:
+                await self._mark_needs_reauth(
+                    int(acct["id"]), acct["label"], "Missing OAuth refresh_token or client credentials"
+                )
+                raise WorkspaceAuthError("Missing OAuth refresh_token or client credentials")
+
+            payload = {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }
+        elif auth_type == AccountAuthType.SERVICE_ACCOUNT_DWD.value:
+            scopes = json.loads(acct["scopes_json"])
+            now_ts = int(time.time())
+            assertion = jwt.encode(
+                {
+                    "iss": creds["client_email"],
+                    "sub": acct["email_address"],
+                    "scope": " ".join(scopes),
+                    "aud": GOOGLE_TOKEN_URL,
+                    "iat": now_ts,
+                    "exp": now_ts + 3600,
+                },
+                creds["private_key"],
+                algorithm="RS256",
+            )
+            payload = {
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            }
+        else:
+            raise WorkspaceAuthError(f"Unsupported auth_type '{auth_type}'")
+
+        client = self._client()
+        close_after = self._external_http is None
+        try:
+            resp = await client.post(GOOGLE_TOKEN_URL, data=payload)
+        finally:
+            if close_after:
+                await client.aclose()
+
+        if resp.status_code in (400, 401):
+            detail = resp.text
+            if "invalid_grant" in detail or resp.status_code == 401:
+                await self._mark_needs_reauth(int(acct["id"]), acct["label"], detail[:300])
+            raise WorkspaceAuthError(f"Google token refresh rejected ({resp.status_code}): {detail[:300]}")
+        resp.raise_for_status()
+
+        token_data = resp.json()
+        expires_in = int(token_data.get("expires_in", 3600))
+        new_expiry = utcnow() + timedelta(seconds=expires_in)
+        merged = {
+            **creds,
+            "access_token": token_data["access_token"],
+            # Preserve existing refresh_token if Google omits it on refresh
+            "refresh_token": token_data.get("refresh_token") or creds.get("refresh_token"),
+        }
+        return merged, new_expiry
+
+    async def _mark_needs_reauth(self, account_id: int, label: str, reason: str) -> None:
+        async with self._uow_factory() as uow:
+            await uow.workspaces.update_fields(account_id, status=AccountStatus.NEEDS_REAUTH.value)
+            await uow.outbox.emit(
+                "workspace.needs_reauth",
+                {"workspace_account_id": account_id, "label": label, "reason": reason},
+            )
+            await uow.outbox.emit(
+                "telegram.alert",
+                {
+                    "severity": "critical",
+                    "title": f"Workspace '{label}' Needs Re-auth",
+                    "details": reason,
+                },
+            )
+
+    async def _request(
+        self,
+        account_id: int,
+        method: str,
+        url: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        token, acct = await self._ensure_access_token(account_id)
+        client = self._client()
+        close_after = self._external_http is None
+        try:
+            resp = await client.request(
+                method,
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                json=json_body,
+                params=params,
+            )
+            if resp.status_code == 401:
+                token, acct = await self._ensure_access_token(account_id, force_refresh=True)
+                resp = await client.request(
+                    method,
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    json=json_body,
+                    params=params,
+                )
+        finally:
+            if close_after:
+                await client.aclose()
+
+        if resp.status_code == 429 or (
+            resp.status_code == 403
+            and any(
+                k in resp.text
+                for k in ("rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded")
+            )
+        ):
+            async with self._uow_factory() as uow:
+                await uow.workspaces.update_fields(account_id, status=AccountStatus.PAUSED.value)
+                await uow.outbox.emit(
+                    "telegram.alert",
+                    {
+                        "severity": "critical",
+                        "title": f"Workspace '{acct['label']}' Rate-Limited",
+                        "details": resp.text[:300],
+                    },
+                )
+            retry_after = int(resp.headers.get("Retry-After", "300"))
+            raise ExternalRateLimitError(
+                f"Gmail API limit exceeded ({resp.status_code}): {resp.text[:200]}",
+                retry_after_seconds=retry_after,
+            )
+
+        if resp.status_code == 401:
+            await self._mark_needs_reauth(account_id, acct["label"], resp.text[:300])
+            raise WorkspaceAuthError("Gmail API returned 401 after token refresh")
+
+        return resp
+
+    async def send_message(
+        self,
+        *,
+        account_id: int,
+        from_name: str,
+        from_email: str,
+        to_email: str,
+        subject: str,
+        body_text: str,
+        body_html: str | None,
+        message_id: str,
+        unsubscribe_url: str,
+        unsubscribe_email: str,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+        gmail_thread_id: str | None = None,
+    ) -> dict[str, str]:
+        """Send an RFC 5322 + RFC 8058 message via Gmail API users.messages.send."""
+        raw_b64 = build_rfc8058_mime_raw(
+            from_name=from_name,
+            from_email=from_email,
+            to_email=to_email,
+            subject=subject,
+            body_text=body_text,
+            body_html=body_html,
+            message_id=message_id,
+            unsubscribe_url=unsubscribe_url,
+            unsubscribe_email=unsubscribe_email,
+            in_reply_to=in_reply_to,
+            references=references,
+        )
+        body: dict[str, Any] = {"raw": raw_b64}
+        if gmail_thread_id:
+            body["threadId"] = gmail_thread_id
+
+        resp = await self._request(
+            account_id, "POST", f"{GMAIL_API_BASE}/messages/send", json_body=body
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return {
+            "gmail_message_id": str(data["id"]),
+            "gmail_thread_id": str(data.get("threadId") or ""),
+        }
+
+    async def get_profile(self, account_id: int) -> dict[str, Any]:
+        resp = await self._request(account_id, "GET", f"{GMAIL_API_BASE}/profile")
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    async def sync_inbox_delta(
+        self, *, account_id: int, owner_email: str, start_history_id: str | None
+    ) -> dict[str, Any]:
+        """Fetch newly received messages since start_history_id (with 404 recovery)."""
+        if not start_history_id:
+            profile = await self.get_profile(account_id)
+            return {
+                "new_history_id": str(profile["historyId"]),
+                "messages": [],
+                "seeded": True,
+            }
+
+        message_ids: list[str] = []
+        latest_history_id = start_history_id
+        page_token: str | None = None
+        fallback_needed = False
+
+        while True:
+            params: dict[str, Any] = {
+                "startHistoryId": start_history_id,
+                "historyTypes": "messageAdded",
+                "maxResults": 100,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            resp = await self._request(
+                account_id, "GET", f"{GMAIL_API_BASE}/history", params=params
+            )
+            if resp.status_code == 404:
+                fallback_needed = True
+                break
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("historyId"):
+                latest_history_id = str(data["historyId"])
+            for hist in data.get("history", []):
+                for added in hist.get("messagesAdded", []):
+                    msg_meta = added.get("message", {})
+                    labels = set(msg_meta.get("labelIds", []))
+                    if "SENT" in labels or "DRAFT" in labels:
+                        continue
+                    mid = msg_meta.get("id")
+                    if mid and mid not in message_ids:
+                        message_ids.append(str(mid))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        if fallback_needed:
+            list_resp = await self._request(
+                account_id,
+                "GET",
+                f"{GMAIL_API_BASE}/messages",
+                params={"q": "newer_than:7d -in:sent -in:drafts", "maxResults": 50},
+            )
+            list_resp.raise_for_status()
+            for item in list_resp.json().get("messages", []):
+                mid = item.get("id")
+                if mid and mid not in message_ids:
+                    message_ids.append(str(mid))
+            profile = await self.get_profile(account_id)
+            latest_history_id = str(profile["historyId"])
+
+        parsed_messages: list[dict[str, Any]] = []
+        owner_norm = owner_email.strip().lower()
+        for mid in message_ids:
+            msg_resp = await self._request(
+                account_id,
+                "GET",
+                f"{GMAIL_API_BASE}/messages/{mid}",
+                params={"format": "raw"},
+            )
+            if msg_resp.status_code == 404:
+                continue
+            msg_resp.raise_for_status()
+            msg_json = msg_resp.json()
+            if "SENT" in set(msg_json.get("labelIds", [])):
+                continue
+            parsed = parse_gmail_raw_message(
+                msg_json["raw"],
+                gmail_id=str(msg_json["id"]),
+                thread_id=msg_json.get("threadId"),
+            )
+            if parsed["from_email"] == owner_norm:
+                continue
+            parsed_messages.append(parsed)
+
+        return {
+            "new_history_id": latest_history_id,
+            "messages": parsed_messages,
+            "seeded": False,
+        }
+
+    # --- Role/Scope-gated Read-Only Workspace Tools for Hermes ---
+
+    def _check_scope(self, acct: dict[str, Any], required_scope: str) -> None:
+        scopes = set(json.loads(acct["scopes_json"]))
+        decision = GuardrailPolicyEngine.evaluate(
+            "workspace.tool_call",
+            PolicyContext(
+                account_status=AccountStatus(acct["status"]),
+                account_scopes=scopes,
+                required_google_scope=required_scope,
+            ),
+            RuntimeConfig(),
+        )
+        if not decision.allowed:
+            raise PolicyDeniedError(decision.code, decision.reason)
+
+    async def gmail_read_thread(self, account_id: int, thread_id: str) -> dict[str, Any]:
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, GMAIL_READONLY_SCOPE)
+        resp = await self._request(
+            account_id,
+            "GET",
+            f"{GMAIL_API_BASE}/threads/{thread_id}",
+            params={"format": "full"},
+        )
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    async def drive_search(self, account_id: int, query: str, page_size: int = 10) -> list[dict[str, Any]]:
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, DRIVE_READONLY_SCOPE)
+        safe_q = query.replace("'", "\\'")
+        resp = await self._request(
+            account_id,
+            "GET",
+            f"{DRIVE_API_BASE}/files",
+            params={
+                "q": f"trashed = false and (name contains '{safe_q}' or fullText contains '{safe_q}')",
+                "pageSize": min(page_size, 50),
+                "fields": "files(id,name,mimeType,modifiedTime,webViewLink)",
+            },
+        )
+        resp.raise_for_status()
+        return list(resp.json().get("files", []))
+
+    async def calendar_list_events(
+        self,
+        account_id: int,
+        *,
+        time_min: str | None = None,
+        time_max: str | None = None,
+        max_results: int = 20,
+    ) -> list[dict[str, Any]]:
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, CALENDAR_READONLY_SCOPE)
+        params: dict[str, Any] = {
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": min(max_results, 100),
+        }
+        if time_min:
+            params["timeMin"] = time_min
+        if time_max:
+            params["timeMax"] = time_max
+        resp = await self._request(
+            account_id, "GET", f"{CALENDAR_API_BASE}/calendars/primary/events", params=params
+        )
+        resp.raise_for_status()
+        return list(resp.json().get("items", []))
+
+    async def sheets_read_range(
+        self, account_id: int, spreadsheet_id: str, range_a1: str
+    ) -> dict[str, Any]:
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, SHEETS_READONLY_SCOPE)
+        resp = await self._request(
+            account_id,
+            "GET",
+            f"{SHEETS_API_BASE}/spreadsheets/{spreadsheet_id}/values/{range_a1}",
+        )
+        resp.raise_for_status()
+        return dict(resp.json())

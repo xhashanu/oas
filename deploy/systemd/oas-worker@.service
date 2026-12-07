@@ -1,5 +1,5 @@
 [Unit]
-Description=OAS Job Worker %i
+Description=OAS v2.0 Job Worker %i
 After=network.target redis.service
 Wants=redis.service
 
@@ -8,15 +8,13 @@ Type=simple
 User=hermes
 Group=hermes
 WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
-Environment=PYTHONPATH=/home/hermes/toolbox24-ops/outreach-agent-os/src
 EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
-ExecStart=/home/hermes/.local/bin/uv run python -m oas.worker
+ExecStart=/home/hermes/.local/bin/uv run oas worker --concurrency 4
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:/home/hermes/toolbox24-ops/logs/worker-%i.log
 StandardError=append:/home/hermes/toolbox24-ops/logs/worker-%i.log
 
-# Security
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

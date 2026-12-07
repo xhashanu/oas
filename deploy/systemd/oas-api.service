@@ -1,5 +1,5 @@
 [Unit]
-Description=OAS API + MCP Server
+Description=OAS v2.0 API + Dashboard + OAuth Server
 After=network.target redis.service mariadb.service
 Wants=redis.service mariadb.service
 
@@ -8,16 +8,13 @@ Type=simple
 User=hermes
 Group=hermes
 WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
-Environment=PYTHONPATH=/home/hermes/toolbox24-ops/outreach-agent-os/src
 EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
-ExecStart=/home/hermes/.local/bin/uv run python -m oas
+ExecStart=/home/hermes/.local/bin/uv run oas api --host 127.0.0.1 --port 8766
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:/home/hermes/toolbox24-ops/logs/oas.log
-StandardError=append:/home/hermes/toolbox24-ops/logs/oas.log
-LogLevel=info
+StandardOutput=append:/home/hermes/toolbox24-ops/logs/oas-api.log
+StandardError=append:/home/hermes/toolbox24-ops/logs/oas-api.log
 
-# Security
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

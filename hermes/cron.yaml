@@ -1,0 +1,56 @@
+# Sample Hermes Control Plane Cron Schedule targeting OAS v2.0 MCP Server
+mcp_server:
+  name: oas
+  http_url: http://127.0.0.1:8765/mcp
+  auth_header: "Authorization: Bearer ${OAS_AGENT_KEY}"
+  stdio_fallback:
+    command: uv
+    args: ["run", "oas", "mcp", "--transport", "stdio"]
+
+jobs:
+  - id: inbox_delta_sync
+    schedule: "*/10 * * * *"
+    tool: workspace_inbox_sync
+    arguments:
+      account_label: "outreach-primary"
+      idempotency_key: "inbox-sync-${WINDOW_10M}"
+    follow_up_prompt: >
+      Inspect any newly synced human replies with classification 'unclassified',
+      'positive', 'question', or 'feature_request'. Use workspace_gmail_read if
+      more thread context is needed, then triage via reply_handle or summarize
+      recommended responses for the owner.
+
+  - id: outreach_send_approved_batch
+    schedule: "*/15 9-18 * * 1-5"
+    tool: outreach_send_approved
+    arguments:
+      account_label: "outreach-primary"
+      limit: 5
+      idempotency_key: "send-batch-${WINDOW_15M}"
+
+  - id: discovery_crawl
+    schedule: "0 2 * * *"
+    tool: discovery_enqueue
+    arguments:
+      max_queries: 5
+      idempotency_key: "discovery-${DATE_UTC}"
+
+  - id: metrics_snapshot
+    schedule: "0 6 * * *"
+    tool: metrics_snapshot_run
+    arguments:
+      idempotency_key: "snapshot-${DATE_UTC}"
+
+  - id: followup_candidates_check
+    schedule: "0 9 * * 1-5"
+    tool: drafts_prepare_followup_candidates
+    arguments:
+      limit: 25
+    follow_up_prompt: >
+      Review candidates contacted 5+ days ago with no reply. Verify suppression_check
+      and create tailored step 2 drafts via drafts_create.
+
+  - id: weekly_growth_brief
+    schedule: "0 8 * * 1"
+    tool: reporting_generate_weekly
+    arguments: {}

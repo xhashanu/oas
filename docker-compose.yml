@@ -1,0 +1,65 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  oas-api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OAS_REDIS_URL: redis://redis:6379/1
+      OAS_API_HOST: 0.0.0.0
+      OAS_API_PORT: 8766
+    command: ["sh", "-c", "oas db upgrade && oas api --host 0.0.0.0 --port 8766"]
+    ports:
+      - "8766:8766"
+    volumes:
+      - oas_data:/app/data
+    depends_on:
+      - redis
+
+  oas-mcp:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OAS_REDIS_URL: redis://redis:6379/1
+      OAS_MCP_HOST: 0.0.0.0
+      OAS_MCP_PORT: 8765
+    command: ["oas", "mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8765"]
+    ports:
+      - "8765:8765"
+    volumes:
+      - oas_data:/app/data
+    depends_on:
+      - oas-api
+
+  oas-worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OAS_REDIS_URL: redis://redis:6379/1
+    command: ["oas", "worker", "--concurrency", "4"]
+    volumes:
+      - oas_data:/app/data
+    depends_on:
+      - oas-api
+
+  oas-telegram:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OAS_REDIS_URL: redis://redis:6379/1
+    command: ["oas", "telegram"]
+    volumes:
+      - oas_data:/app/data
+    depends_on:
+      - oas-api
+
+volumes:
+  oas_data:

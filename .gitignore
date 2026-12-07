@@ -46,7 +46,10 @@ logs/
 *.log
 
 # Database
+data/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 
@@ -79,3 +82,8 @@ dmypy.json
 
 # MCP
 .mcp/
+
+# Frontend build dependencies
+frontend/node_modules/
+frontend/dist/
+src/oas/transport/api/static/

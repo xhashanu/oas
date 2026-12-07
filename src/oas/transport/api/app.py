@@ -1,0 +1,161 @@
+"""FastAPI application factory mounting /api/v1/*, /u/{token}, /health/*, /ws/dashboard, and static SPA."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request, WebSocket, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from oas.config import Settings, get_settings
+from oas.container import ServiceContainer, build_container
+from oas.domain.errors import (
+    ConflictError,
+    ExternalRateLimitError,
+    NotFoundError,
+    PolicyDeniedError,
+    SSRFBlockedError,
+    ValidationError,
+    WorkspaceAuthError,
+)
+from oas.observability import configure_logging
+from oas.runtime.worker import WorkerRuntime
+from oas.transport.api.middleware import CorrelationAndMetricsMiddleware
+from oas.transport.api.routes import (
+    auth,
+    config,
+    drafts,
+    health,
+    jobs,
+    overview,
+    prospects,
+    queries,
+    replies,
+    suppression,
+    unsubscribe,
+    workspaces,
+)
+from oas.transport.api.ws import WebSocketManager
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    container: ServiceContainer | None = None,
+    embedded_worker: bool = False,
+    worker_concurrency: int = 2,
+) -> FastAPI:
+    """Create configured FastAPI app with single /api/v1 prefix and clean lifespan."""
+    cfg = settings or (container.settings if container is not None else get_settings())
+    configure_logging(cfg.log_level, json_output=cfg.env == "prod")
+
+    ws_manager = WebSocketManager()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owns_container = container is None
+        app_container = container or build_container(cfg)
+        app.state.container = app_container
+        app.state.ws_manager = ws_manager
+
+        worker_runtime: WorkerRuntime | None = None
+        await ws_manager.start_relay(app_container)
+        if embedded_worker:
+            worker_runtime = WorkerRuntime(app_container, concurrency=worker_concurrency)
+            await worker_runtime.start()
+
+        try:
+            yield
+        finally:
+            if worker_runtime is not None:
+                await worker_runtime.stop()
+            await ws_manager.stop_relay()
+            if owns_container:
+                await app_container.close()
+
+    app = FastAPI(
+        title="Outreach Agent System (OAS) v2.0",
+        description="Execution Plane, Guardrail Enforcer & Google Workspace Host",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url="/docs" if cfg.env != "prod" else None,
+        redoc_url=None,
+    )
+    if container is not None:
+        app.state.container = container
+        app.state.ws_manager = ws_manager
+
+    app.add_middleware(CorrelationAndMetricsMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID", "X-OAS-API-Key"],
+    )
+
+    # Domain -> HTTP status mapping
+    def _register_error_handler(exc_cls: type[Exception], status_code: int) -> None:
+        @app.exception_handler(exc_cls)
+        async def _handler(_req: Request, exc: Exception) -> JSONResponse:
+            detail: dict[str, Any] = {"detail": str(exc)}
+            if isinstance(exc, PolicyDeniedError):
+                detail["code"] = exc.code
+            return JSONResponse(status_code=status_code, content=detail)
+
+    _register_error_handler(NotFoundError, status.HTTP_404_NOT_FOUND)
+    _register_error_handler(ConflictError, status.HTTP_409_CONFLICT)
+    _register_error_handler(PolicyDeniedError, status.HTTP_403_FORBIDDEN)
+    _register_error_handler(ValidationError, status.HTTP_422_UNPROCESSABLE_CONTENT)
+    _register_error_handler(SSRFBlockedError, status.HTTP_400_BAD_REQUEST)
+    _register_error_handler(WorkspaceAuthError, status.HTTP_401_UNAUTHORIZED)
+    _register_error_handler(ExternalRateLimitError, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    # Public RFC 8058 + health routes at root
+    app.include_router(health.router)
+    app.include_router(unsubscribe.router)
+
+    # Authenticated WebSocket endpoint
+    @app.websocket("/ws/dashboard")
+    async def websocket_dashboard(websocket: WebSocket) -> None:
+        await ws_manager.handle_connection(websocket, app.state.container)
+
+    # Mount all REST routers ONCE under /api/v1
+    for sub_router in (
+        auth.router,
+        workspaces.router,
+        overview.router,
+        prospects.router,
+        drafts.router,
+        replies.router,
+        queries.router,
+        suppression.router,
+        jobs.router,
+        config.router,
+    ):
+        app.include_router(sub_router, prefix="/api/v1")
+
+    # Static SPA bundle (built by Vite into src/oas/transport/api/static/)
+    static_dir = Path(__file__).parent / "static"
+    assets_dir = static_dir / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    async def spa_index() -> Any:
+        index_file = static_dir / "index.html"
+        if index_file.exists():
+            return FileResponse(index_file)
+        return HTMLResponse(
+            "<html><body style='font-family:system-ui;padding:2rem;'>"
+            "<h1>OAS v2.0 API Running</h1>"
+            "<p>Build frontend SPA via <code>npm.cmd --prefix frontend run build</code>.</p>"
+            "</body></html>"
+        )
+
+    return app
