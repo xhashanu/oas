@@ -1,0 +1,27 @@
+[Unit]
+Description=OAS Scheduler
+After=network.target redis.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
+Environment=PYTHONPATH=/home/hermes/toolbox24-ops/outreach-agent-os/src
+EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
+ExecStart=/home/hermes/.local/bin/uv run python -m oas.scheduler
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/hermes/toolbox24-ops/logs/scheduler.log
+StandardError=append:/home/hermes/toolbox24-ops/logs/scheduler.log
+
+# Security
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/home/hermes/toolbox24-ops
+
+[Install]
+WantedBy=multi-user.target
