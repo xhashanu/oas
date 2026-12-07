@@ -130,7 +130,8 @@ class SuppressionService:
                 raise NotFoundError("Unsubscribe link not found")
 
             recipient = str(email_row["to_email"]).strip().lower()
-            prospect_id = int(email_row["prospect_id"])
+            raw_pid = email_row.get("prospect_id")
+            prospect_id = int(raw_pid) if raw_pid is not None else None
 
             entry, created = await uow.suppression.upsert_entry(
                 entry_type=SuppressionEntryType.EMAIL.value,
@@ -138,17 +139,22 @@ class SuppressionService:
                 reason=SuppressionReason.OPT_OUT.value,
                 source_ref="rfc8058_one_click",
             )
-            cancelled_draft_ids = await uow.drafts.cancel_for_prospect(prospect_id)
-            cancelled_jobs = await uow.jobs.cancel_queued_send_jobs_for_drafts(cancelled_draft_ids)
-            await uow.prospects.update_fields(prospect_id, status="suppressed")
+            cancelled_draft_ids: list[int] = []
+            cancelled_jobs = 0
+            if prospect_id is not None:
+                cancelled_draft_ids = await uow.drafts.cancel_for_prospect(prospect_id)
+                cancelled_jobs = await uow.jobs.cancel_queued_send_jobs_for_drafts(
+                    cancelled_draft_ids
+                )
+                await uow.prospects.update_fields(prospect_id, status="suppressed")
 
             await uow.audit.record(
                 correlation_id=correlation_id,
                 actor_id=f"unsubscribe_token:{token[:8]}",
                 actor_scope="public:rfc8058",
                 action="suppression.one_click_opt_out",
-                entity_type="prospect",
-                entity_id=prospect_id,
+                entity_type="prospect" if prospect_id is not None else "suppression_list",
+                entity_id=prospect_id if prospect_id is not None else int(entry["id"]),
                 after={
                     "email": recipient,
                     "created": created,

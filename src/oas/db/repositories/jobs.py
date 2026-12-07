@@ -97,27 +97,33 @@ class JobRepository(BaseRepository):
             row = res.mappings().first()
             return dict(row) if row is not None else None
 
-        candidate_subq = (
-            select(JobQueue.id)
-            .where(JobQueue.status == "queued", JobQueue.scheduled_at <= now)
-            .order_by(JobQueue.priority.desc(), JobQueue.scheduled_at.asc(), JobQueue.id.asc())
-            .limit(1)
-            .scalar_subquery()
-        )
-        upd = (
-            update(JobQueue)
-            .where(JobQueue.id == candidate_subq, JobQueue.status == "queued")
-            .values(
-                status="running",
-                claimed_by=worker_id,
-                attempts=JobQueue.attempts + 1,
-                started_at=now,
-                lease_expires_at=lease_until,
+        for _ in range(5):
+            cand_stmt = (
+                select(JobQueue.id)
+                .where(JobQueue.status == "queued", JobQueue.scheduled_at <= now)
+                .order_by(JobQueue.priority.desc(), JobQueue.scheduled_at.asc(), JobQueue.id.asc())
+                .limit(1)
             )
-            .returning(JobQueue)
-        )
-        row_model = (await self.session.execute(upd)).scalar_one_or_none()
-        return self._model_to_dict(row_model) if row_model is not None else None
+            candidate_id = (await self.session.execute(cand_stmt)).scalar_one_or_none()
+            if candidate_id is None:
+                return None
+
+            upd = (
+                update(JobQueue)
+                .where(JobQueue.id == candidate_id, JobQueue.status == "queued")
+                .values(
+                    status="running",
+                    claimed_by=worker_id,
+                    attempts=JobQueue.attempts + 1,
+                    started_at=now,
+                    lease_expires_at=lease_until,
+                )
+                .returning(JobQueue)
+            )
+            row_model = (await self.session.execute(upd)).scalar_one_or_none()
+            if row_model is not None:
+                return self._model_to_dict(row_model)
+        return None
 
     async def extend_lease(self, job_id: int, worker_id: str, lease_seconds: int = 120) -> bool:
         lease_until = utcnow() + timedelta(seconds=lease_seconds)
@@ -273,6 +279,48 @@ class JobRepository(BaseRepository):
         if cancelled:
             await self.session.flush()
         return cancelled
+
+    async def has_running_send_job_for_account(self, account_id: int) -> bool:
+        import json
+
+        stmt = select(JobQueue).where(
+            JobQueue.job_type == "send_email",
+            JobQueue.status == "running",
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        for job in rows:
+            try:
+                payload = json.loads(job.payload_json)
+            except ValueError:
+                continue
+            if payload.get("account_id") == account_id:
+                return True
+        return False
+
+    async def cancel_queued_send_jobs_for_account(self, account_id: int) -> list[int]:
+        """Cancel queued send_email jobs targeting account_id and return affected draft IDs."""
+        import json
+
+        stmt = select(JobQueue).where(
+            JobQueue.job_type == "send_email",
+            JobQueue.status == "queued",
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        affected_drafts: list[int] = []
+        for job in rows:
+            try:
+                payload = json.loads(job.payload_json)
+            except ValueError:
+                continue
+            if payload.get("account_id") == account_id:
+                job.status = "cancelled"
+                job.completed_at = utcnow()
+                did = payload.get("draft_id")
+                if isinstance(did, int):
+                    affected_drafts.append(did)
+        if affected_drafts:
+            await self.session.flush()
+        return affected_drafts
 
     async def add_log(
         self,

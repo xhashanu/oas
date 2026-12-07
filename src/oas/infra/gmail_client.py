@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import email.parser
 import email.policy
@@ -24,12 +25,19 @@ from oas.db.uow import UoWFactory
 from oas.domain.enums import (
     CALENDAR_READONLY_SCOPE,
     DRIVE_READONLY_SCOPE,
+    GMAIL_MODIFY_SCOPE,
     GMAIL_READONLY_SCOPE,
     SHEETS_READONLY_SCOPE,
     AccountAuthType,
     AccountStatus,
 )
-from oas.domain.errors import ExternalRateLimitError, PolicyDeniedError, WorkspaceAuthError
+from oas.domain.errors import (
+    ExternalRateLimitError,
+    NotFoundError,
+    PolicyDeniedError,
+    ValidationError,
+    WorkspaceAuthError,
+)
 from oas.domain.guardrails import GuardrailPolicyEngine
 from oas.domain.models import PolicyContext, RuntimeConfig
 from oas.infra.redis_client import EventBusClient
@@ -43,6 +51,7 @@ GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4"
+MAX_DECODED_BODY_BYTES = 256 * 1024
 
 _HEADER_INJECTION_RE = re.compile(r"[\r\n]")
 _DSN_STATUS_RE = re.compile(r"(?:^|\n)\s*Status:\s*([0-9]+\.[0-9]+\.[0-9]+)", re.IGNORECASE)
@@ -64,7 +73,7 @@ def _sanitize_header_value(value: str, field_name: str) -> str:
     return value.strip()
 
 
-def build_rfc8058_mime_raw(
+def build_mime_raw(
     *,
     from_name: str,
     from_email: str,
@@ -73,19 +82,17 @@ def build_rfc8058_mime_raw(
     body_text: str,
     body_html: str | None,
     message_id: str,
-    unsubscribe_url: str,
-    unsubscribe_email: str,
+    unsubscribe_url: str | None = None,
+    unsubscribe_email: str | None = None,
     in_reply_to: str | None = None,
     references: str | None = None,
 ) -> str:
-    """Construct strict RFC 5322 + RFC 8058 base64url raw Gmail payload."""
+    """Construct strict RFC 5322 (and optional RFC 8058) base64url raw Gmail payload."""
     clean_from_name = validate_display_name(from_name)
     clean_from_email = _sanitize_header_value(from_email, "From")
     clean_to_email = _sanitize_header_value(to_email, "To")
     clean_subject = _sanitize_header_value(subject, "Subject")
     clean_msgid = _sanitize_header_value(message_id, "Message-ID")
-    clean_unsub_url = _sanitize_header_value(unsubscribe_url, "List-Unsubscribe")
-    clean_unsub_email = _sanitize_header_value(unsubscribe_email, "List-Unsubscribe")
 
     msg: Message
     if body_html:
@@ -106,13 +113,46 @@ def build_rfc8058_mime_raw(
     if references:
         msg["References"] = _sanitize_header_value(references, "References")
 
-    # RFC 8058 requires HTTPS URI first and matching List-Unsubscribe-Post header
-    msg["List-Unsubscribe"] = (
-        f"<{clean_unsub_url}>, <mailto:{clean_unsub_email}?subject=unsubscribe>"
-    )
-    msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    if unsubscribe_url and unsubscribe_email:
+        clean_unsub_url = _sanitize_header_value(unsubscribe_url, "List-Unsubscribe")
+        clean_unsub_email = _sanitize_header_value(unsubscribe_email, "List-Unsubscribe")
+        # RFC 8058 requires HTTPS URI first and matching List-Unsubscribe-Post header
+        msg["List-Unsubscribe"] = (
+            f"<{clean_unsub_url}>, <mailto:{clean_unsub_email}?subject=unsubscribe>"
+        )
+        msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+def build_rfc8058_mime_raw(
+    *,
+    from_name: str,
+    from_email: str,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str | None,
+    message_id: str,
+    unsubscribe_url: str,
+    unsubscribe_email: str,
+    in_reply_to: str | None = None,
+    references: str | None = None,
+) -> str:
+    """Construct strict RFC 5322 + RFC 8058 base64url raw Gmail payload."""
+    return build_mime_raw(
+        from_name=from_name,
+        from_email=from_email,
+        to_email=to_email,
+        subject=subject,
+        body_text=body_text,
+        body_html=body_html,
+        message_id=message_id,
+        unsubscribe_url=unsubscribe_url,
+        unsubscribe_email=unsubscribe_email,
+        in_reply_to=in_reply_to,
+        references=references,
+    )
 
 
 def strip_quoted_reply(text: str) -> str:
@@ -412,7 +452,7 @@ class WorkspaceApiClient:
         url: str,
         *,
         json_body: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
+        params: dict[str, Any] | list[tuple[str, Any]] | None = None,
     ) -> httpx.Response:
         token, acct = await self._ensure_access_token(account_id)
         client = self._client()
@@ -478,14 +518,14 @@ class WorkspaceApiClient:
         body_text: str,
         body_html: str | None,
         message_id: str,
-        unsubscribe_url: str,
-        unsubscribe_email: str,
+        unsubscribe_url: str | None = None,
+        unsubscribe_email: str | None = None,
         in_reply_to: str | None = None,
         references: str | None = None,
         gmail_thread_id: str | None = None,
     ) -> dict[str, str]:
-        """Send an RFC 5322 + RFC 8058 message via Gmail API users.messages.send."""
-        raw_b64 = build_rfc8058_mime_raw(
+        """Send an RFC 5322 (and optional RFC 8058) message via Gmail API users.messages.send."""
+        raw_b64 = build_mime_raw(
             from_name=from_name,
             from_email=from_email,
             to_email=to_email,
@@ -635,8 +675,256 @@ class WorkspaceApiClient:
             f"{GMAIL_API_BASE}/threads/{thread_id}",
             params={"format": "full"},
         )
+        if resp.status_code == 404:
+            raise NotFoundError(f"Gmail thread '{thread_id}' not found")
         resp.raise_for_status()
         return dict(resp.json())
+
+    async def gmail_verify_thread_exists(self, account_id: int, thread_id: str) -> None:
+        """Verify thread_id exists inside account_id's Gmail mailbox."""
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, GMAIL_READONLY_SCOPE)
+        resp = await self._request(
+            account_id,
+            "GET",
+            f"{GMAIL_API_BASE}/threads/{thread_id}",
+            params={"format": "minimal"},
+        )
+        if resp.status_code == 404:
+            raise ValidationError(
+                f"Gmail thread '{thread_id}' does not belong to Workspace account #{account_id}"
+            )
+        resp.raise_for_status()
+
+    @staticmethod
+    def _headers_map(payload: dict[str, Any]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for h in payload.get("headers", []):
+            name = str(h.get("name") or "").lower()
+            if name and name not in out:
+                out[name] = str(h.get("value") or "")
+        return out
+
+    @staticmethod
+    def _decode_b64url_capped(data_b64: str) -> tuple[str, bool]:
+        if not data_b64:
+            return "", False
+        padded = data_b64 + "=" * (-len(data_b64) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        truncated = len(raw) > MAX_DECODED_BODY_BYTES
+        if truncated:
+            raw = raw[:MAX_DECODED_BODY_BYTES]
+        return raw.decode("utf-8", errors="replace"), truncated
+
+    @classmethod
+    def _extract_payload_parts(
+        cls,
+        payload: dict[str, Any],
+        plain_chunks: list[str],
+        html_chunks: list[str],
+        attachments: list[dict[str, Any]],
+        truncated_flag: list[bool],
+    ) -> None:
+        mime_type = str(payload.get("mimeType") or "").lower()
+        filename = str(payload.get("filename") or "").strip()
+        body = payload.get("body") or {}
+        if filename or body.get("attachmentId"):
+            attachments.append(
+                {
+                    "filename": filename or "attachment",
+                    "mime_type": mime_type or "application/octet-stream",
+                    "size": int(body.get("size") or 0),
+                }
+            )
+            return
+
+        data_b64 = str(body.get("data") or "")
+        if data_b64 and mime_type in {"text/plain", "text/html"}:
+            text, was_trunc = cls._decode_b64url_capped(data_b64)
+            if was_trunc:
+                truncated_flag[0] = True
+            if mime_type == "text/plain":
+                plain_chunks.append(text)
+            else:
+                html_chunks.append(text)
+
+        for sub in payload.get("parts", []):
+            if isinstance(sub, dict):
+                cls._extract_payload_parts(
+                    sub, plain_chunks, html_chunks, attachments, truncated_flag
+                )
+
+    async def gmail_list_threads(
+        self,
+        account_id: int,
+        *,
+        folder: str = "inbox",
+        query: str | None = None,
+        max_results: int = 25,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        """List Gmail conversations (threads) with bounded concurrent metadata hydration."""
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, GMAIL_READONLY_SCOPE)
+
+        params: dict[str, Any] = {"maxResults": max(1, min(max_results, 50))}
+        if folder == "inbox":
+            params["labelIds"] = "INBOX"
+        elif folder == "sent":
+            params["labelIds"] = "SENT"
+        if query and query.strip():
+            params["q"] = query.strip()
+        if page_token:
+            params["pageToken"] = page_token
+
+        list_resp = await self._request(
+            account_id, "GET", f"{GMAIL_API_BASE}/threads", params=params
+        )
+        list_resp.raise_for_status()
+        list_data = list_resp.json()
+        raw_threads = list(list_data.get("threads", []))
+        sem = asyncio.Semaphore(5)
+
+        meta_params: list[tuple[str, str]] = [
+            ("format", "metadata"),
+            ("metadataHeaders", "From"),
+            ("metadataHeaders", "To"),
+            ("metadataHeaders", "Subject"),
+            ("metadataHeaders", "Date"),
+        ]
+
+        async def _hydrate(tid: str, fallback_snippet: str) -> dict[str, Any] | None:
+            async with sem:
+                resp = await self._request(
+                    account_id,
+                    "GET",
+                    f"{GMAIL_API_BASE}/threads/{tid}",
+                    params=meta_params,
+                )
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            tdata = resp.json()
+            msgs = list(tdata.get("messages", []))
+            if not msgs:
+                return None
+            latest = msgs[-1]
+            headers = self._headers_map(latest.get("payload") or {})
+            labels: list[str] = []
+            is_unread = False
+            for m in msgs:
+                m_labels = [str(lb) for lb in m.get("labelIds", [])]
+                if "UNREAD" in m_labels:
+                    is_unread = True
+                for lb in m_labels:
+                    if lb not in labels:
+                        labels.append(lb)
+            return {
+                "id": str(tdata.get("id") or tid),
+                "from": headers.get("from", ""),
+                "to": headers.get("to", ""),
+                "subject": headers.get("subject", "(no subject)"),
+                "date": headers.get("date", ""),
+                "snippet": str(latest.get("snippet") or tdata.get("snippet") or fallback_snippet),
+                "message_count": len(msgs),
+                "is_unread": is_unread,
+                "labels": labels,
+            }
+
+        hydrated = await asyncio.gather(
+            *(
+                _hydrate(str(t["id"]), str(t.get("snippet") or ""))
+                for t in raw_threads
+                if t.get("id")
+            )
+        )
+        return {
+            "threads": [t for t in hydrated if t is not None],
+            "next_page_token": list_data.get("nextPageToken"),
+            "result_size_estimate": int(list_data.get("resultSizeEstimate") or len(raw_threads)),
+        }
+
+    async def gmail_get_thread_formatted(self, account_id: int, thread_id: str) -> dict[str, Any]:
+        """Return full decoded Gmail thread messages with 256 KiB cap and attachment metadata."""
+        raw_thread = await self.gmail_read_thread(account_id, thread_id)
+        messages: list[dict[str, Any]] = []
+        is_unread = False
+        thread_subject = "(no subject)"
+
+        for idx, msg in enumerate(raw_thread.get("messages", [])):
+            payload = msg.get("payload") or {}
+            headers = self._headers_map(payload)
+            if idx == 0 and headers.get("subject"):
+                thread_subject = headers["subject"]
+            labels = [str(lb) for lb in msg.get("labelIds", [])]
+            if "UNREAD" in labels:
+                is_unread = True
+
+            plain_chunks: list[str] = []
+            html_chunks: list[str] = []
+            attachments: list[dict[str, Any]] = []
+            truncated_flag = [False]
+            self._extract_payload_parts(
+                payload, plain_chunks, html_chunks, attachments, truncated_flag
+            )
+
+            plain_text = "\n\n".join(c for c in plain_chunks if c).encode("utf-8")[:MAX_DECODED_BODY_BYTES].decode(
+                "utf-8", errors="replace"
+            )
+            html_text = "\n".join(c for c in html_chunks if c).encode("utf-8")[:MAX_DECODED_BODY_BYTES].decode(
+                "utf-8", errors="replace"
+            )
+
+            messages.append(
+                {
+                    "id": str(msg.get("id") or ""),
+                    "thread_id": str(msg.get("threadId") or thread_id),
+                    "from": headers.get("from", ""),
+                    "to": headers.get("to", ""),
+                    "cc": headers.get("cc", ""),
+                    "subject": headers.get("subject", thread_subject),
+                    "date": headers.get("date", ""),
+                    "message_id": headers.get("message-id", ""),
+                    "in_reply_to": headers.get("in-reply-to", ""),
+                    "references": headers.get("references", ""),
+                    "snippet": str(msg.get("snippet") or ""),
+                    "body_text": plain_text,
+                    "body_html": html_text or None,
+                    "body_truncated": truncated_flag[0],
+                    "attachments": attachments,
+                    "labels": labels,
+                    "is_unread": "UNREAD" in labels,
+                }
+            )
+
+        return {
+            "id": str(raw_thread.get("id") or thread_id),
+            "subject": thread_subject,
+            "is_unread": is_unread,
+            "messages": messages,
+        }
+
+    async def gmail_mark_thread_read(
+        self, account_id: int, thread_id: str, *, unread: bool = False
+    ) -> dict[str, Any]:
+        """Toggle UNREAD label on a Gmail thread (requires gmail.modify scope)."""
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, GMAIL_MODIFY_SCOPE)
+        body = (
+            {"addLabelIds": ["UNREAD"]}
+            if unread
+            else {"removeLabelIds": ["UNREAD"]}
+        )
+        resp = await self._request(
+            account_id,
+            "POST",
+            f"{GMAIL_API_BASE}/threads/{thread_id}/modify",
+            json_body=body,
+        )
+        if resp.status_code == 404:
+            raise NotFoundError(f"Gmail thread '{thread_id}' not found")
+        resp.raise_for_status()
+        return {"id": thread_id, "unread": unread}
 
     async def drive_search(self, account_id: int, query: str, page_size: int = 10) -> list[dict[str, Any]]:
         _, acct = await self._ensure_access_token(account_id)

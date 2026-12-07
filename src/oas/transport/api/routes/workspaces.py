@@ -17,6 +17,22 @@ from oas.transport.api.deps import get_container, get_correlation_id, require_sc
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
 
+class SendManualEmailRequest(BaseModel):
+    to_email: str
+    subject: str
+    body_text: str
+    gmail_thread_id: str | None = None
+    in_reply_to: str | None = None
+    references: str | None = None
+    include_unsubscribe: bool = False
+    override_warmup: bool = False
+    idempotency_key: str | None = None
+
+
+class MarkThreadReadRequest(BaseModel):
+    unread: bool = False
+
+
 class CreateOAuthWorkspaceRequest(BaseModel):
     label: str
     email_address: str
@@ -183,5 +199,87 @@ async def sync_workspace_inbox(
     return await container.inbox.sync_account(
         account_label=str(acct["label"]),
         actor_id=principal.sub,
+        correlation_id=corr_id,
+    )
+
+
+@router.delete("/{account_id}")
+async def delete_workspace(
+    account_id: int,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).workspaces.delete_account(
+        account_id,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.get("/{account_id}/threads")
+async def list_workspace_threads(
+    account_id: int,
+    request: Request,
+    folder: str = Query(default="inbox", pattern="^(inbox|sent|all)$"),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=25, ge=1, le=50),
+    page_token: str | None = Query(default=None),
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    return await get_container(request).gmail.gmail_list_threads(
+        account_id,
+        folder=folder,
+        query=q,
+        max_results=limit,
+        page_token=page_token,
+    )
+
+
+@router.get("/{account_id}/threads/{thread_id}")
+async def read_workspace_thread(
+    account_id: int,
+    thread_id: str,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    return await get_container(request).gmail.gmail_get_thread_formatted(account_id, thread_id)
+
+
+@router.post("/{account_id}/threads/{thread_id}/read")
+async def mark_workspace_thread_read(
+    account_id: int,
+    thread_id: str,
+    body: MarkThreadReadRequest,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    return await get_container(request).gmail.gmail_mark_thread_read(
+        account_id, thread_id, unread=body.unread
+    )
+
+
+@router.post("/{account_id}/messages/send")
+async def send_manual_email(
+    account_id: int,
+    body: SendManualEmailRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("outreach:approve")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).outreach.send_manual_email(
+        account_id=account_id,
+        to_email=body.to_email,
+        subject=body.subject,
+        body_text=body.body_text,
+        gmail_thread_id=body.gmail_thread_id,
+        in_reply_to=body.in_reply_to,
+        references=body.references,
+        include_unsubscribe=body.include_unsubscribe,
+        override_warmup=body.override_warmup,
+        idempotency_key=body.idempotency_key,
+        actor_id=principal.sub,
+        actor_scopes=principal.scopes,
         correlation_id=corr_id,
     )

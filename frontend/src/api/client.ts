@@ -74,6 +74,8 @@ export interface ReplyItem {
   id: number;
   email_sent_id: number | null;
   prospect_id: number | null;
+  workspace_account_id?: number | null;
+  gmail_thread_id?: string | null;
   from_email: string;
   subject: string | null;
   body_text: string;
@@ -162,6 +164,70 @@ export interface AuditItem {
   before_json: string | null;
   after_json: string | null;
   created_at: string;
+}
+
+export interface GmailThreadSummary {
+  id: string;
+  from: string;
+  to: string;
+  subject: string;
+  date: string;
+  snippet: string;
+  message_count: number;
+  is_unread: boolean;
+  labels: string[];
+}
+
+export interface GmailAttachment {
+  filename: string;
+  mime_type: string;
+  size: number;
+}
+
+export interface GmailThreadMessage {
+  id: string;
+  thread_id: string;
+  from: string;
+  to: string;
+  cc: string;
+  subject: string;
+  date: string;
+  message_id: string;
+  in_reply_to: string;
+  references: string;
+  snippet: string;
+  body_text: string;
+  body_html: string | null;
+  body_truncated: boolean;
+  attachments: GmailAttachment[];
+  labels: string[];
+  is_unread: boolean;
+}
+
+export interface GmailThreadDetail {
+  id: string;
+  subject: string;
+  is_unread: boolean;
+  messages: GmailThreadMessage[];
+}
+
+export interface SearchStatusResponse {
+  providers: string[];
+  google_cse: {
+    enabled: boolean;
+    date_pt: string;
+    used: number;
+    daily_limit: number;
+    remaining: number;
+  };
+}
+
+export interface TestSearchResultItem {
+  url: string;
+  title: string;
+  snippet: string;
+  rank: number;
+  provider: string;
 }
 
 export interface OverviewResponse {
@@ -323,6 +389,14 @@ export const api = {
     request<QueryItem>(`/queries/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteQuery: (id: number) => request<{ deleted: boolean }>(`/queries/${id}`, { method: "DELETE" }),
   runQueryNow: (id: number) => request<{ job: JobItem }>(`/queries/${id}/run`, { method: "POST" }),
+  getSearchStatus: () => request<SearchStatusResponse>("/queries/search-status"),
+  runTestSearch: (body: { query: string; limit?: number; provider_hint?: string | null }) =>
+    request<{
+      query: string;
+      provider_used: string | null;
+      results: TestSearchResultItem[];
+      status: SearchStatusResponse;
+    }>("/queries/test-search", { method: "POST", body: JSON.stringify(body) }),
 
   listSuppression: () => request<{ entries: SuppressionItem[]; total: number }>("/suppression?limit=200"),
   checkSuppression: (value: string) =>
@@ -351,12 +425,57 @@ export const api = {
   }) => request<WorkspaceAccount>("/workspaces", { method: "POST", body: JSON.stringify(body) }),
   updateWorkspace: (id: number, body: Partial<Pick<WorkspaceAccount, "warmup_phase" | "daily_cap" | "status" | "account_role">>) =>
     request<WorkspaceAccount>(`/workspaces/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteWorkspace: (id: number) =>
+    request<{ deleted: boolean; id: number; label: string; email_address: string }>(
+      `/workspaces/${id}`,
+      { method: "DELETE" }
+    ),
   getOAuthAuthorizeUrl: (id: number) =>
     request<{ authorize_url: string }>(`/workspaces/${id}/oauth/authorize-url`, { method: "POST" }),
   testWorkspace: (id: number) =>
     request<{ ok: boolean; email_address?: string; history_id?: string }>(`/workspaces/${id}/test`, { method: "POST" }),
   syncWorkspace: (id: number) =>
     request<{ processed: number; auto_suppressed: number; bounces: number }>(`/workspaces/${id}/sync`, { method: "POST" }),
+  listWorkspaceThreads: (
+    id: number,
+    params: { folder?: "inbox" | "sent" | "all"; q?: string; limit?: number; page_token?: string | null }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.folder) sp.set("folder", params.folder);
+    if (params.q) sp.set("q", params.q);
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.page_token) sp.set("page_token", params.page_token);
+    return request<{
+      threads: GmailThreadSummary[];
+      next_page_token: string | null;
+      result_size_estimate: number;
+    }>(`/workspaces/${id}/threads?${sp.toString()}`);
+  },
+  getWorkspaceThread: (id: number, threadId: string) =>
+    request<GmailThreadDetail>(`/workspaces/${id}/threads/${encodeURIComponent(threadId)}`),
+  markWorkspaceThreadRead: (id: number, threadId: string, unread: boolean) =>
+    request<{ id: string; unread: boolean }>(
+      `/workspaces/${id}/threads/${encodeURIComponent(threadId)}/read`,
+      { method: "POST", body: JSON.stringify({ unread }) }
+    ),
+  sendManualEmail: (
+    id: number,
+    body: {
+      to_email: string;
+      subject: string;
+      body_text: string;
+      gmail_thread_id?: string | null;
+      in_reply_to?: string | null;
+      references?: string | null;
+      include_unsubscribe?: boolean;
+      override_warmup?: boolean;
+      idempotency_key?: string | null;
+    }
+  ) =>
+    request<Record<string, unknown>>(`/workspaces/${id}/messages/send`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   getConfig: () => request<RuntimeConfig>("/config"),
   updateConfig: (body: Partial<RuntimeConfig>) =>

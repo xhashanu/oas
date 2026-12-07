@@ -24,6 +24,11 @@ class OutreachRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def get_by_client_request_id(self, client_request_id: str) -> dict[str, Any] | None:
+        stmt = select(EmailSent).where(EmailSent.client_request_id == client_request_id)
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return self._model_to_dict(row) if row is not None else None
+
     async def get_step1_thread(self, prospect_id: int) -> dict[str, Any] | None:
         stmt = (
             select(EmailSent)
@@ -193,6 +198,44 @@ class OutreachRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def reserve_manual_send(
+        self,
+        *,
+        workspace_account_id: int,
+        prospect_id: int | None,
+        send_source: str,
+        client_request_id: str | None,
+        sender_domain: str,
+        from_email: str,
+        to_email: str,
+        recipient_domain: str,
+        subject: str,
+        message_id: str,
+        unsubscribe_token: str | None,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        """Reserve an emails_sent record for a manual email or in-thread reply."""
+        record = EmailSent(
+            draft_id=None,
+            prospect_id=prospect_id,
+            workspace_account_id=workspace_account_id,
+            send_source=send_source,
+            client_request_id=client_request_id,
+            step_number=0,
+            sender_domain=sender_domain,
+            from_email=from_email,
+            to_email=to_email.strip().lower(),
+            recipient_domain=recipient_domain.strip().lower(),
+            subject=subject,
+            message_id=message_id,
+            unsubscribe_token=unsubscribe_token,
+            thread_id=thread_id,
+            status="sending",
+        )
+        self.session.add(record)
+        await self.session.flush()
+        return self._model_to_dict(record)
+
     async def mark_sent(
         self,
         email_id: int,
@@ -224,6 +267,16 @@ class OutreachRepository(BaseRepository):
         )
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
+
+    async def detach_workspace_account(self, account_id: int) -> int:
+        """Preserve historical sent/unsubscribe records while detaching a deleted account."""
+        stmt = (
+            update(EmailSent)
+            .where(EmailSent.workspace_account_id == account_id)
+            .values(workspace_account_id=None)
+        )
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0)
 
     async def mark_bounced(
         self,
@@ -288,10 +341,12 @@ class OutreachRepository(BaseRepository):
 
     async def funnel_counts_since(self, since: datetime) -> dict[str, Any]:
         sent_stmt = select(func.count(EmailSent.id)).where(
+            EmailSent.send_source == "campaign",
             EmailSent.status.in_(["sent", "bounced_soft", "bounced_hard"]),
             EmailSent.sent_at >= since,
         )
         bounced_stmt = select(func.count(EmailSent.id)).where(
+            EmailSent.send_source == "campaign",
             EmailSent.status == "bounced_hard",
             EmailSent.bounced_at >= since,
         )

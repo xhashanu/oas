@@ -50,6 +50,11 @@ class WorkspaceAccountRepository(BaseRepository):
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def delete_account(self, account_id: int) -> bool:
+        stmt = delete(WorkspaceAccount).where(WorkspaceAccount.id == account_id)
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0) > 0
+
 
 class OAuthStateRepository(BaseRepository):
     """Single-use PKCE/CSRF state storage for Google OAuth callbacks."""
@@ -92,5 +97,10 @@ class OAuthStateRepository(BaseRepository):
 
     async def purge_expired(self) -> int:
         stmt = delete(OAuthState).where(OAuthState.expires_at < utcnow())
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0)
+
+    async def delete_for_account(self, account_id: int) -> int:
+        stmt = delete(OAuthState).where(OAuthState.workspace_account_id == account_id)
         res = await self.session.execute(stmt)
         return int(getattr(res, "rowcount", 0) or 0)

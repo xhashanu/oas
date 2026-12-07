@@ -1,19 +1,31 @@
-"""Multi-provider search router (SerpAPI, Brave Search, and fixed DuckDuckGo HTML)."""
+"""Multi-provider search router (Serper Google Search, SerpAPI, Brave, Legacy Google CSE, DuckDuckGo)."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 from urllib.parse import parse_qs, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
 
 from oas.config import Settings
+from oas.db.uow import UoWFactory
+from oas.domain.errors import ExternalRateLimitError
 from oas.observability import get_logger
 
 logger = get_logger(__name__)
+
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def current_pacific_date_str() -> str:
+    """Return YYYY-MM-DD in America/Los_Angeles (Google Cloud quota reset timezone)."""
+    return datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
 
 
 @dataclass(frozen=True)
@@ -47,6 +59,147 @@ def _unwrap_ddg_url(href: str) -> str:
         if uddg:
             return unquote(uddg[0])
     return raw
+
+
+class SerperProvider:
+    """Google Search results via Serper.dev (2,500 free queries on signup)."""
+
+    name = "serper"
+
+    def __init__(self, api_key: str, http_client: httpx.AsyncClient | None = None) -> None:
+        self._api_key = api_key
+        self._http = http_client
+
+    async def search(self, query: str, limit: int = 10) -> list[SearchResult]:
+        client = self._http or httpx.AsyncClient(timeout=20.0)
+        close_after = self._http is None
+        try:
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": self._api_key, "Content-Type": "application/json"},
+                json={"q": query, "num": min(limit, 100)},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        finally:
+            if close_after:
+                await client.aclose()
+
+        results: list[SearchResult] = []
+        for idx, item in enumerate(data.get("organic", [])[:limit], start=1):
+            link = item.get("link")
+            if link:
+                results.append(
+                    SearchResult(
+                        url=str(link),
+                        title=str(item.get("title") or ""),
+                        snippet=str(item.get("snippet") or ""),
+                        rank=int(item.get("position") or idx),
+                        provider=self.name,
+                    )
+                )
+        return results
+
+
+class GoogleCustomSearchProvider:
+    """Google Custom Search JSON API (100 free queries/day reset at midnight PT)."""
+
+    name = "google_cse"
+
+    def __init__(
+        self,
+        api_key: str,
+        cx: str,
+        http_client: httpx.AsyncClient | None = None,
+        uow_factory: UoWFactory | None = None,
+        daily_limit: int = 100,
+        date_fn: Callable[[], str] = current_pacific_date_str,
+    ) -> None:
+        self._api_key = api_key
+        self._cx = cx
+        self._http = http_client
+        self._uow_factory = uow_factory
+        self._daily_limit = daily_limit
+        self._date_fn = date_fn
+
+    def _today_key(self) -> str:
+        return f"cse_quota:{self._date_fn()}"
+
+    async def search(self, query: str, limit: int = 10) -> list[SearchResult]:
+        day_key = self._today_key()
+        if self._uow_factory is not None:
+            async with self._uow_factory() as uow:
+                allowed, used = await uow.config.try_increment_quota(
+                    day_key, limit=self._daily_limit, amount=1
+                )
+            if not allowed:
+                logger.warning(
+                    "google_cse_daily_quota_reached",
+                    day_key=day_key,
+                    used=used,
+                    limit=self._daily_limit,
+                )
+                raise ExternalRateLimitError(
+                    f"Google Custom Search daily limit reached ({used}/{self._daily_limit} for {self._date_fn()} PT)",
+                    retry_after_seconds=3600,
+                )
+
+        client = self._http or httpx.AsyncClient(timeout=20.0)
+        close_after = self._http is None
+        try:
+            resp = await client.get(
+                "https://www.googleapis.com/customsearch/v1",
+                params={
+                    "key": self._api_key,
+                    "cx": self._cx,
+                    "q": query,
+                    "num": min(limit, 10),
+                },
+            )
+            if resp.status_code == 429 or (
+                resp.status_code == 403
+                and any(
+                    tok in resp.text
+                    for tok in (
+                        "dailyLimitExceeded",
+                        "rateLimitExceeded",
+                        "quotaExceeded",
+                        "userRateLimitExceeded",
+                    )
+                )
+            ):
+                if self._uow_factory is not None:
+                    async with self._uow_factory() as uow:
+                        await uow.config.force_exhaust_quota(day_key, limit=self._daily_limit)
+                logger.warning(
+                    "google_cse_upstream_quota_tripped",
+                    day_key=day_key,
+                    status_code=resp.status_code,
+                )
+                raise ExternalRateLimitError(
+                    f"Google Custom Search upstream quota hit ({resp.status_code})",
+                    retry_after_seconds=3600,
+                )
+            resp.raise_for_status()
+            data = resp.json()
+        finally:
+            if close_after:
+                await client.aclose()
+
+        results: list[SearchResult] = []
+        for idx, item in enumerate(data.get("items", [])[:limit], start=1):
+            link = item.get("link")
+            if link:
+                results.append(
+                    SearchResult(
+                        url=str(link),
+                        title=str(item.get("title") or ""),
+                        snippet=str(item.get("snippet") or ""),
+                        rank=idx,
+                        provider=self.name,
+                    )
+                )
+        return results
 
 
 class SerpApiProvider:
@@ -177,8 +330,18 @@ class DuckDuckGoHtmlProvider:
 class SearchRouter:
     """Routes search queries across configured providers with fallback."""
 
-    def __init__(self, settings: Settings, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: httpx.AsyncClient | None = None,
+        uow_factory: UoWFactory | None = None,
+        quota_date_fn: Callable[[], str] = current_pacific_date_str,
+    ) -> None:
         self._providers: dict[str, SearchProvider] = {}
+        if settings.serper_api_key:
+            self._providers["serper"] = SerperProvider(
+                settings.serper_api_key.get_secret_value(), http_client=http_client
+            )
         if settings.serpapi_key:
             self._providers["serpapi"] = SerpApiProvider(
                 settings.serpapi_key.get_secret_value(), http_client=http_client
@@ -187,7 +350,24 @@ class SearchRouter:
             self._providers["brave"] = BraveSearchProvider(
                 settings.brave_api_key.get_secret_value(), http_client=http_client
             )
+        if settings.google_cse_api_key and settings.google_cse_cx:
+            self._providers["google_cse"] = GoogleCustomSearchProvider(
+                settings.google_cse_api_key.get_secret_value(),
+                settings.google_cse_cx,
+                http_client=http_client,
+                uow_factory=uow_factory,
+                daily_limit=settings.google_cse_daily_limit,
+                date_fn=quota_date_fn,
+            )
         self._providers["ddg"] = DuckDuckGoHtmlProvider(http_client=http_client)
+
+    @property
+    def configured_providers(self) -> list[str]:
+        return [
+            name
+            for name in ("serper", "serpapi", "brave", "google_cse", "ddg")
+            if name in self._providers
+        ]
 
     async def search(
         self,
@@ -199,7 +379,7 @@ class SearchRouter:
         order: list[str] = []
         if provider_hint and provider_hint in self._providers:
             order.append(provider_hint)
-        for key in ("serpapi", "brave", "ddg"):
+        for key in ("serper", "serpapi", "brave", "google_cse", "ddg"):
             if key in self._providers and key not in order:
                 order.append(key)
 

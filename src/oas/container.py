@@ -90,7 +90,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
     telegram = TelegramHttpClient(cfg)
     gmail = WorkspaceApiClient(settings=cfg, uow_factory=uow_factory, vault=vault, bus=bus)
     safe_http = SafeHttpClient()
-    search_router = SearchRouter(cfg)
+    search_router = SearchRouter(cfg, uow_factory=uow_factory)
     git_updater = GitUpdaterAdapter(
         repo_path=cfg.repo_path,
         github_repo=cfg.github_repo,
@@ -110,6 +110,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
         search_router=search_router,
         catalog=catalog,
         bus=bus,
+        settings=cfg,
     )
     draft_svc = DraftService(settings=cfg, uow_factory=uow_factory, config_service=config_svc)
     outreach_svc = OutreachService(

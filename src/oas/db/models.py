@@ -252,21 +252,29 @@ class EmailSent(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    draft_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("drafts.id"), nullable=False, unique=True
+    draft_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("drafts.id", ondelete="SET NULL"), nullable=True, unique=True
     )
-    prospect_id: Mapped[int] = mapped_column(Integer, ForeignKey("prospects.id"), nullable=False)
-    workspace_account_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("workspace_accounts.id"), nullable=False
+    prospect_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("prospects.id", ondelete="SET NULL"), nullable=True
     )
-    step_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    workspace_account_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("workspace_accounts.id", ondelete="SET NULL"), nullable=True
+    )
+    send_source: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="campaign", server_default="campaign"
+    )
+    client_request_id: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, unique=True
+    )
+    step_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     sender_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     from_email: Mapped[str] = mapped_column(String(320), nullable=False)
     to_email: Mapped[str] = mapped_column(String(320), nullable=False)
     recipient_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str] = mapped_column(Text, nullable=False)
     message_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
-    unsubscribe_token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    unsubscribe_token: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     gmail_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     gmail_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     thread_id: Mapped[str] = mapped_column(String(255), nullable=False)

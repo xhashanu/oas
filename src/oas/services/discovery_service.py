@@ -12,6 +12,7 @@ import dns.asyncresolver
 import dns.exception
 from bs4 import BeautifulSoup
 
+from oas.config import Settings
 from oas.db.models import Prospect
 from oas.db.uow import UoWFactory
 from oas.domain.enums import ProspectStatus
@@ -20,7 +21,7 @@ from oas.domain.guardrails import GuardrailPolicyEngine
 from oas.domain.models import PolicyContext, RuntimeConfig
 from oas.infra.http_safe import SafeHttpClient, SafeHttpResponse
 from oas.infra.redis_client import EventBusClient
-from oas.infra.search_providers import SearchRouter
+from oas.infra.search_providers import SearchRouter, current_pacific_date_str
 from oas.infra.site_adapters.base import SiteCatalogAdapter
 from oas.observability import get_logger
 
@@ -150,12 +151,58 @@ class DiscoveryService:
         search_router: SearchRouter,
         catalog: SiteCatalogAdapter,
         bus: EventBusClient,
+        settings: Settings | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._http = http_client
         self._search = search_router
         self._catalog = catalog
         self._bus = bus
+        self._settings = settings or Settings()
+
+    async def get_search_status(self) -> dict[str, Any]:
+        date_pt = current_pacific_date_str()
+        async with self._uow_factory() as uow:
+            used = await uow.config.get_counter(f"cse_quota:{date_pt}")
+        limit = self._settings.google_cse_daily_limit
+        cse_enabled = "google_cse" in self._search.configured_providers
+        return {
+            "providers": self._search.configured_providers,
+            "google_cse": {
+                "enabled": cse_enabled,
+                "date_pt": date_pt,
+                "used": used,
+                "daily_limit": limit,
+                "remaining": max(0, limit - used),
+            },
+        }
+
+    async def test_search(
+        self,
+        *,
+        query: str,
+        limit: int = 10,
+        provider_hint: str | None = None,
+    ) -> dict[str, Any]:
+        results = await self._search.search(
+            query.strip(), limit=min(limit, 10), provider_hint=provider_hint
+        )
+        status = await self.get_search_status()
+        return {
+            "query": query.strip(),
+            "provider_used": results[0].provider if results else None,
+            "results": [
+                {
+                    "url": r.url,
+                    "title": r.title,
+                    "snippet": r.snippet,
+                    "rank": r.rank,
+                    "provider": r.provider,
+                }
+                for r in results
+            ],
+            "status": status,
+        }
 
     async def list_queries(self) -> list[dict[str, Any]]:
         async with self._uow_factory() as uow:

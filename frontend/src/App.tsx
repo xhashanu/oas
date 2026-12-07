@@ -10,6 +10,7 @@ import {
 import { DraftsView } from "./views/DraftsView";
 import { JobsView } from "./views/JobsView";
 import { LoginView } from "./views/LoginView";
+import { MailboxView } from "./views/MailboxView";
 import { OverviewView } from "./views/OverviewView";
 import { ProspectsView } from "./views/ProspectsView";
 import { QueriesSuppressionView } from "./views/QueriesSuppressionView";
@@ -19,6 +20,7 @@ import { WorkspacesView } from "./views/WorkspacesView";
 
 const TABS = [
   { id: "overview", label: "Overview" },
+  { id: "mailbox", label: "Mailbox" },
   { id: "drafts", label: "Drafts" },
   { id: "prospects", label: "Prospects" },
   { id: "replies", label: "Replies" },
@@ -42,6 +44,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "error" } | null>(null);
+  const [mailboxTarget, setMailboxTarget] = useState<{ accountId?: number; threadId?: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   const notify = useCallback((msg: string, kind: "info" | "error" = "info") => {
@@ -212,9 +215,25 @@ export function App() {
             onNotify={notify}
           />
         )}
+        {tab === "mailbox" && (
+          <MailboxView
+            onNotify={notify}
+            onNavigate={navigate}
+            initialThread={mailboxTarget}
+            onClearInitialThread={() => setMailboxTarget(null)}
+          />
+        )}
         {tab === "drafts" && <DraftsView onNotify={notify} />}
         {tab === "prospects" && <ProspectsView onNotify={notify} onNavigate={navigate} />}
-        {tab === "replies" && <RepliesView onNotify={notify} />}
+        {tab === "replies" && (
+          <RepliesView
+            onNotify={notify}
+            onOpenMailboxThread={(accountId, threadId) => {
+              setMailboxTarget({ accountId, threadId });
+              navigate("mailbox");
+            }}
+          />
+        )}
         {tab === "queries" && <QueriesSuppressionView onNotify={notify} />}
         {tab === "jobs" && <JobsView onNotify={notify} />}
         {tab === "workspaces" && <WorkspacesView onNotify={notify} />}

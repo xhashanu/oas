@@ -29,6 +29,15 @@ class ProspectRepository(BaseRepository):
         )
         return await self._row_to_dict(stmt)
 
+    async def find_by_contact_email(self, email: str) -> dict[str, Any] | None:
+        stmt = (
+            select(Prospect)
+            .where(func.lower(Prospect.contact_email) == email.strip().lower())
+            .order_by(Prospect.id.asc())
+            .limit(1)
+        )
+        return await self._row_to_dict(stmt)
+
     async def list_filtered(
         self,
         *,

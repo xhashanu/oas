@@ -23,7 +23,9 @@ export function DraftsView({
       setDrafts(dRes.drafts);
       const outreachAccts = wRes.workspaces.filter((w) => w.account_role !== "workspace_ops");
       setWorkspaces(outreachAccts);
-      if (!batchAccount && outreachAccts.length > 0) {
+      if (outreachAccts.length === 0) {
+        setBatchAccount("");
+      } else if (!batchAccount || !outreachAccts.some((w) => w.label === batchAccount)) {
         setBatchAccount(outreachAccts[0].label);
       }
       if (dRes.drafts.length > 0) {
@@ -89,8 +91,9 @@ export function DraftsView({
 
   const handleSendNow = async () => {
     if (!selected) return;
+    const chosen = workspaces.find((w) => w.label === batchAccount);
     try {
-      await api.sendDraftNow(selected.id);
+      await api.sendDraftNow(selected.id, chosen?.id);
       onNotify(`Draft #${selected.id} dispatched via Gmail API`);
       await load();
     } catch (err) {

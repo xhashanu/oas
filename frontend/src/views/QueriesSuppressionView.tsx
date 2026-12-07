@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { Play, Trash2 } from "lucide-react";
-import { api, QueryItem, SuppressionItem } from "../api/client";
+import { Play, Search, Trash2 } from "lucide-react";
+import {
+  api,
+  QueryItem,
+  SearchStatusResponse,
+  SuppressionItem,
+  TestSearchResultItem,
+} from "../api/client";
 import { Card, formatTime } from "../components/ui";
 
 export function QueriesSuppressionView({
@@ -13,14 +19,45 @@ export function QueriesSuppressionView({
   const [queryText, setQueryText] = useState("");
   const [supValue, setSupValue] = useState("");
   const [checkResult, setCheckResult] = useState<string | null>(null);
+  const [searchStatus, setSearchStatus] = useState<SearchStatusResponse | null>(null);
+  const [testQuery, setTestQuery] = useState("");
+  const [testProvider, setTestProvider] = useState("");
+  const [testResults, setTestResults] = useState<TestSearchResultItem[] | null>(null);
+  const [usedProvider, setUsedProvider] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
 
   const load = async () => {
     try {
-      const [qRes, sRes] = await Promise.all([api.listQueries(), api.listSuppression()]);
+      const [qRes, sRes, stRes] = await Promise.all([
+        api.listQueries(),
+        api.listSuppression(),
+        api.getSearchStatus(),
+      ]);
       setQueries(qRes.queries);
       setSuppressions(sRes.entries);
+      setSearchStatus(stRes);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load data", "error");
+    }
+  };
+
+  const handleTestSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testQuery.trim()) return;
+    setSearching(true);
+    try {
+      const res = await api.runTestSearch({
+        query: testQuery.trim(),
+        limit: 10,
+        provider_hint: testProvider || null,
+      });
+      setTestResults(res.results);
+      setUsedProvider(res.provider_used);
+      setSearchStatus(res.status);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Search test failed", "error");
+    } finally {
+      setSearching(false);
     }
   };
 
@@ -78,7 +115,85 @@ export function QueriesSuppressionView({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div className="space-y-6">
+      <Card
+        title="Search Providers & Google Custom Search Quota (100/day PT)"
+        subtitle={
+          searchStatus
+            ? `Active providers: ${searchStatus.providers.join(" -> ")} · Resets midnight America/Los_Angeles`
+            : "Loading search quota..."
+        }
+        actions={
+          searchStatus && (
+            <span
+              className={`px-2.5 py-1 rounded-lg border text-xs font-mono ${
+                searchStatus.google_cse.enabled
+                  ? searchStatus.google_cse.remaining > 0
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-amber-50 border-amber-200 text-amber-800"
+                  : "bg-slate-50 border-slate-200 text-slate-600"
+              }`}
+            >
+              Google CSE ({searchStatus.google_cse.date_pt} PT): {searchStatus.google_cse.used} /{" "}
+              {searchStatus.google_cse.daily_limit} used ({searchStatus.google_cse.remaining} left)
+            </span>
+          )
+        }
+      >
+        <form onSubmit={handleTestSearch} className="flex flex-wrap gap-2">
+          <input
+            value={testQuery}
+            onChange={(e) => setTestQuery(e.target.value)}
+            placeholder='Run live search test (e.g. "unit converter" site:.edu)'
+            className="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-xs"
+          />
+          <select
+            value={testProvider}
+            onChange={(e) => setTestProvider(e.target.value)}
+            className="px-2.5 py-2 border border-slate-300 rounded-lg text-xs bg-white"
+          >
+            <option value="">Auto Router</option>
+            {(searchStatus?.providers ?? []).map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+          <button
+            type="submit"
+            disabled={searching}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium"
+          >
+            <Search className="w-3.5 h-3.5" /> {searching ? "Searching..." : "Test Search"}
+          </button>
+        </form>
+        {testResults && (
+          <div className="mt-4 space-y-2">
+            <p className="text-xs text-slate-600">
+              Provider used: <span className="font-mono font-semibold">{usedProvider ?? "none"}</span> ·{" "}
+              {testResults.length} results
+            </p>
+            <div className="space-y-1.5 max-h-60 overflow-y-auto">
+              {testResults.map((r) => (
+                <div key={r.url} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                  <a
+                    href={r.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-semibold text-indigo-700 hover:underline"
+                  >
+                    {r.rank}. {r.title || r.url}
+                  </a>
+                  <p className="text-[11px] font-mono text-slate-500 truncate">{r.url}</p>
+                  {r.snippet && <p className="text-slate-600 mt-0.5">{r.snippet}</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Card>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <Card title="Discovery Query Queue" subtitle="SSRF-safe search queries run by workers">
         <form onSubmit={addQuery} className="flex gap-2 mb-4">
           <input
@@ -178,6 +293,7 @@ export function QueriesSuppressionView({
           {suppressions.length === 0 && <p className="text-xs text-slate-500">Suppression list is empty.</p>}
         </div>
       </Card>
+    </div>
     </div>
   );
 }

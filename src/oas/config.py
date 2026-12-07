@@ -98,11 +98,46 @@ class Settings(BaseSettings):
     telegram_admin_chat_ids: list[int] = Field(default_factory=list)
 
     # Search Providers & Optional LLM Classifier
+    serper_api_key: SecretStr | None = None
     serpapi_key: SecretStr | None = None
     brave_api_key: SecretStr | None = None
+    google_cse_api_key: SecretStr | None = None
+    google_cse_cx: str | None = None
+    google_cse_daily_limit: int = Field(default=100, ge=1, le=10000)
     llm_api_key: SecretStr | None = None
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
+
+    @field_validator(
+        "unsubscribe_email",
+        "redis_url",
+        "prod_db_url",
+        "catalog_json_path",
+        "api_key",
+        "agent_key",
+        "dashboard_key",
+        "jwt_secret",
+        "vault_key",
+        "google_oauth_client_id",
+        "google_oauth_client_secret",
+        "google_oauth_redirect_uri",
+        "repo_path",
+        "github_token",
+        "github_repo",
+        "telegram_bot_token",
+        "serper_api_key",
+        "serpapi_key",
+        "brave_api_key",
+        "google_cse_api_key",
+        "google_cse_cx",
+        "llm_api_key",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("env", mode="before")
     @classmethod

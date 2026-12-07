@@ -29,6 +29,7 @@ from oas.domain.errors import (
     ExternalRateLimitError,
     NotFoundError,
     PolicyDeniedError,
+    ValidationError,
     WorkspaceAuthError,
 )
 from oas.domain.guardrails import GuardrailPolicyEngine
@@ -37,6 +38,21 @@ from oas.infra.gmail_client import WorkspaceApiClient
 from oas.observability import EMAILS_SENT_TOTAL, GUARDRAIL_DENIALS_TOTAL
 from oas.services.config_service import ConfigService
 from oas.services.draft_service import UNSUBSCRIBE_URL_PLACEHOLDER
+
+
+def _normalize_reply_subject(subject: str) -> str:
+    cleaned = subject.strip()
+    if cleaned.lower().startswith("re:"):
+        return cleaned
+    return f"Re: {cleaned}" if cleaned else "Re: (no subject)"
+
+
+def _validate_clean_header(value: str | None, field: str) -> str | None:
+    if value is None:
+        return None
+    if "\r" in value or "\n" in value:
+        raise ValidationError(f"Header '{field}' must not contain CR or LF characters")
+    return value.strip()
 
 
 def _render_body_with_unsubscribe(body_text: str, unsubscribe_url: str) -> str:
@@ -125,6 +141,17 @@ class OutreachService:
                 return {"enqueued": 0, "job_ids": [], "reason": "Rolling 24h cap reached"}
 
             candidates = await uow.drafts.list_approved_for_domain(acct.domain, limit=batch_limit)
+            if len(candidates) < batch_limit and acct.domain != self._settings.site_domain:
+                site_domain_owner = any(
+                    a.domain == self._settings.site_domain
+                    and a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+                    for a in await uow.workspaces.list_active_syncable()
+                )
+                if not site_domain_owner:
+                    extra = await uow.drafts.list_approved_for_domain(
+                        self._settings.site_domain, limit=batch_limit - len(candidates)
+                    )
+                    candidates.extend(extra)
             latest_sched = await uow.jobs.get_latest_scheduled_at("send_email")
             cursor_time = max(now, latest_sched) if latest_sched else now
 
@@ -216,13 +243,29 @@ class OutreachService:
             if account_id is not None:
                 acct = await uow.workspaces.get_by_id(account_id)
             else:
-                for cand in await uow.workspaces.list_active_syncable():
-                    if cand.domain == draft["sender_domain"] and cand.account_role in {
-                        AccountRole.OUTREACH.value,
-                        AccountRole.BOTH.value,
-                    }:
+                outreach_candidates = [
+                    cand
+                    for cand in await uow.workspaces.list_active_syncable()
+                    if cand.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+                ]
+                domain_matches = [
+                    cand for cand in outreach_candidates if cand.domain == draft["sender_domain"]
+                ]
+                pool = domain_matches or (
+                    outreach_candidates
+                    if draft["sender_domain"] == self._settings.site_domain
+                    else []
+                )
+                for cand in pool:
+                    cand_sent = await uow.outreach.count_sent_since(
+                        workspace_account_id=cand.id, since=since_24h
+                    )
+                    cand_limit = min(cand.daily_cap, 500 if cand.is_trial_account else 2000)
+                    if cand_sent < cand_limit:
                         acct = cand
                         break
+                if acct is None and pool:
+                    acct = pool[0]
             if acct is None:
                 raise NotFoundError(
                     f"No active outreach workspace account found for domain '{draft['sender_domain']}'"
@@ -469,3 +512,246 @@ class OutreachService:
             "active_days": active_days,
             "bounce_rate_7d_pct": round(bounce_pct, 2),
         }
+
+    async def send_manual_email(
+        self,
+        *,
+        account_id: int,
+        to_email: str,
+        subject: str,
+        body_text: str,
+        gmail_thread_id: str | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+        include_unsubscribe: bool = False,
+        override_warmup: bool = False,
+        idempotency_key: str | None = None,
+        actor_id: str,
+        actor_scopes: set[str] | None = None,
+        correlation_id: str = "manual-send",
+    ) -> dict[str, Any]:
+        """Send a guarded 1-to-1 manual email or thread reply with double-click idempotency."""
+        scopes = actor_scopes or set()
+        if "admin:*" not in scopes and "outreach:approve" not in scopes:
+            raise PolicyDeniedError(
+                "OWNER_APPROVAL_REQUIRED",
+                "Sending manual emails requires outreach:approve or admin:* scope",
+                status_code=403,
+            )
+
+        clean_to = (_validate_clean_header(to_email, "To") or "").lower()
+        if "@" not in clean_to or " " in clean_to:
+            raise ValidationError("Invalid recipient email address")
+        recipient_domain = clean_to.split("@", 1)[1]
+
+        clean_subject = _validate_clean_header(subject, "Subject") or ""
+        if not clean_subject:
+            raise ValidationError("Subject must not be empty")
+        if not body_text.strip():
+            raise ValidationError("Email body must not be empty")
+        clean_in_reply_to = _validate_clean_header(in_reply_to, "In-Reply-To")
+        clean_references = _validate_clean_header(references, "References")
+        clean_idem = (idempotency_key or "").strip() or None
+
+        is_reply = bool(gmail_thread_id and gmail_thread_id.strip())
+        clean_thread = gmail_thread_id.strip() if is_reply and gmail_thread_id else None
+        if is_reply:
+            clean_subject = _normalize_reply_subject(clean_subject)
+
+        cfg = await self._config_service.get_runtime_config()
+        if cfg.outbound_paused:
+            raise PolicyDeniedError(
+                "OUTBOUND_PAUSED", cfg.pause_reason or "Global outbound is paused"
+            )
+
+        now = utcnow()
+        since_24h = now - timedelta(hours=24)
+        since_7d = now - timedelta(days=7)
+
+        # Pre-flight idempotency + account checks, then verify thread ownership outside TX
+        async def _check_idempotency_and_account(
+            uow: Any,
+        ) -> tuple[Any | None, dict[str, Any] | None]:
+            if clean_idem:
+                existing_req = await uow.outreach.get_by_client_request_id(clean_idem)
+                if existing_req is not None:
+                    if existing_req["status"] in {"sent", "sending"}:
+                        return None, existing_req
+                    raise ConflictError(
+                        f"Manual request '{clean_idem}' previously failed; retry with a new request ID"
+                    )
+            found = await uow.workspaces.get_by_id(account_id)
+            if found is None:
+                raise NotFoundError(f"Workspace account #{account_id} not found")
+            if found.account_role == AccountRole.WORKSPACE_OPS.value:
+                raise PolicyDeniedError(
+                    "ACCOUNT_ROLE_FORBIDDEN",
+                    f"Workspace account '{found.label}' has role 'workspace_ops' and cannot send email",
+                    status_code=403,
+                )
+            if found.status != AccountStatus.ACTIVE.value:
+                raise PolicyDeniedError(
+                    "WORKSPACE_ACCOUNT_INACTIVE",
+                    f"Workspace account '{found.label}' status is '{found.status}'",
+                    status_code=403,
+                )
+            return found, None
+
+        async with self._uow_factory() as uow:
+            _, cached_resp = await _check_idempotency_and_account(uow)
+            if cached_resp is not None:
+                return cached_resp
+
+        if clean_thread:
+            await self._gmail.gmail_verify_thread_exists(account_id, clean_thread)
+
+        # --- Phase 1: Guardrail Evaluation & DB Reservation ---
+        async with self._uow_factory() as uow:
+            acct, cached_resp = await _check_idempotency_and_account(uow)
+            if cached_resp is not None:
+                return cached_resp
+            assert acct is not None
+
+            sup = await uow.suppression.find_matching_values(clean_to)
+            sup |= await uow.suppression.find_matching_values(recipient_domain)
+            if sup:
+                GUARDRAIL_DENIALS_TOTAL.labels(action="manual.send", code="SUPPRESSED_TARGET").inc()
+                raise PolicyDeniedError(
+                    "SUPPRESSED_TARGET",
+                    f"Recipient '{clean_to}' matches active suppression entry ({sorted(sup)[0]})",
+                    status_code=403,
+                )
+
+            sent_24h = await uow.outreach.count_sent_since(
+                workspace_account_id=acct.id, since=since_24h
+            )
+            bounced_7d, total_7d = await uow.outreach.bounce_stats_since(acct.id, since_7d)
+            bounce_pct = (bounced_7d / total_7d * 100.0) if total_7d > 0 else 0.0
+            if bounce_pct >= cfg.bounce_rate_breaker_pct:
+                await uow.config.set_keys(
+                    {
+                        "outbound_paused": True,
+                        "pause_reason": f"Auto-paused: 7d bounce rate {bounce_pct:.2f}% >= {cfg.bounce_rate_breaker_pct:.2f}%",
+                    },
+                    actor_id="system:circuit_breaker",
+                )
+                raise PolicyDeniedError(
+                    "BOUNCE_CIRCUIT_BREAKER",
+                    f"Account 7d bounce rate {bounce_pct:.2f}% reached circuit breaker",
+                    status_code=403,
+                )
+
+            hard_ceiling = 500 if acct.is_trial_account else 2000
+            cap_limit = hard_ceiling if override_warmup else min(acct.daily_cap, hard_ceiling)
+            if sent_24h >= cap_limit:
+                raise PolicyDeniedError(
+                    "WARMUP_CAP_EXCEEDED",
+                    f"Rolling 24h cap reached ({sent_24h}/{cap_limit})",
+                    status_code=403,
+                )
+
+            linked_prospect_id: int | None = None
+            if clean_thread:
+                corr_sent = await uow.outreach.find_for_reply_correlation(
+                    gmail_thread_id=clean_thread,
+                    candidate_message_ids=[],
+                    from_email=None,
+                )
+                if corr_sent and corr_sent.get("prospect_id"):
+                    linked_prospect_id = int(corr_sent["prospect_id"])
+            if linked_prospect_id is None:
+                matched_prospect = await uow.prospects.find_by_contact_email(clean_to)
+                if matched_prospect:
+                    linked_prospect_id = int(matched_prospect["id"])
+
+            message_id = make_msgid(domain=acct.domain)
+            unsub_token = secrets.token_urlsafe(24) if include_unsubscribe else None
+            send_source = "reply" if clean_thread else "manual"
+
+            reserved = await uow.outreach.reserve_manual_send(
+                workspace_account_id=acct.id,
+                prospect_id=linked_prospect_id,
+                send_source=send_source,
+                client_request_id=clean_idem,
+                sender_domain=acct.domain,
+                from_email=acct.email_address,
+                to_email=clean_to,
+                recipient_domain=recipient_domain,
+                subject=clean_subject,
+                message_id=message_id,
+                unsubscribe_token=unsub_token,
+                thread_id=clean_thread or message_id,
+            )
+            email_id = int(reserved["id"])
+            acct_from_name = acct.from_name
+            acct_from_email = acct.email_address
+            acct_domain = acct.domain
+
+        # --- Phase 2: Network Dispatch outside DB transaction ---
+        unsubscribe_url: str | None = None
+        unsubscribe_email: str | None = None
+        final_body = body_text.strip()
+        if include_unsubscribe and unsub_token:
+            unsubscribe_url = f"{self._settings.public_base_url.rstrip('/')}/u/{unsub_token}"
+            unsubscribe_email = self._settings.unsubscribe_email or acct_from_email
+            final_body = _render_body_with_unsubscribe(final_body, unsubscribe_url)
+
+        try:
+            send_result = await self._gmail.send_message(
+                account_id=account_id,
+                from_name=acct_from_name,
+                from_email=acct_from_email,
+                to_email=clean_to,
+                subject=clean_subject,
+                body_text=final_body,
+                body_html=None,
+                message_id=message_id,
+                unsubscribe_url=unsubscribe_url,
+                unsubscribe_email=unsubscribe_email,
+                in_reply_to=clean_in_reply_to,
+                references=clean_references or clean_in_reply_to,
+                gmail_thread_id=clean_thread,
+            )
+        except (ExternalRateLimitError, WorkspaceAuthError, httpx.HTTPError) as exc:
+            async with self._uow_factory() as uow:
+                await uow.outreach.mark_failed(email_id, str(exc))
+                EMAILS_SENT_TOTAL.labels(sender_domain=acct_domain, status="failed").inc()
+            raise
+
+        # --- Phase 3: Finalization, Auto-Reply Linking & Audit ---
+        async with self._uow_factory() as uow:
+            final_email = await uow.outreach.mark_sent(
+                email_id,
+                gmail_message_id=send_result["gmail_message_id"],
+                gmail_thread_id=send_result["gmail_thread_id"],
+            )
+            replies_handled = 0
+            if clean_thread:
+                replies_handled = await uow.replies.mark_thread_handled_by_reply(
+                    workspace_account_id=account_id,
+                    gmail_thread_id=clean_thread,
+                    actor_id=actor_id,
+                )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope="outreach:approve",
+                action="manual_email.sent",
+                entity_type="emails_sent",
+                entity_id=email_id,
+                after={
+                    "send_source": send_source,
+                    "to_email": clean_to,
+                    "prospect_id": linked_prospect_id,
+                    "gmail_message_id": send_result["gmail_message_id"],
+                    "gmail_thread_id": send_result["gmail_thread_id"],
+                    "replies_marked_handled": replies_handled,
+                },
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "manual_email.sent", "payload": final_email},
+            )
+            EMAILS_SENT_TOTAL.labels(sender_domain=acct_domain, status="sent").inc()
+
+        return dict(final_email or {})

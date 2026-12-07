@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import email
+import email.policy
+import json
 from datetime import timedelta
 
 import httpx
@@ -13,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from oas.config import Settings
 from oas.container import ServiceContainer, build_container
-from oas.db.models import utcnow
+from oas.db.models import Reply, utcnow
 from oas.domain.enums import AccountRole, AccountStatus, DraftStatus, ProspectStatus
 from oas.infra.gmail_client import GMAIL_API_BASE
 from oas.transport.api.app import create_app
@@ -241,3 +244,472 @@ def test_websocket_ticket_auth_and_single_use_rejection(migrated_settings: Setti
 
     # Confirm base64 sanity on health readiness when no container left dangling
     assert base64.b64encode(b"ok") == b"b2s="
+
+
+async def test_multi_account_add_duplicate_conflict_and_safe_remove(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+) -> None:
+    app = create_app(migrated_settings, container=container)
+    dash_headers = {"Authorization": f"Bearer {migrated_settings.dashboard_key.get_secret_value()}"}
+    agent_headers = {"Authorization": f"Bearer {migrated_settings.agent_key.get_secret_value()}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://oas.example.org",
+    ) as client:
+        # Register multiple Gmail / Workspace accounts via REST API
+        w1 = await client.post(
+            "/api/v1/workspaces",
+            headers=dash_headers,
+            json={
+                "label": "gmail-1",
+                "email_address": "sales1@gmail.com",
+                "from_name": "Ashanul One",
+                "account_role": "outreach",
+            },
+        )
+        w2 = await client.post(
+            "/api/v1/workspaces",
+            headers=dash_headers,
+            json={
+                "label": "gmail-2",
+                "email_address": "sales2@gmail.com",
+                "from_name": "Ashanul Two",
+                "account_role": "both",
+            },
+        )
+        assert w1.status_code == 200
+        assert w2.status_code == 200
+        id1 = int(w1.json()["id"])
+        id2 = int(w2.json()["id"])
+
+        # Duplicate label or duplicate email cleanly returns 409 Conflict
+        dup_label = await client.post(
+            "/api/v1/workspaces",
+            headers=dash_headers,
+            json={
+                "label": "gmail-1",
+                "email_address": "other@gmail.com",
+                "from_name": "Dup",
+            },
+        )
+        assert dup_label.status_code == 409
+
+        dup_email = await client.post(
+            "/api/v1/workspaces",
+            headers=dash_headers,
+            json={
+                "label": "gmail-3",
+                "email_address": "SALES2@gmail.com",
+                "from_name": "Dup",
+            },
+        )
+        assert dup_email.status_code == 409
+
+        # Activate gmail-1, send an email, and queue another draft to verify safe detach + cancel on delete
+        enc = container.vault.encrypt_json(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "access_token": "tok",
+                "refresh_token": "rtok",
+            }
+        )
+        async with container.uow_factory() as uow:
+            await uow.workspaces.update_fields(
+                id1,
+                encrypted_creds=enc,
+                token_expires_at=utcnow() + timedelta(hours=1),
+                status=AccountStatus.ACTIVE.value,
+            )
+
+        p1 = await client.post(
+            "/api/v1/prospects",
+            headers=agent_headers,
+            json={
+                "target_url": "https://multi-acct.org/links",
+                "contact_email": "bob@multi-acct.org",
+                "broken_url": "https://dead.example/x",
+            },
+        )
+        p2 = await client.post(
+            "/api/v1/prospects",
+            headers=agent_headers,
+            json={
+                "target_url": "https://multi-acct-2.org/links",
+                "contact_email": "carol@multi-acct-2.org",
+                "broken_url": "https://dead.example/y",
+            },
+        )
+        d1 = await client.post(
+            "/api/v1/drafts",
+            headers=agent_headers,
+            json={"prospect_id": int(p1.json()["id"]), "step_number": 1},
+        )
+        d2 = await client.post(
+            "/api/v1/drafts",
+            headers=agent_headers,
+            json={"prospect_id": int(p2.json()["id"]), "step_number": 1},
+        )
+        d1_id = int(d1.json()["id"])
+        d2_id = int(d2.json()["id"])
+        await client.post(f"/api/v1/drafts/{d1_id}/approve", headers=dash_headers)
+        await client.post(f"/api/v1/drafts/{d2_id}/approve", headers=dash_headers)
+
+        with respx.mock(assert_all_called=True) as router:
+            router.post(f"{GMAIL_API_BASE}/messages/send").mock(
+                return_value=httpx.Response(200, json={"id": "gm-m1", "threadId": "th-m1"})
+            )
+            send_res = await client.post(
+                f"/api/v1/drafts/{d1_id}/send",
+                headers=dash_headers,
+                json={"account_id": id1},
+            )
+        assert send_res.status_code == 200
+
+        q_res = await client.post(
+            "/api/v1/drafts/send-batch",
+            headers=dash_headers,
+            json={"account_label": "gmail-1", "limit": 5},
+        )
+        assert q_res.json()["enqueued"] == 1
+        queued_job_id = int(q_res.json()["job_ids"][0])
+
+        async with container.uow_factory() as uow:
+            sent_row = await uow.outreach.get_by_draft_id(d1_id)
+        assert sent_row is not None
+        unsub_token = str(sent_row["unsubscribe_token"])
+
+        # Remove gmail-1 via DELETE API
+        del_res = await client.delete(f"/api/v1/workspaces/{id1}", headers=dash_headers)
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] is True
+
+        # Only gmail-2 remains
+        remaining = await client.get("/api/v1/workspaces", headers=dash_headers)
+        assert [w["id"] for w in remaining.json()["workspaces"]] == [id2]
+
+        # Queued job cancelled and draft reverted to approved
+        assert (await container.jobs.get_job(queued_job_id))["status"] == "cancelled"
+        async with container.uow_factory() as uow:
+            d2_reverted = await uow.drafts.get_by_id(d2_id)
+            detached_sent = await uow.outreach.get_by_draft_id(d1_id)
+        assert d2_reverted is not None
+        assert d2_reverted["status"] == DraftStatus.APPROVED.value
+        assert detached_sent is not None
+        assert detached_sent["workspace_account_id"] is None
+
+        # Pre-existing RFC 8058 unsubscribe link still works after account deletion
+        unsub_res = await client.post(
+            f"/u/{unsub_token}", data={"List-Unsubscribe": "One-Click"}
+        )
+        assert unsub_res.status_code == 200
+
+        # Deleting missing ID -> 404
+        missing_del = await client.delete(f"/api/v1/workspaces/{id1}", headers=dash_headers)
+        assert missing_del.status_code == 404
+
+
+async def test_mailbox_threads_manual_send_idempotency_and_campaign_isolation(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+) -> None:
+    app = create_app(migrated_settings, container=container)
+    dash_headers = {"Authorization": f"Bearer {migrated_settings.dashboard_key.get_secret_value()}"}
+    agent_headers = {"Authorization": f"Bearer {migrated_settings.agent_key.get_secret_value()}"}
+
+    outreach_acct = await container.workspaces.create_oauth_account(
+        label="mail-outreach",
+        email_address="sender@toolbox24.org",
+        from_name="Ashanul",
+        account_role=AccountRole.OUTREACH,
+        actor_id="owner",
+        actor_scope="dashboard:write",
+        correlation_id="mb-1",
+    )
+    ops_acct = await container.workspaces.create_oauth_account(
+        label="mail-ops",
+        email_address="ops@toolbox24.org",
+        from_name="Ops",
+        account_role=AccountRole.WORKSPACE_OPS,
+        actor_id="owner",
+        actor_scope="dashboard:write",
+        correlation_id="mb-2",
+    )
+    for acct_obj in (outreach_acct, ops_acct):
+        enc = container.vault.encrypt_json(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "access_token": "tok",
+                "refresh_token": "rtok",
+            }
+        )
+        async with container.uow_factory() as uow:
+            await uow.workspaces.update_fields(
+                int(acct_obj["id"]),
+                encrypted_creds=enc,
+                token_expires_at=utcnow() + timedelta(hours=1),
+                status=AccountStatus.ACTIVE.value,
+            )
+
+    outreach_id = int(outreach_acct["id"])
+    ops_id = int(ops_acct["id"])
+
+    # Seed prospect + open synced reply in thread th-inbound-1 + suppressed target
+    prospect = await container.prospects.create_prospect(
+        target_url="https://lead-site.org/resources",
+        contact_email="lead@lead-site.org",
+        contact_name="Jordan",
+        broken_url="https://dead.example/calc",
+        actor_id="hermes",
+        actor_scope="agent:execute",
+        correlation_id="mb-p1",
+    )
+    prospect_id = int(prospect["id"])
+    await container.suppression.add_entry(
+        value="blocked@spam.org",
+        reason="manual",
+        actor_id="owner",
+        actor_scope="dashboard:write",
+        correlation_id="mb-sup",
+    )
+    async with container.uow_factory() as uow:
+        synced_reply = await uow.replies.create(
+            Reply(
+                email_sent_id=None,
+                prospect_id=prospect_id,
+                workspace_account_id=outreach_id,
+                gmail_message_id="gm-in-99",
+                gmail_thread_id="th-inbound-1",
+                message_id="<in-99@lead-site.org>",
+                from_email="lead@lead-site.org",
+                subject="Quick Question",
+                body_text="Do you have an API?",
+                classification="question",
+                confidence=0.9,
+                status="new",
+                received_at=utcnow(),
+            )
+        )
+    reply_id = int(synced_reply["id"])
+
+    def _b64(text: str) -> str:
+        return base64.urlsafe_b64encode(text.encode("utf-8")).rstrip(b"=").decode("ascii")
+
+    oversized_plain = "A" * (270 * 1024)
+    sent_raw_captures: list[str] = []
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://oas.example.org",
+    ) as client:
+        # Search status endpoint
+        st_resp = await client.get("/api/v1/queries/search-status", headers=dash_headers)
+        assert st_resp.status_code == 200
+        assert st_resp.json()["google_cse"]["daily_limit"] == 100
+
+        # 1) Gmail thread listing + full decode (256 KiB cap, HTML, attachments) + Mark Read
+        with respx.mock(assert_all_called=True) as router:
+            router.get(f"{GMAIL_API_BASE}/threads").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "threads": [{"id": "th-inbound-1", "snippet": "Do you have an API?"}],
+                        "resultSizeEstimate": 1,
+                    },
+                )
+            )
+            full_thread_payload = {
+                "id": "th-inbound-1",
+                "messages": [
+                    {
+                        "id": "gm-in-99",
+                        "threadId": "th-inbound-1",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "snippet": "Do you have an API?",
+                        "payload": {
+                            "mimeType": "multipart/mixed",
+                            "headers": [
+                                {"name": "From", "value": "Jordan <lead@lead-site.org>"},
+                                {"name": "To", "value": "sender@toolbox24.org"},
+                                {"name": "Subject", "value": "Quick Question"},
+                                {"name": "Date", "value": "Mon, 07 Dec 2026 12:00:00 +0000"},
+                                {"name": "Message-ID", "value": "<in-99@lead-site.org>"},
+                            ],
+                            "parts": [
+                                {
+                                    "mimeType": "text/plain",
+                                    "body": {"data": _b64(oversized_plain)},
+                                },
+                                {
+                                    "mimeType": "text/html",
+                                    "body": {"data": _b64("<p>Hello <b>world</b></p>")},
+                                },
+                                {
+                                    "filename": "spec.pdf",
+                                    "mimeType": "application/pdf",
+                                    "body": {"attachmentId": "att-1", "size": 12345},
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+            router.get(f"{GMAIL_API_BASE}/threads/th-inbound-1").mock(
+                return_value=httpx.Response(200, json=full_thread_payload)
+            )
+            router.post(f"{GMAIL_API_BASE}/threads/th-inbound-1/modify").mock(
+                return_value=httpx.Response(200, json={"id": "th-inbound-1"})
+            )
+
+            threads_res = await client.get(
+                f"/api/v1/workspaces/{outreach_id}/threads?folder=inbox",
+                headers=dash_headers,
+            )
+            assert threads_res.status_code == 200
+            t_list = threads_res.json()["threads"]
+            assert len(t_list) == 1
+            assert t_list[0]["is_unread"] is True
+            assert t_list[0]["message_count"] == 1
+
+            detail_res = await client.get(
+                f"/api/v1/workspaces/{outreach_id}/threads/th-inbound-1",
+                headers=dash_headers,
+            )
+            assert detail_res.status_code == 200
+            msg = detail_res.json()["messages"][0]
+            assert msg["body_truncated"] is True
+            assert len(msg["body_text"].encode("utf-8")) <= 256 * 1024
+            assert "<p>Hello" in msg["body_html"]
+            assert msg["attachments"] == [
+                {"filename": "spec.pdf", "mime_type": "application/pdf", "size": 12345}
+            ]
+
+            read_res = await client.post(
+                f"/api/v1/workspaces/{outreach_id}/threads/th-inbound-1/read",
+                headers=dash_headers,
+                json={"unread": False},
+            )
+            assert read_res.status_code == 200
+
+        # 2) Guardrails on manual send: workspace_ops, agent key, suppressed target, CRLF injection
+        ops_send = await client.post(
+            f"/api/v1/workspaces/{ops_id}/messages/send",
+            headers=dash_headers,
+            json={"to_email": "x@example.org", "subject": "Hi", "body_text": "Test"},
+        )
+        assert ops_send.status_code == 403
+
+        agent_send = await client.post(
+            f"/api/v1/workspaces/{outreach_id}/messages/send",
+            headers=agent_headers,
+            json={"to_email": "x@example.org", "subject": "Hi", "body_text": "Test"},
+        )
+        assert agent_send.status_code == 403
+
+        sup_send = await client.post(
+            f"/api/v1/workspaces/{outreach_id}/messages/send",
+            headers=dash_headers,
+            json={"to_email": "blocked@spam.org", "subject": "Hi", "body_text": "Test"},
+        )
+        assert sup_send.status_code == 403
+
+        crlf_send = await client.post(
+            f"/api/v1/workspaces/{outreach_id}/messages/send",
+            headers=dash_headers,
+            json={
+                "to_email": "x@example.org",
+                "subject": "Hi\r\nBcc: evil@attacker.com",
+                "body_text": "Test",
+            },
+        )
+        assert crlf_send.status_code == 422
+
+        # Wrong thread ownership (404 from Google minimal check) -> 422
+        with respx.mock(assert_all_called=True) as router:
+            router.get(f"{GMAIL_API_BASE}/threads/th-foreign").mock(
+                return_value=httpx.Response(404, json={"error": {"code": 404}})
+            )
+            foreign_res = await client.post(
+                f"/api/v1/workspaces/{outreach_id}/messages/send",
+                headers=dash_headers,
+                json={
+                    "to_email": "lead@lead-site.org",
+                    "subject": "Quick Question",
+                    "body_text": "Replying...",
+                    "gmail_thread_id": "th-foreign",
+                },
+            )
+            assert foreign_res.status_code == 422
+
+        # 3) Valid manual reply: verifies thread check, Re: normalization, no List-Unsubscribe,
+        # auto-links prospect + marks reply handled, and deduplicates double-click UUID
+        def _capture_send(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            sent_raw_captures.append(str(payload["raw"]))
+            return httpx.Response(
+                200, json={"id": "gm-reply-sent-1", "threadId": "th-inbound-1"}
+            )
+
+        with respx.mock(assert_all_called=True) as router:
+            router.get(f"{GMAIL_API_BASE}/threads/th-inbound-1").mock(
+                return_value=httpx.Response(200, json={"id": "th-inbound-1"})
+            )
+            send_route = router.post(f"{GMAIL_API_BASE}/messages/send").mock(
+                side_effect=_capture_send
+            )
+
+            reply_payload = {
+                "to_email": "lead@lead-site.org",
+                "subject": "Quick Question",
+                "body_text": "Yes, our endpoints are live.",
+                "gmail_thread_id": "th-inbound-1",
+                "in_reply_to": "<in-99@lead-site.org>",
+                "include_unsubscribe": False,
+                "idempotency_key": "uuid-manual-reply-1",
+            }
+            r_ok = await client.post(
+                f"/api/v1/workspaces/{outreach_id}/messages/send",
+                headers=dash_headers,
+                json=reply_payload,
+            )
+            assert r_ok.status_code == 200
+            r_data = r_ok.json()
+            assert r_data["send_source"] == "reply"
+            assert r_data["subject"] == "Re: Quick Question"
+            assert r_data["prospect_id"] == prospect_id
+            assert r_data["unsubscribe_token"] is None
+            assert r_data["step_number"] == 0
+
+            # Double-click retry with same idempotency_key must NOT call Gmail API a 2nd time
+            r_dup = await client.post(
+                f"/api/v1/workspaces/{outreach_id}/messages/send",
+                headers=dash_headers,
+                json=reply_payload,
+            )
+            assert r_dup.status_code == 200
+            assert r_dup.json()["id"] == r_data["id"]
+            assert send_route.call_count == 1
+
+        # Verify MIME omits List-Unsubscribe when include_unsubscribe=False
+        raw_b64 = sent_raw_captures[0]
+        mime_bytes = base64.urlsafe_b64decode(raw_b64 + "=" * (-len(raw_b64) % 4))
+        parsed_sent = email.message_from_bytes(mime_bytes, policy=email.policy.default)
+        assert parsed_sent["Subject"] == "Re: Quick Question"
+        assert parsed_sent["List-Unsubscribe"] is None
+
+        # Verify synced reply transitioned to handled
+        async with container.uow_factory() as uow:
+            rep_after = await uow.replies.get_by_id(reply_id)
+        assert rep_after is not None
+        assert rep_after["status"] == "handled"
+        assert rep_after["action_taken"] == "draft_human_reply"
+
+        # 4) Verify campaign KPIs exclude send_source='reply', while Workspace 24h cap includes it
+        ov_res = await client.get("/api/v1/overview?period_days=7", headers=dash_headers)
+        assert ov_res.status_code == 200
+        assert ov_res.json()["current"]["emails_sent"] == 0
+        ws_out = next(w for w in ov_res.json()["workspaces"] if w["label"] == "mail-outreach")
+        assert ws_out["sent_last_24h"] == 1

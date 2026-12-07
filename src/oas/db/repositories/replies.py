@@ -121,6 +121,40 @@ class ReplyRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def detach_workspace_account(self, account_id: int) -> int:
+        stmt = (
+            update(Reply)
+            .where(Reply.workspace_account_id == account_id)
+            .values(workspace_account_id=None)
+        )
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0)
+
+    async def mark_thread_handled_by_reply(
+        self,
+        *,
+        workspace_account_id: int,
+        gmail_thread_id: str,
+        actor_id: str,
+        action_taken: str = "draft_human_reply",
+    ) -> int:
+        stmt = (
+            update(Reply)
+            .where(
+                Reply.workspace_account_id == workspace_account_id,
+                Reply.gmail_thread_id == gmail_thread_id,
+                Reply.status.in_(["new", "triaged"]),
+            )
+            .values(
+                status="handled",
+                handled_by=actor_id,
+                handled_at=utcnow(),
+                action_taken=action_taken,
+            )
+        )
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0)
+
     @staticmethod
     def _model_to_dict(model: Reply) -> dict[str, Any]:
         return {col.name: getattr(model, col.name) for col in Reply.__table__.columns}

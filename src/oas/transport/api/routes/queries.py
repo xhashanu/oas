@@ -30,6 +30,31 @@ class UpdateQueryRequest(BaseModel):
     cadence_hours: int | None = None
 
 
+class TestSearchRequest(BaseModel):
+    query: str
+    limit: int = 10
+    provider_hint: str | None = None
+
+
+@router.get("/search-status")
+async def search_status(
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    return await get_container(request).discovery.get_search_status()
+
+
+@router.post("/test-search")
+async def run_test_search(
+    body: TestSearchRequest,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    return await get_container(request).discovery.test_search(
+        query=body.query, limit=body.limit, provider_hint=body.provider_hint
+    )
+
+
 @router.get("")
 async def list_queries(
     request: Request,

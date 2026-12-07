@@ -4,8 +4,10 @@ import { Card, formatTime, StatusBadge } from "../components/ui";
 
 export function RepliesView({
   onNotify,
+  onOpenMailboxThread,
 }: {
   onNotify: (msg: string, kind?: "info" | "error") => void;
+  onOpenMailboxThread?: (accountId: number, threadId: string) => void;
 }) {
   const [replies, setReplies] = useState<ReplyItem[]>([]);
   const [classification, setClassification] = useState("all");
@@ -117,11 +119,33 @@ export function RepliesView({
                 >
                   Ignore
                 </button>
+                {r.workspace_account_id && r.gmail_thread_id && onOpenMailboxThread && (
+                  <button
+                    onClick={() =>
+                      onOpenMailboxThread(Number(r.workspace_account_id), String(r.gmail_thread_id))
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-medium"
+                  >
+                    View Thread in Mailbox
+                  </button>
+                )}
               </div>
             ) : (
-              <p className="text-xs text-emerald-700">
-                Handled ({r.action_taken ?? "done"}) by {r.handled_by} at {formatTime(r.handled_at)}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-emerald-700">
+                  Handled ({r.action_taken ?? "done"}) by {r.handled_by} at {formatTime(r.handled_at)}
+                </p>
+                {r.workspace_account_id && r.gmail_thread_id && onOpenMailboxThread && (
+                  <button
+                    onClick={() =>
+                      onOpenMailboxThread(Number(r.workspace_account_id), String(r.gmail_thread_id))
+                    }
+                    className="px-2.5 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-medium"
+                  >
+                    View Thread in Mailbox
+                  </button>
+                )}
+              </div>
             )}
           </Card>
         ))}

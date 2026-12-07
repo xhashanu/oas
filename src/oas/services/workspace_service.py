@@ -21,9 +21,10 @@ from oas.domain.enums import (
     AccountAuthType,
     AccountRole,
     AccountStatus,
+    DraftStatus,
     WarmupPhase,
 )
-from oas.domain.errors import NotFoundError, ValidationError, WorkspaceAuthError
+from oas.domain.errors import ConflictError, NotFoundError, ValidationError, WorkspaceAuthError
 from oas.infra.gmail_client import GOOGLE_TOKEN_URL, WorkspaceApiClient
 from oas.infra.vault import VaultCrypto
 
@@ -137,6 +138,10 @@ class WorkspaceService:
             status=AccountStatus.NEEDS_REAUTH.value,
         )
         async with self._uow_factory() as uow:
+            if await uow.workspaces.get_by_label(label.strip()) is not None:
+                raise ConflictError(f"Workspace label '{label.strip()}' is already registered")
+            if await uow.workspaces.get_by_email(email_norm) is not None:
+                raise ConflictError(f"Email '{email_norm}' is already registered")
             created = await uow.workspaces.create(acct)
             serialized = self._serialize_account(created)
             await uow.audit.record(
@@ -148,6 +153,7 @@ class WorkspaceService:
                 entity_id=created.id,
                 after=serialized,
             )
+            await uow.outbox.emit("ws.broadcast", {"type": "workspace.updated", "payload": serialized})
         return serialized
 
     async def create_dwd_account(
@@ -193,6 +199,10 @@ class WorkspaceService:
             status=AccountStatus.ACTIVE.value,
         )
         async with self._uow_factory() as uow:
+            if await uow.workspaces.get_by_label(label.strip()) is not None:
+                raise ConflictError(f"Workspace label '{label.strip()}' is already registered")
+            if await uow.workspaces.get_by_email(email_norm) is not None:
+                raise ConflictError(f"Email '{email_norm}' is already registered")
             created = await uow.workspaces.create(acct)
             serialized = self._serialize_account(created)
             await uow.audit.record(
@@ -204,6 +214,7 @@ class WorkspaceService:
                 entity_id=created.id,
                 after=serialized,
             )
+            await uow.outbox.emit("ws.broadcast", {"type": "workspace.updated", "payload": serialized})
         return serialized
 
     async def build_oauth_authorize_url(
@@ -412,3 +423,58 @@ class WorkspaceService:
                 after=after,
             )
         return after
+
+    async def delete_account(
+        self,
+        account_id: int,
+        *,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Remove a registered Google Workspace account while preserving historical email/unsubscribe audit rows."""
+        async with self._uow_factory() as uow:
+            acct = await uow.workspaces.get_by_id(account_id)
+            if acct is None:
+                raise NotFoundError(f"Workspace account #{account_id} not found")
+            if await uow.jobs.has_running_send_job_for_account(account_id):
+                raise ConflictError(
+                    f"Workspace account #{account_id} has an active in-flight send job; try again shortly"
+                )
+            before = self._serialize_account(acct)
+
+            affected_drafts = await uow.jobs.cancel_queued_send_jobs_for_account(account_id)
+            for did in affected_drafts:
+                await uow.drafts.transition_status(
+                    did,
+                    expected_status=DraftStatus.QUEUED_SEND.value,
+                    new_status=DraftStatus.APPROVED.value,
+                )
+
+            await uow.oauth_states.delete_for_account(account_id)
+            await uow.outreach.detach_workspace_account(account_id)
+            await uow.replies.detach_workspace_account(account_id)
+            await uow.workspaces.delete_account(account_id)
+
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="workspace.removed",
+                entity_type="workspace_account",
+                entity_id=account_id,
+                before=before,
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {
+                    "type": "workspace.removed",
+                    "payload": {"id": account_id, "label": before["label"]},
+                },
+            )
+        return {
+            "deleted": True,
+            "id": account_id,
+            "label": before["label"],
+            "email_address": before["email_address"],
+        }
