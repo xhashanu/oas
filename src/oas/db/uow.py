@@ -12,6 +12,7 @@ from oas.db.repositories import (
     ConfigRepository,
     DraftRepository,
     JobRepository,
+    KeywordIdeasRepository,
     MetricsRepository,
     OAuthStateRepository,
     OutboxRepository,
@@ -68,6 +69,7 @@ class AsyncUnitOfWork:
         self.workers = WorkerHeartbeatRepository(s)
         self.config = ConfigRepository(s)
         self.metrics = MetricsRepository(s)
+        self.keyword_ideas = KeywordIdeasRepository(s)
         self.audit = AuditRepository(s)
         self.outbox = OutboxRepository(s)
         return self

@@ -18,6 +18,11 @@ class QueryRepository(BaseRepository):
         row = await self.session.get(QueryItem, query_id)
         return self._model_to_dict(row) if row is not None else None
 
+    async def get_by_text(self, query_text: str) -> dict[str, Any] | None:
+        stmt = select(QueryItem).where(QueryItem.query_text == query_text.strip())
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return self._model_to_dict(row) if row is not None else None
+
     async def list_all(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
         stmt = select(QueryItem)
         if enabled_only:

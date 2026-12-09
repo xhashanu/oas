@@ -26,6 +26,7 @@ from oas.services.draft_service import DraftService
 from oas.services.health_service import HealthService
 from oas.services.inbox_service import InboxService
 from oas.services.job_service import JobService
+from oas.services.keyword_planner_service import KeywordPlannerService
 from oas.services.outreach_service import OutreachService
 from oas.services.prospect_service import ProspectService
 from oas.services.reporting_service import ReportingService
@@ -55,6 +56,7 @@ class ServiceContainer:
     prospects: ProspectService
     discovery: DiscoveryService
     drafts: DraftService
+    keyword_planner: KeywordPlannerService
     outreach: OutreachService
     updater: UpdaterService
     inbox: InboxService
@@ -112,6 +114,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
         bus=bus,
     )
     draft_svc = DraftService(settings=cfg, uow_factory=uow_factory, config_service=config_svc)
+    keyword_planner_svc = KeywordPlannerService(uow_factory=uow_factory)
     outreach_svc = OutreachService(
         settings=cfg, uow_factory=uow_factory, config_service=config_svc, gmail_client=gmail
     )
@@ -157,6 +160,7 @@ def build_container(settings: Settings | None = None) -> ServiceContainer:
         prospects=prospect_svc,
         discovery=discovery_svc,
         drafts=draft_svc,
+        keyword_planner=keyword_planner_svc,
         outreach=outreach_svc,
         updater=updater_svc,
         inbox=inbox_svc,

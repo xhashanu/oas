@@ -343,6 +343,114 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
             accounts = [a for a in accounts if a["label"] == account_label]
         return _json_dumps({"accounts": accounts})
 
+    # --- Keyword Planner Tools ---
+
+    @safe_tool()
+    async def keyword_planner_research(
+        seed_keyword: str,
+        limit: int = 20,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Generate keyword research ideas from a seed keyword using heuristic expansion."""
+        result = await container.keyword_planner.research(
+            seed_keyword=seed_keyword,
+            limit=limit,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-kpresearch"),
+        )
+        return _json_dumps(result.model_dump())
+
+    @safe_tool()
+    async def keyword_planner_list(
+        status: str = "all",
+        seed_keyword: str | None = None,
+        category: str | None = None,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> str:
+        """List keyword research ideas with optional filtering."""
+        items, total = await container.keyword_planner.list_ideas(
+            status=status,
+            seed_keyword=seed_keyword,
+            category=category,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return _json_dumps({"ideas": items, "total": total})
+
+    @safe_tool()
+    async def keyword_planner_create(
+        keyword: str,
+        seed_keyword: str | None = None,
+        category: str | None = None,
+        intent: str | None = None,
+        difficulty_score: int | None = None,
+        suggested_tool_slug: str | None = None,
+        suggested_tool_url: str | None = None,
+        notes: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Create a keyword research idea (enforces duplicate detection)."""
+        created = await container.keyword_planner.create_idea(
+            keyword=keyword,
+            seed_keyword=seed_keyword,
+            category=category,
+            intent=intent,
+            difficulty_score=difficulty_score,
+            suggested_tool_slug=suggested_tool_slug,
+            suggested_tool_url=suggested_tool_url,
+            notes=notes,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-kpcreate"),
+        )
+        return _json_dumps(created)
+
+    @safe_tool()
+    async def keyword_planner_metrics(
+        keyword: str,
+        search_volume: int | None = None,
+        cpc_usd: float | None = None,
+        competition: str | None = None,
+        competition_index: int | None = None,
+        low_top_of_page_bid_usd: float | None = None,
+        high_top_of_page_bid_usd: float | None = None,
+        source: str = "manual",
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Upsert search-volume/CPC/competition metrics for a keyword idea."""
+        result = await container.keyword_planner.upsert_metrics(
+            keyword=keyword,
+            search_volume=search_volume,
+            cpc_usd=cpc_usd,
+            competition=competition,
+            competition_index=competition_index,
+            low_top_of_page_bid_usd=low_top_of_page_bid_usd,
+            high_top_of_page_bid_usd=high_top_of_page_bid_usd,
+            source=source,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-kpmetric"),
+        )
+        return _json_dumps(result)
+
+    @safe_tool()
+    async def keyword_planner_enqueue(
+        idea_ids: list[int],
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Convert keyword ideas into discovery queries in query_queue."""
+        result = await container.keyword_planner.enqueue_ideas_as_queries(
+            idea_ids=idea_ids,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-kpenqueue"),
+        )
+        return _json_dumps(result)
+
     # --- Programmatic Updater Tools ---
 
     @safe_tool()
