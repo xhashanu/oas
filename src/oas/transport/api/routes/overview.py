@@ -5,11 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
 
 from oas.services.auth_service import Principal
 from oas.transport.api.deps import get_container, require_scope
 
 router = APIRouter(tags=["overview"])
+
+
+class SnapshotRequest(BaseModel):
+    force: bool = False
 
 
 @router.get("/overview")
@@ -20,12 +25,15 @@ async def get_overview(
 ) -> dict[str, Any]:
     container = get_container(request)
     metrics = await container.reporting.get_overview_metrics(period_days=period_days)
-    _, readiness = await container.health.readiness()
+    telemetry = await container.reporting.collect_quota_and_sync_telemetry()
+    _, readiness = await container.health.readiness(probe_external_catalog=False)
     return {
         **metrics,
         "controls": readiness["controls"],
         "components": readiness["components"],
         "workspaces": readiness["metrics"]["workspaces"],
+        "quotas": telemetry["quotas"],
+        "sync_savings": telemetry["sync_savings"],
     }
 
 
@@ -40,9 +48,14 @@ async def get_weekly_report(
 @router.post("/reports/snapshot")
 async def trigger_snapshot(
     request: Request,
-    _principal: Principal = Depends(require_scope("dashboard:write")),
+    body: SnapshotRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
 ) -> dict[str, Any]:
-    return await get_container(request).reporting.capture_daily_snapshot()
+    return await get_container(request).reporting.capture_daily_snapshot(
+        force=body.force if body else False,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+    )
 
 
 @router.get("/audit")

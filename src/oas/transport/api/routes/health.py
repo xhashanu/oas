@@ -24,6 +24,10 @@ async def readiness(request: Request) -> JSONResponse:
 
 
 @router.get("/metrics")
-async def prometheus_metrics() -> Response:
+async def prometheus_metrics(request: Request) -> Response:
+    try:
+        await get_container(request).reporting.collect_quota_and_sync_telemetry()
+    except Exception:
+        pass
     content, media_type = render_prometheus_metrics()
     return Response(content=content, media_type=media_type)

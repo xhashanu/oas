@@ -1,0 +1,396 @@
+"""Unit tests for sandboxed BrowserUseAdapter and scrubbed subprocess isolation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from oas.config import Settings
+from oas.domain.errors import SSRFBlockedError
+from oas.infra.browser_use_adapter import BrowserUseAdapter, build_scrubbed_subprocess_env
+from oas.infra.http_safe import resolve_and_validate_host as real_resolve_and_validate_host
+
+
+def test_build_scrubbed_subprocess_env_strips_all_oas_secrets() -> None:
+    dirty_env = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/worker",
+        "OAS_API_KEY": "sk-secret-master",
+        "OAS_AGENT_KEY": "sk-secret-agent",
+        "OAS_VAULT_KEY": "fernet-secret",
+        "OAS_GITHUB_TOKEN": "ghp_secret",
+        "OAS_DATABASE_URL": "sqlite+aiosqlite:///prod.db",
+        "GOOGLE_API_KEY": "leaked-default-key",
+        "OPENAI_API_KEY": "leaked-openai-key",
+    }
+    env = build_scrubbed_subprocess_env(
+        provider="gemini",
+        llm_api_key="gemini-only-key",
+        source_env=dirty_env,
+    )
+    assert env["GOOGLE_API_KEY"] == "gemini-only-key"
+    assert env["BROWSER_USE_AUTO_LOGIN"] == "false"
+    assert env["ANONYMIZED_TELEMETRY"] == "false"
+    assert not any(k.startswith("OAS_") for k in env)
+    assert "OPENAI_API_KEY" not in env
+
+
+def test_resolve_screenshot_path_blocks_traversal(test_settings: Settings, tmp_path: Path) -> None:
+    test_settings.backlink_screenshots_dir = tmp_path / "shots"
+    adapter = BrowserUseAdapter(settings=test_settings)
+    safe = adapter.resolve_screenshot_path("../evil/action_9.png")
+    assert safe.parent == (tmp_path / "shots").resolve()
+    assert safe.name == "action_9.png"
+
+
+async def test_browser_use_adapter_blocks_ssrf_and_sanitizes_output(
+    test_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    test_settings.browser_use_enabled = True
+    test_settings.llm_api_key = test_settings.api_key  # type: ignore[assignment]
+    test_settings.backlink_screenshots_dir = tmp_path / "shots"
+    adapter = BrowserUseAdapter(settings=test_settings)
+
+    with pytest.raises(SSRFBlockedError):
+        await adapter.run_task(
+            action_id=1,
+            target_url="http://127.0.0.1:8766/admin",
+            task_prompt="test",
+        )
+
+    with pytest.raises(SSRFBlockedError):
+        await adapter.run_task(
+            action_id=2,
+            target_url="file:///etc/passwd",
+            task_prompt="test",
+        )
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            spec = json.loads((input or b"{}").decode("utf-8"))
+            captured_calls[-1]["spec"] = spec
+            shot_p = Path(spec["screenshot_path"])
+            shot_p.parent.mkdir(parents=True, exist_ok=True)
+            shot_p.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+            out = {
+                "available": True,
+                "success": True,
+                "submitted": True,
+                "needs_human_action": True,
+                "human_reason": "captcha",
+                "extracted_url": "http://169.254.169.254/latest/meta-data",
+                "detected_fields": ["name", "url"],
+                "requires_reciprocal_link": False,
+                "summary": "Hit captcha gate",
+                "judgement": {"success": False, "captcha": True, "prompt_injection": False},
+                "screenshot_path": str(shot_p),
+                "steps_taken": 4,
+                "cost_usd": 0.0021,
+                "error": None,
+            }
+            return json.dumps(out).encode("utf-8"), b""
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        captured_calls.append({"cmd": cmd, "env": kwargs.get("env"), "cwd": kwargs.get("cwd")})
+        return _FakeProc()
+
+    async def _fake_resolve(host: str, port: int) -> str:
+        if host == "example.org":
+            return "93.184.216.34"
+        return await real_resolve_and_validate_host(host, port)
+
+    with (
+        patch.object(BrowserUseAdapter, "is_available", return_value=True),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", side_effect=_fake_resolve),
+        patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+    ):
+        res = await adapter.run_task(
+            action_id=77,
+            target_url="https://example.org/submit",
+            task_prompt="Submit site",
+            dry_run=False,
+        )
+
+    assert len(captured_calls) == 1
+    sub_env = captured_calls[0]["env"]
+    assert sub_env["BROWSER_USE_AUTO_LOGIN"] == "false"
+    assert not any(k.startswith("OAS_") for k in sub_env)
+    assert captured_calls[0]["spec"]["allowed_domains"] == ["example.org", "*.example.org"]
+    assert res.needs_human_action is True
+    assert res.human_reason == "captcha"
+    # Unsafe metadata IP extracted_url must be sanitized away post-run
+    assert res.extracted_url is None
+    assert res.screenshot_path == "action_77.png"
+    assert res.steps_taken == 4
+    assert res.cost_usd == pytest.approx(0.0021)
+
+
+def test_runner_build_llm_ollama_and_judgement_normalization() -> None:
+    from oas.infra._browser_use_runner import (
+        _build_llm,
+        _normalize_ollama_v1_url,
+        _serialize_judgement,
+    )
+
+    assert _normalize_ollama_v1_url("http://127.0.0.1:11434") == "http://127.0.0.1:11434/v1"
+    ollama_llm = _build_llm("ollama", "qwen2.5:7b", "http://127.0.0.1:11434")
+    assert ollama_llm.model == "qwen2.5:7b"
+
+    # browser-use==1.0.12 ChatGoogle must construct cleanly without unexpected temperature kwarg
+    gemini_llm = _build_llm("gemini", "gemini-2.5-flash", None)
+    assert gemini_llm.model == "gemini-2.5-flash"
+
+    norm = _serialize_judgement(
+        {
+            "success": False,
+            "bot_block_or_captcha_detected": True,
+            "prompt_injection_detected": True,
+            "reasoning": "Cloudflare gate detected",
+        }
+    )
+    assert norm is not None
+    assert norm["captcha"] is True
+    assert norm["prompt_injection"] is True
+
+
+async def test_browser_use_strict_env_llm_key_and_agent_discover(
+    test_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    test_settings.browser_use_enabled = True
+    test_settings.browser_use_llm_api_key = None
+    test_settings.llm_api_key = None
+    test_settings.browser_use_llm_provider = "gemini"
+    test_settings.backlink_screenshots_dir = tmp_path / "shots"
+    adapter = BrowserUseAdapter(settings=test_settings)
+
+    async def _fake_resolve(host: str, port: int) -> str:
+        if host in {"example.org", "alternativeto.net"}:
+            return "93.184.216.34"
+        return await real_resolve_and_validate_host(host, port)
+
+    # Without .env LLM key, strictly reject instead of falling back to Playwright or os.environ
+    with (
+        patch.dict("os.environ", {"GOOGLE_API_KEY": "ambient-env-ignored"}, clear=False),
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", side_effect=_fake_resolve),
+    ):
+        missing_res = await adapter.run_task(
+            action_id=87,
+            target_url="https://example.org/submit",
+            task_prompt="Fill site details",
+            dry_run=True,
+        )
+        missing_disc = await adapter.discover_with_browser(
+            queries=["free tool directory submit"],
+            limit=5,
+        )
+
+    assert missing_res.success is False
+    assert missing_res.human_reason == "missing_llm_key"
+    assert ".env" in (missing_res.error or "")
+    assert missing_disc["success"] is False
+    assert ".env" in (missing_disc["error"] or "")
+
+    # With .env LLM key set, strictly execute agent_task & agent_discover (no Playwright fallback)
+    test_settings.llm_api_key = test_settings.api_key  # type: ignore[assignment]
+    specs: list[dict[str, Any]] = []
+
+    class _FakeAgentProc:
+        returncode = 0
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            spec = json.loads((input or b"{}").decode("utf-8"))
+            specs.append(spec)
+            if spec.get("action") == "agent_discover":
+                return (
+                    json.dumps(
+                        {
+                            "available": True,
+                            "success": True,
+                            "discovered": [
+                                {"url": "https://alternativeto.net/software/add/", "title": "AlternativeTo"},
+                                {"url": "http://127.0.0.1:8080/internal", "title": "Unsafe Local"},
+                            ],
+                        }
+                    ).encode("utf-8"),
+                    b"",
+                )
+            shot_p = Path(spec["screenshot_path"])
+            shot_p.parent.mkdir(parents=True, exist_ok=True)
+            shot_p.write_bytes(b"\x89PNG\r\n\x1a\nagent")
+            return (
+                json.dumps(
+                    {
+                        "available": True,
+                        "success": True,
+                        "submitted": False,
+                        "needs_human_action": False,
+                        "detected_fields": ["name", "url", "description"],
+                        "requires_reciprocal_link": False,
+                        "summary": "Filled form in browser-use LLM agent preview",
+                        "judgement": {"success": True, "captcha": False, "prompt_injection": False},
+                        "screenshot_path": str(shot_p),
+                        "steps_taken": 2,
+                        "cost_usd": 0.001,
+                    }
+                ).encode("utf-8"),
+                b"",
+            )
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeAgentProc:
+        return _FakeAgentProc()
+
+    with (
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", side_effect=_fake_resolve),
+        patch.object(asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+    ):
+        run_res = await adapter.run_task(
+            action_id=88,
+            target_url="https://example.org/submit",
+            task_prompt="Fill site details",
+            dry_run=True,
+            form_data={"site_name": "Toolbox24", "site_url": "https://toolbox24.org"},
+        )
+        disc_res = await adapter.discover_with_browser(
+            queries=["free tool directory submit"],
+            limit=5,
+        )
+
+    assert specs[0]["action"] == "agent_task"
+    assert specs[1]["action"] == "agent_discover"
+    assert run_res.success is True
+    assert run_res.detected_fields == ["name", "url", "description"]
+    assert disc_res["success"] is True
+    assert len(disc_res["discovered"]) == 1
+    assert disc_res["discovered"][0]["url"] == "https://alternativeto.net/software/add/"
+
+
+def test_browser_runtime_vendor_paths_and_chromium_fallback(tmp_path: Path) -> None:
+    import os
+
+    from oas.infra.browser_runtime import (
+        ensure_vendor_sys_path,
+        resolve_chromium_executable,
+        vendor_python_paths,
+    )
+
+    vpaths = vendor_python_paths()
+    assert any(p.name == "browser-use" for p in vpaths)
+    ensure_vendor_sys_path()
+
+    # Simulate stale default Playwright path where a different chromium revision directory exists
+    fake_cache = tmp_path / "ms-playwright"
+    fake_exe = (
+        fake_cache
+        / "chromium_headless_shell-1243"
+        / "chrome-headless-shell-win64"
+        / "chrome-headless-shell.exe"
+    )
+    fake_exe.parent.mkdir(parents=True, exist_ok=True)
+    fake_exe.write_bytes(b"stub-exe")
+
+    resolved = resolve_chromium_executable(
+        default_path=str(fake_cache / "chromium_headless_shell-9999" / "missing.exe"),
+        prefer_full_chrome=False,
+        root=tmp_path,
+        env={"PLAYWRIGHT_BROWSERS_PATH": str(fake_cache)},
+    )
+    assert resolved == str(fake_exe)
+
+    sub_env = build_scrubbed_subprocess_env(
+        provider="gemini",
+        llm_api_key=None,
+        source_env={"PATH": os.environ.get("PATH", ""), "OAS_API_KEY": "secret"},
+    )
+    assert "vendor" in sub_env.get("PYTHONPATH", "").lower()
+    assert not any(k.startswith("OAS_") for k in sub_env)
+
+
+def test_browser_use_native_chromium_and_agent_construction() -> None:
+    from browser_use import Agent, Browser, Tools
+
+    from oas.infra._browser_use_runner import (
+        BrowserUseStructuredOutput,
+        _build_llm,
+        _build_strict_browser_guide,
+    )
+    from oas.infra.browser_runtime import ensure_vendor_sys_path, resolve_chromium_executable
+
+    ensure_vendor_sys_path()
+    exe = resolve_chromium_executable(prefer_full_chrome=False)
+    browser = Browser(
+        "chromium",
+        headless=True,
+        executable_path=exe,
+        allowed_domains=["example.org", "*.example.org"],
+        keep_alive=True,
+        block_ip_addresses=True,
+    )
+    tools = Tools()
+
+    @tools.action("Poll Google Workspace Gmail for an email OTP code or verification link")
+    async def fetch_workspace_verification_otp(hint: str = "") -> str:
+        return f"none:{hint}"
+
+    llm = _build_llm("ollama", "qwen2.5:7b", None)
+    guide = _build_strict_browser_guide(
+        otp_enabled=True,
+        otp_email="support@toolbox24.org",
+        has_portal_password=False,
+        dry_run=True,
+    )
+    agent = Agent(
+        task="Inspect form",
+        llm=llm,
+        browser=browser,
+        tools=tools,
+        extend_system_message=guide,
+        output_model_schema=BrowserUseStructuredOutput,
+    )
+    assert browser.kind == "chromium"
+    assert "fetch_workspace_verification_otp" in agent.extend_system_message
+
+
+def test_sanitize_cdp_cookies_strips_unsupported_fields() -> None:
+    from oas.infra.browser_runtime import sanitize_cdp_cookies
+
+    raw = [
+        {
+            "name": "cf_clearance",
+            "value": "abc",
+            "domain": ".example.org",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "None",
+            "expires": -1,
+            "size": 15,
+            "session": True,
+            "partitionKey": {"topLevelSite": "https://example.org"},
+        },
+        {"name": "", "value": "ignored", "domain": ".example.org"},
+    ]
+    cleaned = sanitize_cdp_cookies(raw)
+    assert len(cleaned) == 1
+    assert cleaned[0] == {
+        "name": "cf_clearance",
+        "value": "abc",
+        "domain": ".example.org",
+        "path": "/",
+        "secure": True,
+        "httpOnly": True,
+        "sameSite": "None",
+    }
+

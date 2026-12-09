@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select, update
@@ -23,7 +24,20 @@ class ConfigRepository(BaseRepository):
         merged = DynamicConfigStore.defaults_dict()
         max_version = 1
         for row in rows:
-            if row.key.startswith("cse_quota:"):
+            if row.key.startswith(
+                (
+                    "cse_quota:",
+                    "gsc_inspect_quota:",
+                    "dataforseo_quota:",
+                    "email_verify_api_quota:",
+                    "pagespeed_v5_quota:",
+                    "browser_use_quota:",
+                    "backlink_funnel_quota:",
+                    "backlinks:",
+                    "hermes:",
+                    "browser_proxy:",
+                )
+            ):
                 continue
             try:
                 merged[row.key] = json.loads(row.value_json)
@@ -100,6 +114,21 @@ class ConfigRepository(BaseRepository):
 
         return False, await self.get_counter(key)
 
+    async def consume_daily_quota(
+        self,
+        prefix: str,
+        day_str: str,
+        *,
+        limit: int,
+        amount: int = 1,
+        actor_id: str = "system:quota",
+    ) -> tuple[bool, int]:
+        """Atomically reserve daily quota under `<prefix>_quota:<day_str>`."""
+        key = f"{prefix}_quota:{day_str}"
+        return await self.try_increment_quota(
+            key, limit=limit, amount=amount, actor_id=actor_id
+        )
+
     async def force_exhaust_quota(
         self, key: str, *, limit: int, actor_id: str = "system:quota"
     ) -> int:
@@ -154,3 +183,94 @@ class ConfigRepository(BaseRepository):
                 existing.updated_at = now
         await self.session.flush()
         return next_ver
+
+    async def get_hermes_last_seen(self) -> datetime | None:
+        """Read passive last_hermes_mcp_at timestamp stored in system_config."""
+        row = await self.session.get(SystemConfigEntry, "hermes:last_mcp_at")
+        if row is None:
+            return None
+        try:
+            raw = json.loads(row.value_json)
+            if isinstance(raw, str) and raw.strip():
+                return datetime.fromisoformat(raw.strip()).replace(tzinfo=None)
+        except ValueError:
+            return None
+        return None
+
+    async def touch_hermes_last_seen(
+        self,
+        *,
+        now: datetime | None = None,
+        throttle_seconds: int = 60,
+        actor_id: str = "mcp:hermes",
+    ) -> datetime:
+        """Record passive Hermes MCP heartbeat with write throttling."""
+        ts = (now or utcnow()).replace(tzinfo=None)
+        key = "hermes:last_mcp_at"
+        row = await self.session.get(SystemConfigEntry, key)
+        if row is not None:
+            existing_dt = await self.get_hermes_last_seen()
+            if (
+                existing_dt is not None
+                and throttle_seconds > 0
+                and (ts - existing_dt).total_seconds() < throttle_seconds
+            ):
+                return existing_dt
+            row.value_json = json.dumps(ts.isoformat())
+            row.updated_by = actor_id
+            row.updated_at = ts
+            await self.session.flush()
+            return ts
+
+        try:
+            async with self.session.begin_nested():
+                self.session.add(
+                    SystemConfigEntry(
+                        key=key,
+                        value_json=json.dumps(ts.isoformat()),
+                        version=0,
+                        updated_by=actor_id,
+                        updated_at=ts,
+                    )
+                )
+                await self.session.flush()
+            return ts
+        except IntegrityError:
+            existing = await self.session.get(SystemConfigEntry, key)
+            if existing is not None:
+                existing.value_json = json.dumps(ts.isoformat())
+                existing.updated_by = actor_id
+                existing.updated_at = ts
+                await self.session.flush()
+            return ts
+
+    async def get_json(self, key: str, default: Any = None) -> Any:
+        """Read an arbitrary JSON document stored in system_config."""
+        row = await self.session.get(SystemConfigEntry, key)
+        if row is None:
+            return default
+        try:
+            return json.loads(row.value_json)
+        except ValueError:
+            return default
+
+    async def set_json(self, key: str, value: Any, *, actor_id: str) -> None:
+        """Persist a non-RuntimeConfig JSON document in system_config without bumping config version."""
+        now = utcnow()
+        serialized = json.dumps(value)
+        row = await self.session.get(SystemConfigEntry, key)
+        if row is None:
+            self.session.add(
+                SystemConfigEntry(
+                    key=key,
+                    value_json=serialized,
+                    version=0,
+                    updated_by=actor_id,
+                    updated_at=now,
+                )
+            )
+        else:
+            row.value_json = serialized
+            row.updated_by = actor_id
+            row.updated_at = now
+        await self.session.flush()

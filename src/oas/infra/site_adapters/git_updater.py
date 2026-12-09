@@ -39,7 +39,94 @@ class UpdateTemplateBlockOp(BaseModel):
     content: str
 
 
-PatchOperation = UpdateJsonMetaOp | ReplaceFileSectionOp | UpdateTemplateBlockOp
+class CreateOrUpdateFileOp(BaseModel):
+    op: Literal["create_or_update_file"] = "create_or_update_file"
+    relative_path: str
+    content: str
+
+
+PatchOperation = (
+    UpdateJsonMetaOp | ReplaceFileSectionOp | UpdateTemplateBlockOp | CreateOrUpdateFileOp
+)
+
+
+_JSONLD_BLOCK_RE = re.compile(
+    r"""<script\b[^>]*type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""",
+    re.IGNORECASE | re.DOTALL,
+)
+_PROMPT_INJECTION_RE = re.compile(
+    r"(ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?prior\s+instructions|<\s*\|im_start\|\s*>)",
+    re.IGNORECASE,
+)
+_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|VIEW)\b|TRUNCATE\s+TABLE\b|ALTER\s+USER\b|GRANT\s+ALL\b|INTO\s+(?:OUTFILE|DUMPFILE)\b|(?:LOAD_FILE|SLEEP|BENCHMARK)\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _validate_sql_text(sql_text: str, filename: str) -> list[str]:
+    """Validate generated SQL migrations against injection, unbalanced quotes, and destructive DDL."""
+    errors: list[str] = []
+    if _SQL_FORBIDDEN_RE.search(sql_text):
+        errors.append(f"{filename}: rejected due to forbidden SQL keyword/function")
+        return errors
+
+    # Check balanced single quotes (handling '' and \') and parentheses outside string literals
+    in_quote = False
+    paren_depth = 0
+    i = 0
+    n = len(sql_text)
+    stmts: list[str] = []
+    stmt_start = 0
+    while i < n:
+        ch = sql_text[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and sql_text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+                nl = sql_text.find("\n", i)
+                i = n if nl == -1 else nl + 1
+                continue
+            if ch == "'":
+                in_quote = True
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+                if paren_depth < 0:
+                    errors.append(f"{filename}: unbalanced ')' in SQL")
+                    return errors
+            elif ch == ";":
+                stmts.append(sql_text[stmt_start:i])
+                stmt_start = i + 1
+        i += 1
+
+    if in_quote:
+        errors.append(f"{filename}: unterminated SQL string literal")
+    if paren_depth != 0:
+        errors.append(f"{filename}: unbalanced SQL parentheses")
+
+    tail = sql_text[stmt_start:].strip()
+    if tail:
+        stmts.append(tail)
+
+    for raw_stmt in stmts:
+        cleaned = re.sub(r"--[^\n]*", "", raw_stmt).strip()
+        if not cleaned:
+            continue
+        upper = cleaned.upper()
+        if upper.startswith("UPDATE") and not re.search(r"\bWHERE\b", upper):
+            errors.append(f"{filename}: UPDATE statement missing WHERE clause")
+        if upper.startswith("DELETE") and not re.search(r"\bWHERE\b", upper):
+            errors.append(f"{filename}: DELETE statement missing WHERE clause")
+    return errors
 
 
 class PatchPlan(BaseModel):
@@ -51,6 +138,8 @@ class PatchPlan(BaseModel):
     change_type: str = "content"
     affected_urls: list[str] = Field(default_factory=list)
     operations: list[PatchOperation]
+    bug_report_id: int | None = None
+    goal_id: int | None = None
 
     @field_validator("branch_name")
     @classmethod
@@ -79,6 +168,13 @@ def _resolve_contained_path(root: Path, relative_path: str) -> Path:
 
 def _apply_operation(worktree_root: Path, op: PatchOperation) -> tuple[Path, str, str]:
     target_path = _resolve_contained_path(worktree_root, op.relative_path)
+    if isinstance(op, CreateOrUpdateFileOp):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        before = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        after = op.content
+        target_path.write_text(after, encoding="utf-8")
+        return target_path, before, after
+
     if not target_path.exists():
         raise ValidationError(f"Target file does not exist: {op.relative_path}")
     before = target_path.read_text(encoding="utf-8")
@@ -107,21 +203,35 @@ def _apply_operation(worktree_root: Path, op: PatchOperation) -> tuple[Path, str
 
 
 async def _validate_changed_files(files: list[Path]) -> list[str]:
-    """Run cross-platform Python + optional PHP syntax checks on changed files."""
+    """Run cross-platform Python, PHP-safe JSON-LD, anti-gaming, and optional php -l checks."""
     errors: list[str] = []
     php_bin = shutil.which("php")
     for file_path in files:
         suffix = file_path.suffix.lower()
         text = file_path.read_text(encoding="utf-8")
+        if _PROMPT_INJECTION_RE.search(text):
+            errors.append(f"{file_path.name}: rejected due to prompt-injection marker")
         if suffix == ".json":
             try:
                 json.loads(text)
             except ValueError as exc:
                 errors.append(f"{file_path.name}: invalid JSON ({exc})")
+        elif suffix == ".sql":
+            errors.extend(_validate_sql_text(text, file_path.name))
         elif suffix in {".html", ".htm"}:
             if "<html" in text.lower() and "</html>" not in text.lower():
                 errors.append(f"{file_path.name}: unclosed <html> tag")
-        elif suffix == ".php" and php_bin is not None:
+        if suffix in {".html", ".htm", ".php"}:
+            for block_match in _JSONLD_BLOCK_RE.finditer(text):
+                body = block_match.group(1).strip()
+                # Skip dynamic PHP template blocks (Bug #5: avoid false JSON syntax errors)
+                if not body or "<?" in body:
+                    continue
+                try:
+                    json.loads(body)
+                except ValueError as exc:
+                    errors.append(f"{file_path.name}: invalid static JSON-LD ({exc})")
+        if suffix == ".php" and php_bin is not None:
             proc = await asyncio.create_subprocess_exec(
                 php_bin,
                 "-l",
@@ -231,13 +341,15 @@ class GitUpdaterAdapter:
             commit_sha = await self._run_git(tmp_dir, "rev-parse", "HEAD")
             await self._run_git(tmp_dir, "push", "origin", plan.branch_name)
 
-            pr_url = await self._create_github_pr(plan, draft=draft_pr)
+            pr_url, pr_number = await self._create_github_pr(plan, draft=draft_pr)
             return {
                 "success": True,
                 "dry_run": False,
                 "branch": plan.branch_name,
                 "commit_sha": commit_sha,
                 "pr_url": pr_url,
+                "pr_number": pr_number,
+                "draft": draft_pr,
                 "files_changed": [op.relative_path for op in plan.operations],
             }
         finally:
@@ -260,7 +372,7 @@ class GitUpdaterAdapter:
                 except RuntimeError:
                     pass
 
-    async def _create_github_pr(self, plan: PatchPlan, *, draft: bool) -> str:
+    async def _create_github_pr(self, plan: PatchPlan, *, draft: bool) -> tuple[str, int]:
         if not self._github_repo or not self._github_token:
             raise ValidationError("OAS_GITHUB_REPO and OAS_GITHUB_TOKEN are required to create a PR")
         url = f"https://api.github.com/repos/{self._github_repo}/pulls"
@@ -286,7 +398,15 @@ class GitUpdaterAdapter:
                 },
             )
             resp.raise_for_status()
-            return str(resp.json()["html_url"])
+            payload = resp.json()
+            pr_url = str(payload["html_url"])
+            raw_num = payload.get("number")
+            if raw_num is not None:
+                pr_number = int(raw_num)
+            else:
+                match = re.search(r"/pull/(\d+)", pr_url)
+                pr_number = int(match.group(1)) if match else 0
+            return pr_url, pr_number
         finally:
             if close_after:
                 await client.aclose()

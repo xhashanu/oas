@@ -41,8 +41,59 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(test_settings: Settings, tmp_pa
         "metrics_snapshots",
         "audit_log",
         "worker_heartbeats",
+        "seo_daily_metrics",
+        "seo_page_metrics",
+        "growth_goals",
+        "codebase_prs",
+        "bug_reports",
+        "workspace_sync_bindings",
+        "sync_state",
+        "api_response_cache",
+        "domain_email_intel",
+        "seo_audits",
+        "seo_audit_issues",
+        "backlink_actions",
     }
     assert expected_tables.issubset(tables_after_up)
+    with sqlite3.connect(db_path) as conn:
+        prospect_cols = {row[1] for row in conn.execute("PRAGMA table_info(prospects)").fetchall()}
+        workspace_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(workspace_accounts)").fetchall()
+        }
+    assert {
+        "email_verification_status",
+        "email_verification_provider",
+        "email_verified_at",
+        "email_is_catch_all",
+        "email_mx_provider",
+        "email_verification_detail",
+        "link_status",
+        "link_verified_at",
+        "link_found_url",
+        "link_check_count",
+        "link_next_check_at",
+        "deliverability_score",
+        "discovery_mode",
+    }.issubset(prospect_cols)
+    assert "phase_started_at" in workspace_cols
+    with sqlite3.connect(db_path) as conn:
+        draft_cols = {row[1] for row in conn.execute("PRAGMA table_info(drafts)").fetchall()}
+        email_cols = {row[1] for row in conn.execute("PRAGMA table_info(emails_sent)").fetchall()}
+        prospect_idxs = {row[1] for row in conn.execute("PRAGMA index_list(prospects)").fetchall()}
+        binding_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(workspace_sync_bindings)").fetchall()
+        }
+    assert {
+        "workspace_account_id",
+        "template_variant",
+        "quality_warnings_json",
+        "quality_checked_at",
+    }.issubset(draft_cols)
+    assert {"canonical_key", "secondary_contacts_json"}.issubset(prospect_cols)
+    assert {"property_key", "is_primary"}.issubset(binding_cols)
+    assert "template_variant" in email_cols
+    assert "uq_prospects_target_no_broken" in prospect_idxs
+    assert "idx_prospects_canonical_key" in prospect_idxs
 
     command.downgrade(cfg, "base")
     with sqlite3.connect(db_path) as conn:

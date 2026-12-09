@@ -20,6 +20,10 @@ class EnqueueJobRequest(BaseModel):
     idempotency_key: str | None = None
 
 
+class RejectPrRequest(BaseModel):
+    reason: str = "Rejected via Dashboard"
+
+
 @router.get("")
 async def list_jobs(
     request: Request,
@@ -98,5 +102,38 @@ async def cancel_job(
         job_id,
         actor_id=principal.sub,
         actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/{job_id}/approve-pr")
+async def approve_pending_pr_job(
+    job_id: int,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).updater.approve_pending_patch_job(
+        job_id,
+        actor_id=principal.sub,
+        actor_scopes=principal.scopes,
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/{job_id}/reject-pr")
+async def reject_pending_pr_job(
+    job_id: int,
+    request: Request,
+    body: RejectPrRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    req = body or RejectPrRequest()
+    return await get_container(request).updater.reject_pending_patch_job(
+        job_id,
+        reason=req.reason,
+        actor_id=principal.sub,
+        actor_scopes=principal.scopes,
         correlation_id=corr_id,
     )

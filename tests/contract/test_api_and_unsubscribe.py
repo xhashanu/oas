@@ -116,6 +116,21 @@ async def test_api_rbac_single_prefix_and_rfc8058_unsubscribe_endpoints(
         assert d1_resp.status_code == 200
         d1_id = int(d1_resp.json()["id"])
 
+        # Unverified ('guess') prospect cannot be approved while require_verified_to_send=True
+        unverif_approve = await client.post(
+            f"/api/v1/drafts/{d1_id}/approve", headers=jwt_headers
+        )
+        assert unverif_approve.status_code == 403
+        assert unverif_approve.json()["code"] == "EMAIL_NOT_VERIFIED"
+
+        async with container.uow_factory() as uow:
+            await uow.prospects.update_fields(
+                prospect_id,
+                email_verification_status="verified",
+                email_verification_provider="test_fixture",
+                email_verified_at=utcnow(),
+            )
+
         # Agent is forbidden from self-approving drafts (Tier 1 guardrail + RBAC)
         agent_approve = await client.post(
             f"/api/v1/drafts/{d1_id}/approve", headers=agent_headers
@@ -342,6 +357,14 @@ async def test_multi_account_add_duplicate_conflict_and_safe_remove(
                 "broken_url": "https://dead.example/y",
             },
         )
+        async with container.uow_factory() as uow:
+            for pid_val in (int(p1.json()["id"]), int(p2.json()["id"])):
+                await uow.prospects.update_fields(
+                    pid_val,
+                    email_verification_status="verified",
+                    email_verification_provider="test_fixture",
+                    email_verified_at=utcnow(),
+                )
         d1 = await client.post(
             "/api/v1/drafts",
             headers=agent_headers,
@@ -509,6 +532,32 @@ async def test_mailbox_threads_manual_send_idempotency_and_campaign_isolation(
         st_resp = await client.get("/api/v1/queries/search-status", headers=dash_headers)
         assert st_resp.status_code == 200
         assert st_resp.json()["google_cse"]["daily_limit"] == 100
+
+        # Verifier status, instant hygiene verify-email, and batch verification endpoints
+        verif_st = await client.get("/api/v1/system/verifier-status", headers=dash_headers)
+        assert verif_st.status_code == 200
+        assert verif_st.json()["keyless_mx"] is True
+        assert "lychee" in verif_st.json()
+
+        disp_v = await client.post(
+            "/api/v1/prospects/verify-email",
+            headers=dash_headers,
+            json={"email": "junk@mailinator.com"},
+        )
+        assert disp_v.status_code == 200
+        assert disp_v.json()["status"] == "invalid"
+
+        async def _fake_mx(_domain: str) -> tuple[list[str], str]:
+            return ["mail.lead-site.org"], "custom"
+
+        container.email_verifier._mx_resolver = _fake_mx  # type: ignore[method-assign]
+        batch_v = await client.post(
+            "/api/v1/prospects/verify-batch",
+            headers=dash_headers,
+            json={"prospect_ids": [prospect_id], "limit": 10},
+        )
+        assert batch_v.status_code == 200
+        assert batch_v.json()["summary"]["guess"] == 1
 
         # 1) Gmail thread listing + full decode (256 KiB cap, HTML, attachments) + Mark Read
         with respx.mock(assert_all_called=True) as router:
@@ -713,3 +762,141 @@ async def test_mailbox_threads_manual_send_idempotency_and_campaign_isolation(
         assert ov_res.json()["current"]["emails_sent"] == 0
         ws_out = next(w for w in ov_res.json()["workspaces"] if w["label"] == "mail-outreach")
         assert ws_out["sent_last_24h"] == 1
+
+
+async def test_tier_e_login_rate_limit_metrics_readiness_lint_and_promote(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fake_resolve(_host: str, _port: int) -> str:
+        return "93.184.216.34"
+
+    monkeypatch.setattr("oas.infra.http_safe.resolve_and_validate_host", _fake_resolve)
+    limited_settings = migrated_settings.model_copy(
+        update={
+            "auth_login_rate_limit": 3,
+            "auth_login_window_seconds": 60,
+            "trusted_proxies": ["127.0.0.1", "::1"],
+        }
+    )
+    local_c = build_container(limited_settings)
+    local_c.drafts._http._skip_dns_pinning = True  # type: ignore[union-attr]  # noqa: SLF001
+    app = create_app(limited_settings, container=local_c)
+    dash_key = limited_settings.dashboard_key.get_secret_value()
+    dash_headers = {"Authorization": f"Bearer {dash_key}"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://oas.example.org",
+        ) as client:
+            # Spoofed X-Forwarded-For must isolate untrusted clients only when peer is trusted;
+            # ASGITransport peer defaults to 127.0.0.1 (trusted), so distinct XFF client IPs get own buckets:
+            for idx in range(3):
+                r_ok = await client.post(
+                    "/api/v1/auth/login",
+                    json={"api_key": "wrong-key"},
+                    headers={"X-Forwarded-For": "203.0.113.10"},
+                )
+                assert r_ok.status_code == 401, f"Attempt {idx}"
+
+            r_limited = await client.post(
+                "/api/v1/auth/login",
+                json={"api_key": dash_key},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert r_limited.status_code == 429
+            assert r_limited.headers.get("retry-after") == "60"
+
+            # Different client IP still allowed
+            r_other_ip = await client.post(
+                "/api/v1/auth/login",
+                json={"api_key": dash_key},
+                headers={"X-Forwarded-For": "203.0.113.25"},
+            )
+            assert r_other_ip.status_code == 200
+
+            # /health/ready exposes lychee + git_repo readiness components
+            ready = await client.get("/health/ready")
+            assert ready.status_code == 200
+            comps = ready.json()["components"]
+            assert "lychee" in comps
+            assert "git_repo" in comps
+            assert "available" in comps["lychee"]
+
+            # /overview exposes quotas & sync_savings telemetry
+            ov = await client.get("/api/v1/overview?period_days=7", headers=dash_headers)
+            assert ov.status_code == 200
+            ov_json = ov.json()
+            assert {"cse_quota", "gsc_inspect", "dataforseo", "email_verify_api"}.issubset(
+                set(ov_json["quotas"])
+            )
+            assert "total_calls_saved" in ov_json["sync_savings"]
+
+            # /metrics exposes Prometheus API quota & auth rate-limit gauges/counters
+            prom = await client.get("/metrics")
+            assert prom.status_code == 200
+            assert "oas_api_quota_used" in prom.text
+            assert "oas_api_quota_limit" in prom.text
+            assert "oas_auth_rate_limit_denials_total" in prom.text
+
+            # Promote secondary contact & lint draft endpoints
+            p_row = await local_c.prospects.create_prospect(
+                target_url="https://example.org/tools?utm_source=test",
+                contact_email="first@example.org",
+                contact_name="First Person",
+                suggested_tool_url="https://toolbox24.org/unit-converter",
+                actor_id="owner",
+                actor_scope="dashboard:write",
+                correlation_id="c-p1",
+            )
+            async with local_c.uow_factory() as uow:
+                await uow.prospects.update_fields(
+                    int(p_row["id"]),
+                    secondary_contacts_json=json.dumps(
+                        [
+                            {
+                                "email": "editor@example.org",
+                                "name": "Chief Editor",
+                                "source": "contact_page",
+                                "confidence": 0.92,
+                            }
+                        ]
+                    ),
+                )
+            promo_resp = await client.post(
+                f"/api/v1/prospects/{p_row['id']}/promote-contact",
+                headers=dash_headers,
+                json={"email": "editor@example.org"},
+            )
+            assert promo_resp.status_code == 200
+            assert promo_resp.json()["contact_email"] == "editor@example.org"
+            assert any(
+                c["email"] == "first@example.org"
+                for c in promo_resp.json()["secondary_contacts"]
+            )
+
+            with respx.mock(assert_all_called=True) as router:
+                router.head("https://toolbox24.org/unit-converter").mock(
+                    return_value=httpx.Response(404)
+                )
+                d_row = await local_c.drafts.create_draft(
+                    prospect_id=int(p_row["id"]),
+                    step_number=1,
+                    actor_id="owner",
+                    actor_scope="dashboard:write",
+                    correlation_id="c-d1",
+                )
+            assert any(w["code"] == "BROKEN_REPLACEMENT_LINK" for w in d_row["quality_warnings"])
+
+            with respx.mock(assert_all_called=True) as router:
+                # Re-lint after 1h cache expiration or fresh endpoint: first test POST /drafts/{id}/lint
+                lint_resp = await client.post(
+                    f"/api/v1/drafts/{d_row['id']}/lint",
+                    headers=dash_headers,
+                )
+            assert lint_resp.status_code == 200
+            assert lint_resp.json()["lint"]["blocking_errors"] == 1
+    finally:
+        await local_c.close()

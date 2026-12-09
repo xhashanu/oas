@@ -53,3 +53,14 @@ class MetricsRepository(BaseRepository):
             {col.name: getattr(r, col.name) for col in MetricsSnapshot.__table__.columns}
             for r in rows
         ]
+
+    async def get_latest_parsed(self) -> dict[str, Any] | None:
+        """Return parsed JSON payload from the most recent metrics snapshot, if any."""
+        recent = await self.list_recent(limit=1)
+        if not recent:
+            return None
+        try:
+            parsed = json.loads(str(recent[0].get("metrics_json") or "{}"))
+            return dict(parsed) if isinstance(parsed, dict) else None
+        except ValueError:
+            return None

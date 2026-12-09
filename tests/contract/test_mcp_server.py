@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -44,6 +45,8 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         "prospects_list",
         "prospect_search",
         "prospects_create",
+        "prospects_verify_batch",
+        "discovery_scan_url_lychee",
         "drafts_list",
         "drafts_create",
         "replies_list",
@@ -56,6 +59,7 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         "jobs_status",
         "system_status",
         "warmup_status",
+        "warmup_evaluate",
         "updater_dry_run",
         "deploy_pr_create",
         "workspace_accounts_list",
@@ -63,10 +67,38 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         "workspace_drive_search",
         "workspace_calendar_list",
         "workspace_sheets_read",
+        "analytics_sync",
+        "seo_opportunities",
+        "seo_intel_status",
+        "seo_audit_run",
+        "seo_sitemap_parity_audit",
+        "seo_audit_propose_pr",
+        "seo_pr_lift_report",
+        "goals_list",
+        "goals_create",
+        "goals_update",
+        "goals_evaluate_and_rollover",
+        "bugs_list",
+        "bugs_create",
+        "bugs_update",
+        "github_sync",
+        "prs_list",
+        "workspace_sync_ops",
+        "backlinks_discover_funnel",
+        "backlinks_actions_list",
+        "backlinks_action_prepare",
+        "backlinks_funnel_stats",
+        "domains_list",
+        "domain_360",
+        "credentials_list",
     }
     assert expected_tools.issubset(tool_names)
-    # Tier 1 invariant: never expose draft approval tool to Hermes agent
+    # Tier 1 invariant: never expose draft approval tool or dry_run bypass to Hermes agent
     assert "drafts_approve" not in tool_names
+    reply_tool = next(t for t in tools if t.name == "reply_handle")
+    reply_props = dict((reply_tool.input_schema or {}).get("properties") or {})
+    assert "dry_run" not in reply_props
+    assert {"operations", "branch_name"}.issubset(set(reply_props))
 
     resources = await mcp.list_resources()
     assert len(resources) == 8
@@ -196,6 +228,83 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         )
     sheets_data = _extract_tool_json(ok_sheets)
     assert sheets_data["values"] == [["Domain", "Status"], ["a.org", "ready"]]
+
+    # Verify Growth OS MCP tools execute cleanly
+    intel_res = _extract_tool_json(await mcp.call_tool("seo_intel_status", {}))
+    assert intel_res["configured"] is False
+
+    g_res = _extract_tool_json(
+        await mcp.call_tool(
+            "goals_create",
+            {
+                "title": "Resolve 2 bugs",
+                "cadence": "weekly",
+                "goal_type": "automated_metric",
+                "metric_key": "engineering.bugs_resolved_7d",
+                "target_value": 2,
+            },
+        )
+    )
+    assert int(g_res["id"]) > 0
+
+    b_res = _extract_tool_json(
+        await mcp.call_tool(
+            "bugs_create",
+            {
+                "title": "MCP Bug",
+                "description": "Created by Hermes",
+                "severity": "high",
+            },
+        )
+    )
+    assert b_res["source"] == "hermes"
+
+    eval_res = _extract_tool_json(
+        await mcp.call_tool("goals_evaluate_and_rollover", {"sync_workspace": False})
+    )
+    assert int(eval_res["evaluated"]) >= 1
+
+    prs_res = _extract_tool_json(await mcp.call_tool("prs_list", {}))
+    assert prs_res["prs"] == []
+
+    # Agent cannot force-bypass SyncGuard cooldown on seo_audit_run
+    with pytest.raises(ToolError):
+        await mcp.call_tool(
+            "seo_audit_run",
+            {"url": "https://toolbox24.org/torque-converter", "force": True},
+        )
+
+    # Read-only / non-secret Domain & Vault MCP tools never expose passwords
+    async def _fake_resolve(host: str, port: int) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        _ = host
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    with patch(
+        "oas.services.credential_service.resolve_and_validate_host",
+        side_effect=_fake_resolve,
+    ):
+        await container.credentials.create_credential(
+            platform_name="MCP Test Directory",
+            portal_url="https://mcp-dir.org/submit",
+            login_email="ops@toolbox24.org",
+            password="NeverLeakThisPassword999!",
+            recovery_notes="NeverLeakRecovery888!",
+            actor_id="dashboard:owner",
+            actor_scope="dashboard:write",
+            correlation_id="mcp-test-cred",
+        )
+    dom_list_res = _extract_tool_json(await mcp.call_tool("domains_list", {}))
+    assert dom_list_res["summary"]["total_domains"] >= 1
+    first_dom_id = int(dom_list_res["domains"][0]["id"])
+    d360_res = _extract_tool_json(await mcp.call_tool("domain_360", {"domain_id": first_dom_id}))
+    assert "next_plays" in d360_res
+    assert "NeverLeakThisPassword999!" not in str(d360_res)
+
+    cred_list_res = _extract_tool_json(await mcp.call_tool("credentials_list", {}))
+    assert cred_list_res["summary"]["total"] >= 1
+    assert "NeverLeakThisPassword999!" not in str(cred_list_res)
+    assert "NeverLeakRecovery888!" not in str(cred_list_res)
+    assert cred_list_res["credentials"][0]["has_password"] is True
 
 
 def test_mcp_http_auth_middleware_enforces_agent_key(migrated_settings: Settings) -> None:

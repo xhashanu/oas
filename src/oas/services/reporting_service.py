@@ -4,20 +4,46 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from oas.config import Settings
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
 from oas.domain.enums import ReplyClassification
+from oas.infra.search_providers import current_pacific_date_str
 from oas.infra.site_adapters.base import SiteCatalogAdapter
+from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
+from oas.observability import (
+    API_QUOTA_LIMIT_GAUGE,
+    API_QUOTA_USED_GAUGE,
+    SYNC_CALLS_SAVED_GAUGE,
+)
+from oas.services.sync_guard import SyncGuard, SyncOutcome
+
+if TYPE_CHECKING:
+    from oas.services.outreach_service import OutreachService
+    from oas.services.workspace_service import WorkspaceService
 
 
 class ReportingService:
     """Aggregate real outreach metrics, crawl-budget stats, and weekly briefs."""
 
-    def __init__(self, *, uow_factory: UoWFactory, catalog: SiteCatalogAdapter) -> None:
+    def __init__(
+        self,
+        *,
+        uow_factory: UoWFactory,
+        catalog: SiteCatalogAdapter,
+        settings: Settings | None = None,
+        sync_guard: SyncGuard | None = None,
+        outreach_service: OutreachService | None = None,
+        workspace_service: WorkspaceService | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
         self._catalog = catalog
+        self._settings = settings
+        self._sync_guard = sync_guard
+        self._outreach = outreach_service
+        self._workspaces = workspace_service
 
     async def get_overview_metrics(self, *, period_days: int = 7) -> dict[str, Any]:
         now = utcnow()
@@ -44,6 +70,11 @@ class ReportingService:
             pending_drafts = await uow.drafts.count_pending()
             unhandled_replies = await uow.replies.count_unhandled()
             job_counts = await uow.jobs.count_by_status()
+            variant_curr = await uow.outreach.variant_attribution_since(since_curr)
+            variant_28d = await uow.outreach.variant_attribution_since(since_prev)
+            backlink_stats = await uow.backlinks.get_stats()
+            domain_summary = await uow.target_domains.get_summary_counts()
+            vault_summary = await uow.portal_credentials.get_summary_counts()
 
         return {
             "period_days": period_days,
@@ -65,44 +96,174 @@ class ReportingService:
                 "links_won": won_28d,
                 "opt_outs": opt_outs_28d,
             },
+            "template_attribution": {
+                "current": variant_curr,
+                "window_28d": variant_28d,
+            },
             "pending_actions": {
                 "drafts_awaiting_approval": pending_drafts,
                 "unhandled_replies": unhandled_replies,
+                "backlink_pending_approval": backlink_stats["totals"]["pending_approval"],
+                "backlink_needs_human": backlink_stats["totals"]["needs_human_action"],
+                "unverified_profiles": vault_summary["unverified"] + vault_summary["needs_attention"],
             },
+            "backlink_funnels": backlink_stats,
+            "domain_summary": domain_summary,
+            "vault_summary": vault_summary,
             "job_counts": job_counts,
         }
 
-    async def capture_daily_snapshot(self) -> dict[str, Any]:
-        """Snapshot outreach funnel + live site catalog stats into metrics_snapshots."""
-        today = utcnow().date()
-        overview = await self.get_overview_metrics(period_days=7)
-        try:
-            catalog_stats = await self._catalog.get_crawl_budget_stats()
-        except Exception as exc:
-            catalog_stats = {"source": "prod_db_unavailable", "error": str(exc)}
-
-        payload = {
-            "snapshot_date": today.isoformat(),
-            "funnel": overview["current"],
-            "catalog": catalog_stats,
-        }
+    async def collect_quota_and_sync_telemetry(self) -> dict[str, Any]:
+        """Read daily external API quota burn + SyncGuard savings and sync Prometheus gauges."""
+        day_pt = current_pacific_date_str()
+        cfg = self._settings
+        specs = (
+            ("cse_quota", f"cse_quota:{day_pt}", cfg.google_cse_daily_limit if cfg else 100),
+            (
+                "gsc_inspect",
+                f"gsc_inspect_quota:{day_pt}",
+                cfg.gsc_inspect_daily_limit if cfg else 100,
+            ),
+            (
+                "dataforseo",
+                f"dataforseo_quota:{day_pt}",
+                cfg.dataforseo_daily_request_limit if cfg else 50,
+            ),
+            (
+                "email_verify_api",
+                f"email_verify_api_quota:{day_pt}",
+                cfg.verify_api_daily_limit if cfg else 100,
+            ),
+            (
+                "browser_use",
+                f"browser_use_quota:{day_pt}",
+                cfg.browser_use_daily_limit if cfg else 15,
+            ),
+        )
+        quotas: dict[str, dict[str, Any]] = {}
+        sync_states: list[dict[str, Any]] = []
         async with self._uow_factory() as uow:
-            row = await uow.metrics.upsert_snapshot(today, payload)
-        return {**row, "parsed": payload}
+            for provider, counter_key, daily_limit in specs:
+                used = int(await uow.config.get_counter(counter_key))
+                limit_val = max(0, int(daily_limit))
+                API_QUOTA_USED_GAUGE.labels(provider=provider).set(used)
+                API_QUOTA_LIMIT_GAUGE.labels(provider=provider).set(limit_val)
+                quotas[provider] = {
+                    "used": used,
+                    "daily_limit": limit_val,
+                    "remaining": max(0, limit_val - used),
+                    "date_pt": day_pt,
+                }
+            sync_states = await uow.sync_state.list_states()
+
+        total_saved = 0
+        resources: list[dict[str, Any]] = []
+        for st in sync_states:
+            rkey = str(st.get("resource_key") or "unknown")
+            saved = int(st.get("calls_saved_count") or 0)
+            total_saved += saved
+            SYNC_CALLS_SAVED_GAUGE.labels(resource_key=rkey).set(saved)
+            resources.append(
+                {
+                    "resource_key": rkey,
+                    "calls_saved_count": saved,
+                    "last_status": st.get("last_status"),
+                    "last_synced_at": st.get("last_synced_at"),
+                }
+            )
+
+        return {
+            "quotas": quotas,
+            "sync_savings": {
+                "total_calls_saved": total_saved,
+                "resources": resources,
+            },
+        }
+
+    async def capture_daily_snapshot(
+        self,
+        *,
+        force: bool = False,
+        actor_id: str = "system",
+        actor_scope: str = "agent:mcp",
+    ) -> dict[str, Any]:
+        """Snapshot outreach funnel + site catalog stats into metrics_snapshots (24h cooldown)."""
+        _ = actor_id
+        cooldown = (
+            self._settings.sync_cooldown_snapshot_hours * 3600
+            if self._settings is not None
+            else 86400
+        )
+
+        async def _execute_snapshot(_state: dict[str, Any] | None) -> SyncOutcome:
+            today = utcnow().date()
+            overview = await self.get_overview_metrics(period_days=7)
+            try:
+                catalog_stats = await self._catalog.get_crawl_budget_stats()
+            except Exception as exc:
+                catalog_stats = {"source": "prod_db_unavailable", "error": str(exc)}
+
+            warmup_eval: dict[str, Any] | None = None
+            if self._outreach is not None:
+                try:
+                    warmup_eval = await self._outreach.evaluate_warmup_all()
+                except Exception as exc:
+                    warmup_eval = {"error": str(exc)}
+
+            payload: dict[str, Any] = {
+                "snapshot_date": today.isoformat(),
+                "funnel": overview["current"],
+                "template_attribution": overview.get("template_attribution", {}),
+                "catalog": catalog_stats,
+            }
+            if warmup_eval is not None:
+                payload["warmup_graduation"] = warmup_eval
+            async with self._uow_factory() as uow:
+                row = await uow.metrics.upsert_snapshot(today, payload)
+                purged = await uow.api_cache.purge_expired()
+            return SyncOutcome(payload={**row, "parsed": payload, "cache_purged": purged})
+
+        if self._sync_guard is None:
+            SyncGuard.assert_force_allowed(force, actor_scope)
+            return (await _execute_snapshot(None)).payload
+
+        res = await self._sync_guard.execute(
+            "snapshot:daily",
+            cooldown_seconds=cooldown,
+            force=force,
+            actor_scope=actor_scope,
+            runner=_execute_snapshot,
+        )
+        if res.get("skipped"):
+            async with self._uow_factory() as uow:
+                recent = await uow.metrics.list_recent(limit=1)
+                latest_parsed = await uow.metrics.get_latest_parsed()
+            base = dict(recent[0]) if recent else {}
+            return {**base, "parsed": latest_parsed, **res}
+        return res
 
     async def generate_weekly_brief(self) -> dict[str, Any]:
-        """Generate structured + Markdown weekly growth report for Hermes / Owner."""
+        """Generate structured + Markdown weekly growth report from DB & metrics_snapshots."""
         overview = await self.get_overview_metrics(period_days=7)
         curr = overview["current"]
         pending = overview["pending_actions"]
 
-        try:
-            catalog_stats = await self._catalog.get_crawl_budget_stats()
-        except Exception as exc:
-            catalog_stats = {"source": "prod_db_unavailable", "error": str(exc)}
-
         async with self._uow_factory() as uow:
             recent_snapshots = await uow.metrics.list_recent(limit=7)
+            latest_parsed = await uow.metrics.get_latest_parsed()
+
+        if latest_parsed and isinstance(latest_parsed.get("catalog"), dict):
+            catalog_stats: dict[str, Any] = dict(latest_parsed["catalog"])
+        elif isinstance(self._catalog, MariaDBCatalogAdapter):
+            catalog_stats = {
+                "source": "snapshot_pending",
+                "note": "Run metrics snapshot to populate catalog stats",
+            }
+        else:
+            try:
+                catalog_stats = await self._catalog.get_crawl_budget_stats()
+            except Exception as exc:
+                catalog_stats = {"source": "prod_db_unavailable", "error": str(exc)}
 
         priorities: list[str] = []
         if curr["bounce_rate"] > 0.03:
@@ -116,6 +277,26 @@ class ReportingService:
         if not priorities:
             priorities.append("Queue fresh discovery queries and prepare follow-up drafts.")
 
+        variant_rows = (
+            overview.get("template_attribution", {})
+            .get("current", {})
+            .get("by_variant", [])
+        )
+        variant_md = ""
+        if variant_rows:
+            lines = [
+                "## Template Variant A/B Attribution (7d)",
+                "| Variant | Sent | Replies | Reply % | Wins | Win % | Bounce % |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+            for vr in variant_rows:
+                lines.append(
+                    f"| `{vr['template_variant']}` | {vr['sent']} | {vr['replies']} | "
+                    f"{vr['reply_rate']:.1%} | {vr['wins']} | {vr['win_rate']:.1%} | "
+                    f"{vr['bounce_rate']:.1%} |"
+                )
+            variant_md = "\n".join(lines) + "\n\n"
+
         md = (
             f"# OAS Weekly Growth Brief\n\n"
             f"## 7-Day Outreach Funnel\n"
@@ -125,6 +306,7 @@ class ReportingService:
             f"- Links Won (Positive): **{curr['links_won']}**\n"
             f"- Bounce Rate: **{curr['bounce_rate']:.2%}**\n"
             f"- Opt-Outs: **{curr['opt_outs']}**\n\n"
+            f"{variant_md}"
             f"## Site Catalog / Crawl Stats\n"
             f"- Source: `{catalog_stats.get('source', 'unknown')}`\n"
             f"- Details: `{json.dumps(catalog_stats)}`\n\n"

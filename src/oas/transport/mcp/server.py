@@ -7,7 +7,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, ParamSpec, TypeVar
 
 from mcp.server.mcpserver import MCPServer
@@ -16,8 +16,16 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 
 from oas.container import ServiceContainer
-from oas.domain.enums import ReplyAction, SuppressionReason
-from oas.domain.errors import NotFoundError, OASError
+from oas.db.models import utcnow
+from oas.domain.enums import (
+    BugSeverity,
+    BugSource,
+    GoalCadence,
+    GoalType,
+    ReplyAction,
+    SuppressionReason,
+)
+from oas.domain.errors import NotFoundError, OASError, ValidationError
 from oas.infra.site_adapters.git_updater import PatchPlan
 from oas.transport.mcp.auth import MCPAuthMiddleware
 
@@ -39,12 +47,27 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         ),
     )
 
+    async def _record_hermes_heartbeat(actor: str = "mcp:hermes") -> None:
+        now = utcnow()
+        try:
+            await container.bus.set_hermes_last_seen(now.isoformat())
+        except Exception:
+            pass
+        try:
+            async with container.uow_factory() as uow:
+                await uow.config.touch_hermes_last_seen(
+                    now=now, throttle_seconds=60, actor_id=actor
+                )
+        except Exception:
+            pass
+
     def safe_tool() -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
         base = mcp.tool()
 
         def _decorator(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
             @functools.wraps(fn)
             async def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+                await _record_hermes_heartbeat(agent_actor)
                 try:
                     return await fn(*args, **kwargs)
                 except OASError as exc:
@@ -84,11 +107,15 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
 
     @safe_tool()
     async def outreach_send_approved(
-        account_label: str,
+        account_label: str = "auto",
         limit: int = 5,
         idempotency_key: str | None = None,
     ) -> str:
-        """Enqueue staggered send_email jobs for owner-approved drafts within rolling 24h warmup caps."""
+        """Enqueue staggered send_email jobs for owner-approved drafts within rolling 24h warmup caps.
+
+        Pass account_label='auto' (default) for smart multi-account rotation by MX affinity,
+        lowest 7d bounce rate, and remaining 24h capacity.
+        """
         res = await container.outreach.enqueue_approved_sends(
             account_label=account_label,
             limit=limit,
@@ -118,10 +145,17 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         return _json_dumps({"job": job, "created": created})
 
     @safe_tool()
-    async def metrics_snapshot_run(idempotency_key: str | None = None) -> str:
-        """Capture current funnel and site catalog crawl-budget snapshot."""
+    async def metrics_snapshot_run(
+        idempotency_key: str | None = None,
+        force: bool = False,
+    ) -> str:
+        """Capture current funnel and site catalog crawl-budget snapshot (24h cooldown; returns skipped_fresh if cached)."""
         _ = idempotency_key
-        res = await container.reporting.capture_daily_snapshot()
+        res = await container.reporting.capture_daily_snapshot(
+            force=force,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+        )
         return _json_dumps(res)
 
     @safe_tool()
@@ -129,6 +163,21 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         """Return contacted prospects eligible for follow-up drafts (no reply, wait window elapsed)."""
         items = await container.drafts.prepare_followup_candidates(limit=limit)
         return _json_dumps({"candidates": items, "count": len(items)})
+
+    @safe_tool()
+    async def drafts_followup_batch(
+        limit: int = 25,
+        template_variant: str = "auto",
+    ) -> str:
+        """Automatically draft eligible Step 2/3 follow-ups within daily_draft_cap."""
+        res = await container.drafts.run_followup_draft_batch(
+            limit=max(1, min(limit, 100)),
+            template_variant=template_variant,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-followup"),
+        )
+        return _json_dumps(res)
 
     @safe_tool()
     async def reporting_generate_weekly() -> str:
@@ -194,6 +243,88 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         return _json_dumps(created)
 
     @safe_tool()
+    async def prospects_verify_batch(
+        limit: int = 50,
+        prospect_ids: list[int] | None = None,
+        force: bool = False,
+    ) -> str:
+        """Run Sellbird 4-tier email verification waterfall on unverified prospects; auto-suppresses invalid."""
+        res = await container.email_verification.verify_batch(
+            prospect_ids=prospect_ids,
+            limit=max(1, min(limit, 200)),
+            force=force,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-pverify"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def discovery_scan_url_lychee(
+        url: str,
+        persist: bool = True,
+        require_converter_anchor: bool = False,
+        discovery_mode: str = "broken_link",
+    ) -> str:
+        """Fetch URL via SSRF-hardened SafeHttpClient, verify outbound links via lychee, extract & verify contacts."""
+        res = await container.discovery.scan_url_lychee(
+            url,
+            persist=persist,
+            require_converter_anchor=require_converter_anchor,
+            discovery_mode=discovery_mode,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-lychee"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def discovery_run_mode(
+        mode: str,
+        target: str | None = None,
+        limit: int = 10,
+        persist: bool = True,
+    ) -> str:
+        """Run expanded discovery: brand_mention, competitor_resource, or topic_match (on target URL)."""
+        clean_mode = mode.strip().lower()
+        if clean_mode == "brand_mention":
+            res = await container.discovery.discover_unlinked_brand_mentions(
+                query=target,
+                limit=max(1, min(limit, 25)),
+                persist=persist,
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=_corr("mcp-brand"),
+            )
+            return _json_dumps(res)
+        if clean_mode == "competitor_resource":
+            if not target or not target.strip():
+                raise ToolError("target keyword or domain is required for competitor_resource mode")
+            res = await container.discovery.discover_competitor_resources(
+                keyword_or_domain=target.strip(),
+                limit=max(1, min(limit, 25)),
+                persist=persist,
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=_corr("mcp-comp"),
+            )
+            return _json_dumps(res)
+        if clean_mode == "topic_match":
+            if not target or not target.strip():
+                raise ToolError("target URL is required for topic_match mode")
+            res = await container.discovery.scan_url_lychee(
+                target.strip(),
+                persist=persist,
+                require_converter_anchor=False,
+                discovery_mode="topic_match",
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=_corr("mcp-topic"),
+            )
+            return _json_dumps(res)
+        raise ToolError(f"Unsupported discovery mode '{mode}' (expected brand_mention, competitor_resource, topic_match)")
+
+    @safe_tool()
     async def drafts_list(status: str = "pending", limit: int = 50) -> str:
         """List active outreach drafts filtered by status."""
         items, total = await container.drafts.list_drafts(status=status, limit=limit)
@@ -204,6 +335,7 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         prospect_id: int,
         step_number: int = 1,
         sender_domain: str | None = None,
+        template_variant: str | None = None,
         custom_subject: str | None = None,
         custom_body: str | None = None,
     ) -> str:
@@ -212,6 +344,7 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
             prospect_id=prospect_id,
             step_number=step_number,
             sender_domain=sender_domain,
+            template_variant=template_variant,
             custom_subject=custom_subject,
             custom_body=custom_body,
             actor_id=agent_actor,
@@ -237,12 +370,17 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         reply_id: int,
         action: str,
         notes: str | None = None,
+        operations: list[dict[str, Any]] | None = None,
+        branch_name: str | None = None,
     ) -> str:
-        """Handle a classified reply: suppress, log_win, invoke_updater, draft_human_reply, or ignore."""
+        """Handle a classified reply: suppress, log_win, invoke_updater (always dry-run), draft_human_reply, or ignore."""
         res = await container.inbox.handle_reply(
             reply_id,
             action=ReplyAction(action),
             notes=notes,
+            operations=operations,
+            branch_name=branch_name,
+            dry_run=True,
             actor_id=agent_actor,
             actor_scope=agent_scope,
             correlation_id=_corr("mcp-rhandle"),
@@ -343,6 +481,12 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
             accounts = [a for a in accounts if a["label"] == account_label]
         return _json_dumps({"accounts": accounts})
 
+    @safe_tool()
+    async def warmup_evaluate(account_label: str | None = None) -> str:
+        """Evaluate phase-scoped warmup graduation across active outreach/both accounts."""
+        res = await container.outreach.evaluate_warmup_all(account_label=account_label)
+        return _json_dumps(res)
+
     # --- Programmatic Updater Tools ---
 
     @safe_tool()
@@ -411,11 +555,551 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
     async def workspace_sheets_read(
         account_label: str, spreadsheet_id: str, range_a1: str
     ) -> str:
-        """Read values from a Google Sheet on a Workspace account holding spreadsheets.readonly scope."""
+        """Read values from a Google Sheet on a Workspace account holding spreadsheets.readonly or spreadsheets scope."""
         acct_id = await _resolve_account_id(account_label)
         return _json_dumps(
             await container.gmail.sheets_read_range(acct_id, spreadsheet_id, range_a1)
         )
+
+    # --- Growth OS Tools (GA4/GSC Analytics, Goals, Bugs, PRs, Workspace Sync) ---
+
+    @safe_tool()
+    async def analytics_sync(
+        days_back: int = 5,
+        inspect_limit: int = 20,
+        inspect_urls: list[str] | None = None,
+        account_label: str | None = None,
+        ga4_property_id: str | None = None,
+        gsc_site_url: str | None = None,
+        sync_all_in_account: bool = False,
+        force: bool = False,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Pull GA4 + GSC metrics (24h cooldown; returns skipped_fresh when fresh). Agents cannot force-bypass."""
+        res = await container.analytics.sync(
+            account_label=account_label,
+            ga4_property_id=ga4_property_id,
+            gsc_site_url=gsc_site_url,
+            sync_all_in_account=sync_all_in_account,
+            days_back=days_back,
+            inspect_limit=inspect_limit,
+            inspect_urls=inspect_urls,
+            force=force,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-analytics"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def seo_opportunities(
+        min_impressions: int = 300,
+        max_ctr: float = 0.025,
+        pos_min: float = 4.0,
+        pos_max: float = 18.0,
+        filter_mode: str = "all",
+        ga4_property_id: str | None = None,
+        gsc_site_url: str | None = None,
+        limit: int = 50,
+    ) -> str:
+        """Return striking-distance, low-CTR, and index-issue pages for SEO optimization PRs."""
+        items, total = await container.analytics.list_opportunities(
+            min_impressions=min_impressions,
+            max_ctr=max_ctr,
+            pos_min=pos_min,
+            pos_max=pos_max,
+            filter_mode=filter_mode,
+            ga4_property_id=ga4_property_id,
+            gsc_site_url=gsc_site_url,
+            limit=limit,
+        )
+        return _json_dumps({"opportunities": items, "total": total})
+
+    @safe_tool()
+    async def seo_intel_status() -> str:
+        """Inspect pluggable DataForSEO intelligence provider configuration and daily request quota."""
+        return _json_dumps(await container.analytics.intel_status())
+
+    @safe_tool()
+    async def goals_list(
+        cadence: str = "all",
+        status: str = "all",
+        limit: int = 50,
+    ) -> str:
+        """List daily, weekly, and milestone Growth OS goals."""
+        items, total = await container.goals.list_goals(
+            cadence=cadence, status=status, limit=limit
+        )
+        return _json_dumps({"goals": items, "total": total})
+
+    @safe_tool()
+    async def goals_create(
+        title: str,
+        cadence: str = "weekly",
+        goal_type: str = "manual",
+        target_value: float = 1.0,
+        metric_key: str | None = None,
+        unit: str = "count",
+        is_recurring: bool = False,
+        description: str | None = None,
+        period_start: str | None = None,
+        period_end: str | None = None,
+        linked_entity_type: str | None = None,
+        linked_entity_id: int | None = None,
+    ) -> str:
+        """Create a daily, weekly, or milestone goal (automated_metric, codebase_pr, bug_fix, outreach, manual)."""
+        created = await container.goals.create_goal(
+            title=title,
+            description=description,
+            cadence=GoalCadence(cadence),
+            goal_type=GoalType(goal_type),
+            metric_key=metric_key,
+            target_value=target_value,
+            unit=unit,
+            is_recurring=is_recurring,
+            period_start=date.fromisoformat(period_start) if period_start else None,
+            period_end=date.fromisoformat(period_end) if period_end else None,
+            linked_entity_type=linked_entity_type,
+            linked_entity_id=linked_entity_id,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-gcreate"),
+        )
+        return _json_dumps(created)
+
+    @safe_tool()
+    async def goals_update(
+        goal_id: int,
+        current_value: float | None = None,
+        target_value: float | None = None,
+        status: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+    ) -> str:
+        """Update progress, target, or status on a Growth OS goal."""
+        updates: dict[str, Any] = {}
+        if current_value is not None:
+            updates["current_value"] = current_value
+        if target_value is not None:
+            updates["target_value"] = target_value
+        if status is not None:
+            updates["status"] = status
+        if title is not None:
+            updates["title"] = title
+        if description is not None:
+            updates["description"] = description
+        res = await container.goals.update_goal(
+            goal_id,
+            updates,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-gupdate"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def goals_evaluate_and_rollover(
+        sync_workspace: bool = False,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Evaluate automated metric goals, finalize expired periods, rollover recurring goals, and optionally sync Calendar/Sheets."""
+        corr = idempotency_key or _corr("mcp-geval")
+        eval_res = await container.goals.evaluate_and_rollover(
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=corr,
+        )
+        ws_res: dict[str, Any] | None = None
+        if sync_workspace:
+            ws_res = await container.workspace_sync.sync_ops(
+                calendar=True,
+                sheets=True,
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=corr,
+            )
+        return _json_dumps({**eval_res, "workspace_sync": ws_res})
+
+    @safe_tool()
+    async def bugs_list(
+        source: str = "all",
+        severity: str = "all",
+        status: str = "all",
+        limit: int = 50,
+    ) -> str:
+        """List bug reports and SEO anomalies across manual, GitHub, and GSC/GA4 sources."""
+        items, total = await container.engineering.list_bugs(
+            source=source, severity=severity, status=status, limit=limit
+        )
+        return _json_dumps({"bugs": items, "total": total})
+
+    @safe_tool()
+    async def bugs_create(
+        title: str,
+        description: str,
+        severity: str = "medium",
+        source: str = "hermes",
+        affected_url: str | None = None,
+        push_to_github: bool = False,
+    ) -> str:
+        """Create a bug report or SEO task, optionally opening a matching GitHub Issue."""
+        res = await container.engineering.create_bug(
+            title=title,
+            description=description,
+            severity=BugSeverity(severity),
+            source=BugSource(source),
+            affected_url=affected_url,
+            push_to_github=push_to_github,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-bcreate"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def bugs_update(
+        bug_id: int,
+        status: str | None = None,
+        severity: str | None = None,
+        description: str | None = None,
+        linked_pr_id: int | None = None,
+    ) -> str:
+        """Update status, severity, description, or linked PR on a bug report."""
+        updates: dict[str, Any] = {}
+        if status is not None:
+            updates["status"] = status
+        if severity is not None:
+            updates["severity"] = severity
+        if description is not None:
+            updates["description"] = description
+        if linked_pr_id is not None:
+            updates["linked_pr_id"] = linked_pr_id
+        res = await container.engineering.update_bug(
+            bug_id,
+            updates,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-bupdate"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def github_sync(
+        labels: list[str] | None = None,
+        force: bool = False,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Sync GitHub Issues and PRs (24h cooldown + ETag 304; returns skipped_fresh if fresh)."""
+        res = await container.engineering.sync_github(
+            labels=labels,
+            force=force,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-ghsync"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def prs_list(
+        status: str = "all",
+        source: str = "all",
+        limit: int = 50,
+    ) -> str:
+        """List tracked OAS Updater and GitHub Pull Requests."""
+        items, total = await container.engineering.list_prs(
+            status=status, source=source, limit=limit
+        )
+        return _json_dumps({"prs": items, "total": total})
+
+    @safe_tool()
+    async def workspace_sync_ops(
+        calendar: bool = True,
+        sheets: bool = True,
+        reconcile_goals: bool = False,
+        property_key: str | None = None,
+        account_label: str | None = None,
+        force: bool = False,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Mirror goals/KPIs/bugs/PRs to Calendar & Sheets (optionally reconcile Goals_Board edits)."""
+        res = await container.workspace_sync.sync_ops(
+            calendar=calendar,
+            sheets=sheets,
+            reconcile_goals=reconcile_goals,
+            property_key=property_key,
+            force=force,
+            account_label=account_label,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-wssync"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def workspace_token_health_check(
+        refresh_window_minutes: int = 30,
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Proactively refresh expiring Google Workspace OAuth tokens and check account health."""
+        res = await container.workspaces.sweep_token_health(
+            refresh_window_minutes=refresh_window_minutes,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=idempotency_key or _corr("mcp-toksweep"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def seo_audit_run(
+        url: str | None = None,
+        urls: list[str] | None = None,
+        limit: int = 5,
+        check_internal_links: bool = False,
+        force: bool = False,
+    ) -> str:
+        """Run claude-seo v2.5.0 Technical, On-Page, Schema & 5-Pillar GEO audit on one URL or GSC batch."""
+        corr = _corr("mcp-seo-audit")
+        if url:
+            out = await container.seo_audits.audit_single_url(
+                url,
+                force=force,
+                check_internal_links=check_internal_links,
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=corr,
+            )
+            return _json_dumps({"audit": out})
+        batch = await container.seo_audits.run_batch(
+            urls=urls,
+            limit=limit,
+            force=force,
+            check_internal_links=check_internal_links,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=corr,
+        )
+        return _json_dumps(batch)
+
+    @safe_tool()
+    async def seo_audit_propose_pr(
+        audit_id: int,
+        patch_operations: list[dict[str, Any]] | None = None,
+        create_root_ai_files: bool = True,
+        branch_name: str | None = None,
+        dry_run: bool = True,
+    ) -> str:
+        """Prepare a git worktree SEO/GEO fix PR or structured AltumCode PHP/DB remediation payload."""
+        res = await container.seo_audits.generate_fix_pr(
+            audit_id,
+            patch_operations=patch_operations,
+            create_root_ai_files=create_root_ai_files,
+            branch_name=branch_name,
+            dry_run=dry_run,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-seo-pr"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def seo_sitemap_parity_audit(
+        origin: str | None = None,
+        probe_limit: int | None = None,
+        force: bool = False,
+    ) -> str:
+        """Audit live XML sitemap URLs against the Site Catalog for leaks, redirects, and errors."""
+        res = await container.seo_audits.audit_sitemap_parity(
+            origin=origin,
+            probe_limit=probe_limit,
+            force=force,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-sitemap-parity"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def seo_pr_lift_report(
+        evaluate: bool = False,
+        status: str = "all",
+        limit: int = 50,
+    ) -> str:
+        """Optionally evaluate merged SEO PR +14d/+28d GSC click/CTR lift, and list lift rows."""
+        eval_res: dict[str, Any] | None = None
+        if evaluate:
+            eval_res = await container.analytics.evaluate_post_merge_lift(
+                actor_id=agent_actor,
+                actor_scope=agent_scope,
+                correlation_id=_corr("mcp-pr-lift"),
+            )
+        items, total = await container.analytics.list_pr_lift(
+            status=status, limit=limit, offset=0
+        )
+        return _json_dumps({"evaluation": eval_res, "items": items, "total": total})
+
+    @safe_tool()
+    async def backlinks_discover_funnel(
+        funnel: str = "directory_launchpad",
+        seed_topic: str = "online converter utilities",
+        limit: int = 8,
+        tool_slug: str | None = None,
+        discovery_source: str = "auto",
+    ) -> str:
+        """Discover non-email backlink opportunities across all 11 funnels via search & free browser-use."""
+        res = await container.backlinks.discover_funnel(
+            funnel=funnel,
+            seed_topic=seed_topic,
+            limit=limit,
+            tool_slug=tool_slug,
+            discovery_source=discovery_source,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-backlinks-discover"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def backlinks_actions_list(
+        funnel: str = "all",
+        status: str = "all",
+        limit: int = 50,
+    ) -> str:
+        """List multi-funnel backlink actions filtered by funnel or status."""
+        items, total = await container.backlinks.list_actions(
+            funnel=funnel, status=status, limit=limit, offset=0
+        )
+        return _json_dumps({"actions": items, "total": total})
+
+    @safe_tool()
+    async def backlinks_action_prepare(
+        funnel: str,
+        action_type: str,
+        target_url: str,
+        payload_json: str = "{}",
+        prospect_id: int | None = None,
+        tool_slug: str | None = None,
+    ) -> str:
+        """Propose a multi-funnel backlink action in pending_approval (agent cannot self-approve)."""
+        parsed_payload = json.loads(payload_json or "{}")
+        if not isinstance(parsed_payload, dict):
+            raise ValidationError("payload_json must decode to a JSON object")
+        res = await container.backlinks.create_manual_action(
+            funnel=funnel,
+            action_type=action_type,
+            target_url=target_url,
+            payload=parsed_payload,
+            prospect_id=prospect_id,
+            tool_slug=tool_slug,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-backlinks-prepare"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def backlinks_funnel_stats() -> str:
+        """Return 11-funnel backlink counts, automation flags, daily caps, and browser-use quota."""
+        return _json_dumps(await container.backlinks.get_stats())
+
+    @safe_tool()
+    async def backlinks_run_automation(
+        funnels_csv: str | None = None,
+        seed_topic: str = "online converter utilities",
+        tool_slug: str | None = None,
+        limit_per_funnel: int = 4,
+        discovery_source: str = "auto",
+        retry_failed: bool = False,
+    ) -> str:
+        """Run funnel discovery -> free browser preview -> policy-gated execution (agent cannot approve in Tier 1)."""
+        funnel_list = (
+            [item.strip() for item in funnels_csv.split(",") if item.strip()]
+            if funnels_csv
+            else None
+        )
+        res = await container.backlinks.run_automation_cycle(
+            funnels=funnel_list,
+            seed_topic=seed_topic,
+            tool_slug=tool_slug,
+            limit_per_funnel=limit_per_funnel,
+            discovery_source=discovery_source,
+            approve_eligible=False,
+            retry_failed=retry_failed,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-backlinks-automate"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_use_browse(
+        queries_csv: str | None = None,
+        seed_urls_csv: str | None = None,
+        target_url: str | None = None,
+        task_prompt: str | None = None,
+        limit: int = 10,
+    ) -> str:
+        """Run browser-use LLM agent for web discovery or live page/form inspection."""
+        queries = (
+            [q.strip() for q in queries_csv.split(",") if q.strip()]
+            if queries_csv
+            else None
+        )
+        seed_urls = (
+            [u.strip() for u in seed_urls_csv.split(",") if u.strip()]
+            if seed_urls_csv
+            else None
+        )
+        res = await container.backlinks.browse_free(
+            queries=queries,
+            seed_urls=seed_urls,
+            target_url=target_url,
+            task_prompt=task_prompt,
+            limit=limit,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def domains_list(
+        status: str = "all",
+        site_type: str = "all",
+        search: str | None = None,
+        preset: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> str:
+        """List canonical target_domains with multi-funnel stats, live link counts, and saved profile counts."""
+        res = await container.domains.list_domains(
+            status=status,
+            site_type=site_type,
+            search=search,
+            preset=preset,
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def domain_360(domain_id: int) -> str:
+        """Read full Domain 360° intelligence: achieved wins, Next Best Plays, opportunities, contacts, and timeline (no plaintext secrets)."""
+        return _json_dumps(await container.domains.get_domain_360(domain_id))
+
+    @safe_tool()
+    async def credentials_list(
+        verification_status: str = "all",
+        domain: str | None = None,
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> str:
+        """List saved portal profiles & verification states (strictly non-secret; never returns plaintext passwords)."""
+        res = await container.credentials.list_credentials(
+            verification_status=verification_status,
+            domain=domain,
+            search=search,
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+        )
+        return _json_dumps(res)
 
     # --- 8 Read-Only MCP Resources ---
 
@@ -532,4 +1216,18 @@ def build_mcp_http_app(
             *sse_app.routes,
         ],
     )
-    return MCPAuthMiddleware(inner, container.auth), mcp
+    async def _on_http_auth(principal: Any) -> None:
+        now = utcnow()
+        try:
+            await container.bus.set_hermes_last_seen(now.isoformat())
+        except Exception:
+            pass
+        try:
+            async with container.uow_factory() as uow:
+                await uow.config.touch_hermes_last_seen(
+                    now=now, throttle_seconds=60, actor_id=str(getattr(principal, "sub", "mcp:http"))
+                )
+        except Exception:
+            pass
+
+    return MCPAuthMiddleware(inner, container.auth, on_authenticated=_on_http_auth), mcp

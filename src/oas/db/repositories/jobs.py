@@ -23,6 +23,27 @@ class JobRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def cas_update_result_json(
+        self,
+        job_id: int,
+        *,
+        expected_result_json: str,
+        new_result_json: str,
+    ) -> bool:
+        """Atomically swap job_queue.result_json via compare-and-set to prevent concurrent approvals."""
+        stmt = (
+            update(JobQueue)
+            .where(
+                JobQueue.id == job_id,
+                JobQueue.status == "completed",
+                JobQueue.result_json == expected_result_json,
+            )
+            .values(result_json=new_result_json)
+            .returning(JobQueue.id)
+        )
+        row_id = (await self.session.execute(stmt)).scalar_one_or_none()
+        return row_id is not None
+
     async def enqueue(
         self,
         *,
@@ -59,6 +80,34 @@ class JobRepository(BaseRepository):
             JobQueue.status.in_(["queued", "running"]),
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_latest_scheduled_at_by_account(
+        self, job_type: str = "send_email"
+    ) -> dict[int, datetime]:
+        """Return latest scheduled_at per account_id for queued/running send jobs."""
+        import json
+
+        stmt = select(JobQueue.payload_json, JobQueue.scheduled_at).where(
+            JobQueue.job_type == job_type,
+            JobQueue.status.in_(["queued", "running"]),
+        )
+        rows = (await self.session.execute(stmt)).all()
+        latest: dict[int, datetime] = {}
+        for payload_json, sched_at in rows:
+            if sched_at is None:
+                continue
+            try:
+                payload = json.loads(payload_json)
+            except ValueError:
+                continue
+            raw_aid = payload.get("account_id")
+            if raw_aid is None:
+                continue
+            aid = int(raw_aid)
+            prev = latest.get(aid)
+            if prev is None or sched_at > prev:
+                latest[aid] = sched_at
+        return latest
 
     async def claim_next_job(
         self, *, worker_id: str, lease_seconds: int = 120
@@ -187,6 +236,35 @@ class JobRepository(BaseRepository):
                 lease_expires_at=None,
                 claimed_by=None,
                 error_message=error_message[:2000],
+            )
+            .returning(JobQueue)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return self._model_to_dict(row) if row is not None else None
+
+    async def reschedule_without_penalty(
+        self,
+        job_id: int,
+        *,
+        scheduled_at: datetime,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        """Requeue a deferred job (e.g. quiet hours) without burning retry attempts."""
+        job = await self.session.get(JobQueue, job_id)
+        if job is None:
+            return None
+        next_attempts = max(0, int(job.attempts) - 1)
+        stmt = (
+            update(JobQueue)
+            .where(JobQueue.id == job_id)
+            .values(
+                status="queued",
+                attempts=next_attempts,
+                scheduled_at=scheduled_at,
+                completed_at=None,
+                lease_expires_at=None,
+                claimed_by=None,
+                error_message=reason[:2000],
             )
             .returning(JobQueue)
         )

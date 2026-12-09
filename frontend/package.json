@@ -9,11 +9,18 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@astryxdesign/core": "^0.7.21",
+    "@astryxdesign/theme-neutral": "^0.7.21",
+    "@novnc/novnc": "^1.7.0",
+    "@stylexjs/stylex": "^0.19.2",
+    "@tanstack/react-table": "^8.21.2",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "^0.7.21",
     "@tailwindcss/vite": "^4.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

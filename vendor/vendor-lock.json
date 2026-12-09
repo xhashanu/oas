@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "description": "Locked vendored dependency repositories for bare-metal OAS deployment without Docker",
+  "vendors": [
+    {
+      "name": "browser-use",
+      "package_name": "browser-use",
+      "version": "1.0.12",
+      "repository": "https://github.com/browser-use/browser-use.git",
+      "tag": "1.0.12",
+      "commit": "6cc0b70b6d20d43d41d20fd9c30e4e4888c78feb",
+      "path": "vendor/browser-use",
+      "import_roots": [
+        "vendor/browser-use"
+      ]
+    },
+    {
+      "name": "browser-harness",
+      "package_name": "browser-harness",
+      "version": "0.1.16",
+      "repository": "https://github.com/browser-use/browser-harness.git",
+      "tag": "v0.1.16",
+      "commit": "7080b112d508459236a4124d874637f980b44ba3",
+      "path": "vendor/browser-harness",
+      "import_roots": [
+        "vendor/browser-harness/src"
+      ]
+    },
+    {
+      "name": "cdp-use",
+      "package_name": "cdp-use",
+      "version": "1.4.5",
+      "repository": "https://github.com/browser-use/cdp-use.git",
+      "tag": null,
+      "commit": "41efa2308c74f78344289848f939b1ad49ff5b97",
+      "path": "vendor/cdp-use",
+      "import_roots": [
+        "vendor/cdp-use"
+      ]
+    }
+  ],
+  "browser_runtime": {
+    "playwright_version": "1.65.3",
+    "browser": "chromium",
+    "cache_dir_override": "vendor/ms-playwright"
+  }
+}

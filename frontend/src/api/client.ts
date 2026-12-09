@@ -16,6 +16,8 @@ export interface WorkspaceAccount {
   domain: string;
   from_name: string;
   scopes: string[];
+  missing_scopes?: string[];
+  needs_scope_upgrade?: boolean;
   warmup_phase: WarmupPhase;
   daily_cap: number;
   is_trial_account: boolean;
@@ -26,11 +28,25 @@ export interface WorkspaceAccount {
   sent_last_24h: number;
 }
 
+export interface SecondaryContactItem {
+  email: string;
+  name?: string | null;
+  source?: string | null;
+  confidence?: number;
+}
+
+export interface DraftQualityWarning {
+  code: string;
+  severity: "error" | "warning" | string;
+  message: string;
+}
+
 export interface Prospect {
   id: number;
   domain: string;
   target_url: string;
   broken_url: string | null;
+  canonical_key?: string | null;
   broken_http_status: number | null;
   page_title: string | null;
   page_section: string | null;
@@ -41,7 +57,16 @@ export interface Prospect {
   contact_name: string | null;
   contact_source: string;
   contact_confidence: number;
+  secondary_contacts?: SecondaryContactItem[];
   mx_valid: boolean | null;
+  email_verification_status?: string | null;
+  email_verification_provider?: string | null;
+  email_verified_at?: string | null;
+  email_is_catch_all?: boolean | null;
+  email_mx_provider?: string | null;
+  email_verification_detail?: string | null;
+  deliverability_score?: number;
+  discovery_mode?: string;
   status: string;
   notes: string | null;
   created_at: string;
@@ -53,13 +78,17 @@ export interface Draft {
   step_number: number;
   version: number;
   is_active: boolean;
+  workspace_account_id?: number | null;
   sender_domain: string;
+  template_variant?: string;
   subject: string;
   body_text: string;
   status: string;
   rejection_reason: string | null;
   approved_by: string | null;
   approved_at: string | null;
+  quality_warnings?: DraftQualityWarning[];
+  quality_checked_at?: string | null;
   created_by: string;
   created_at: string;
   prospect_domain?: string;
@@ -68,6 +97,14 @@ export interface Draft {
   target_url?: string;
   broken_url?: string;
   suggested_tool_url?: string;
+  email_verification_status?: string | null;
+  email_verified_at?: string | null;
+  contact_source?: string | null;
+  contact_confidence?: number;
+  email_mx_provider?: string | null;
+  email_is_catch_all?: boolean | null;
+  deliverability_score?: number;
+  discovery_mode?: string | null;
 }
 
 export interface ReplyItem {
@@ -151,6 +188,41 @@ export interface RuntimeConfig {
   min_send_gap_seconds: number;
   max_send_gap_seconds: number;
   followup_wait_days: number;
+  require_verified_to_send?: boolean;
+  allow_risky_catchall?: boolean;
+  allow_high_confidence_mailto_guess?: boolean;
+  min_guess_deliverability_score?: number;
+  allow_pattern_guess_send?: boolean;
+  default_template_variant?: "default" | "value_first" | "concise_nudge" | "auto";
+  quiet_hours_enabled?: boolean;
+  quiet_hours_start_hour?: number;
+  quiet_hours_end_hour?: number;
+  auto_approve_verified_followups?: boolean;
+  auto_approve_root_seo_prs?: boolean;
+  browser_use_enabled?: boolean;
+  browser_use_unlimited?: boolean;
+  browser_use_mode?: "agent";
+  browser_use_llm_provider?: "gemini" | "openai" | "anthropic" | "ollama" | "browser_use";
+  browser_use_llm_model?: string;
+  browser_use_headless?: boolean;
+  browser_use_vision_enabled?: boolean;
+  browser_use_otp_enabled?: boolean;
+  browser_use_otp_account_label?: string | null;
+  browser_use_allow_password_signup?: boolean;
+  browser_use_non_captcha_max_retries?: number;
+  browser_use_session_ttl_hours?: number;
+  browser_use_daily_limit?: number;
+  brand_profile_daily_limit?: number;
+  directory_daily_limit?: number;
+  contact_form_daily_limit?: number;
+  github_pr_daily_limit?: number;
+  listicle_daily_limit?: number;
+  auto_execute_awesome_draft_prs?: boolean;
+  auto_execute_canonical_syndication_drafts?: boolean;
+  funnel_auto_discover_enabled?: boolean;
+  funnel_auto_preview_enabled?: boolean;
+  funnel_auto_execute_approved?: boolean;
+  funnel_auto_approve_safe_directories?: boolean;
 }
 
 export interface AuditItem {
@@ -230,6 +302,22 @@ export interface TestSearchResultItem {
   provider: string;
 }
 
+export interface TemplateAttributionRow {
+  template_variant: string;
+  sent: number;
+  hard_bounces: number;
+  replies: number;
+  positive_replies: number;
+  wins: number;
+  reply_rate: number;
+  win_rate: number;
+  bounce_rate: number;
+}
+
+export interface TemplateAttributionStepRow extends TemplateAttributionRow {
+  step_number: number;
+}
+
 export interface OverviewResponse {
   period_days: number;
   current: {
@@ -241,9 +329,36 @@ export interface OverviewResponse {
     links_won: number;
     opt_outs: number;
   };
+  template_attribution?: {
+    current: {
+      by_variant: TemplateAttributionRow[];
+      by_variant_step: TemplateAttributionStepRow[];
+    };
+    window_28d: {
+      by_variant: TemplateAttributionRow[];
+      by_variant_step: TemplateAttributionStepRow[];
+    };
+  };
   pending_actions: {
     drafts_awaiting_approval: number;
     unhandled_replies: number;
+    backlink_pending_approval?: number;
+    backlink_needs_human?: number;
+    unverified_profiles?: number;
+  };
+  backlink_funnels?: BacklinkStatsResponse;
+  domain_summary?: {
+    total_domains: number;
+    domains_with_live_links: number;
+    by_status: Record<string, number>;
+  };
+  vault_summary?: {
+    total: number;
+    unverified: number;
+    manual_verified: number;
+    live_verified: number;
+    needs_attention: number;
+    suspended: number;
   };
   job_counts: Record<string, number>;
   controls: {
@@ -253,6 +368,434 @@ export interface OverviewResponse {
   };
   components: Record<string, unknown>;
   workspaces: WorkspaceAccount[];
+  quotas?: Record<
+    string,
+    { used: number; daily_limit: number; remaining: number; date_pt: string }
+  >;
+  sync_savings?: {
+    total_calls_saved: number;
+    resources: Array<{
+      resource_key: string;
+      calls_saved_count: number;
+      last_status: string | null;
+      last_synced_at: string | null;
+    }>;
+  };
+}
+
+export type GoalCadence = "daily" | "weekly" | "milestone";
+export type GoalType = "automated_metric" | "codebase_pr" | "bug_fix" | "outreach" | "manual";
+export type GoalStatus = "active" | "achieved" | "missed" | "paused";
+export type BugSource = "manual" | "github" | "gsc_anomaly" | "ga4_anomaly" | "seo_audit" | "hermes";
+export type BugSeverity = "critical" | "high" | "medium" | "low";
+export type BugStatus = "open" | "triaged" | "in_progress" | "pr_opened" | "resolved" | "wontfix";
+
+export interface AnalyticsWindowMetrics {
+  days: number;
+  gsc_clicks: number;
+  gsc_impressions: number;
+  gsc_ctr: number;
+  gsc_avg_position: number | null;
+  gsc_max_date: string | null;
+  ga4_sessions: number;
+  ga4_engaged_sessions: number;
+  ga4_active_users: number;
+  ga4_conversions: number;
+  ga4_max_date: string | null;
+  indexed_pages: number | null;
+}
+
+export interface DailyMetricPoint {
+  date: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  avg_position: number | null;
+  sessions: number;
+  engaged_sessions: number;
+  active_users: number;
+  conversions: number;
+  indexed_pages: number | null;
+}
+
+export interface AnalyticsSummaryResponse {
+  window_7d: AnalyticsWindowMetrics;
+  window_28d: AnalyticsWindowMetrics;
+  series: DailyMetricPoint[];
+  catalog: {
+    source?: string;
+    total_routes?: number;
+    indexable_routes?: number;
+    indexable_pct?: number;
+    error?: string;
+  };
+  inspected_passed_pages: number;
+  synced_scopes?: {
+    ga4_properties: string[];
+    gsc_sites: string[];
+  };
+  filters?: {
+    account_id: number | null;
+    ga4_property_id: string | null;
+    gsc_site_url: string | null;
+  };
+  gsc_inspect_quota: {
+    used: number;
+    daily_limit: number;
+    remaining: number;
+  };
+  seo_intel: {
+    provider: string;
+    configured: boolean;
+    daily_limit: number;
+    used_today: number;
+  };
+  config_status: {
+    ga4_configured: boolean;
+    ga4_property_id?: string | null;
+    bound_ga4_property_id?: string | null;
+    gsc_configured: boolean;
+    gsc_site_url?: string | null;
+    bound_gsc_site_url?: string | null;
+  };
+}
+
+export interface AnalyticsSourcesResponse {
+  ga4_property_id: string | null;
+  gsc_site_url: string | null;
+  ga4_bindings?: WorkspaceSyncBinding[];
+  gsc_bindings?: WorkspaceSyncBinding[];
+  bound_account_id?: number | null;
+  ops_accounts: Array<{
+    id: number;
+    label: string;
+    email_address: string;
+    account_role: AccountRole;
+    status: string;
+    has_analytics_scope: boolean;
+    has_webmasters_scope: boolean;
+  }>;
+  ga4_properties: Array<{ property_id: string; display_name: string; account_name: string }>;
+  gsc_sites: Array<{ site_url: string; permission_level: string }>;
+  synced_scopes?: {
+    ga4_properties: string[];
+    gsc_sites: string[];
+  };
+  discovery_errors: Record<string, string>;
+}
+
+export interface WorkspaceSyncDiscoverResponse {
+  account_id: number;
+  calendars: Array<{ id: string; summary: string; primary: boolean }>;
+  spreadsheets: Array<{ id: string; name: string; modified_time: string }>;
+  errors: Record<string, string>;
+}
+
+export interface SeoPageOpportunity {
+  page_url: string;
+  gsc_clicks: number;
+  gsc_impressions: number;
+  gsc_ctr: number;
+  gsc_position: number | null;
+  ga4_sessions: number;
+  ga4_engagement_rate: number | null;
+  index_verdict: string | null;
+  coverage_state: string | null;
+  top_query: string | null;
+  last_date: string;
+  is_striking_distance: boolean;
+  is_low_ctr: boolean;
+  has_index_issue: boolean;
+}
+
+export interface GrowthGoal {
+  id: number;
+  title: string;
+  description: string | null;
+  cadence: GoalCadence;
+  goal_type: GoalType;
+  metric_key: string | null;
+  target_value: number;
+  current_value: number;
+  unit: string;
+  status: GoalStatus;
+  is_recurring: boolean;
+  period_start: string;
+  period_end: string;
+  linked_entity_type: string | null;
+  linked_entity_id: number | null;
+  calendar_event_id: string | null;
+  auto_evaluated_at: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BugReport {
+  id: number;
+  title: string;
+  description: string;
+  source: BugSource;
+  severity: BugSeverity;
+  status: BugStatus;
+  affected_url: string | null;
+  github_issue_number: number | null;
+  github_issue_url: string | null;
+  linked_pr_id: number | null;
+  linked_pr_url?: string | null;
+  linked_pr_number?: number | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SeoPrLiftItem {
+  id: number;
+  codebase_pr_id: number;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  goal_id?: number | null;
+  seo_audit_id?: number | null;
+  page_url: string;
+  opportunity_type?: string | null;
+  status: string;
+  merged_at: string | null;
+  baseline_clicks?: number | null;
+  baseline_ctr?: number | null;
+  baseline_position?: number | null;
+  d14_click_delta?: number | null;
+  d14_ctr_delta?: number | null;
+  d28_click_delta?: number | null;
+  d28_ctr_delta?: number | null;
+}
+
+export interface CodebasePr {
+  id: number;
+  repo: string;
+  pr_number: number;
+  title: string;
+  branch_name: string;
+  status: "draft" | "open" | "merged" | "closed";
+  changed_pages_count: number;
+  github_url: string;
+  source: "oas_updater" | "github" | "github_awesome" | "hermes";
+  linked_goal_id: number | null;
+  seo_lift?: SeoPrLiftItem | null;
+  merged_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceSyncBinding {
+  id: number;
+  binding_type: "calendar_goals" | "sheet_master" | "ga4_property" | "gsc_site";
+  property_key?: string;
+  is_primary?: boolean;
+  workspace_account_id: number;
+  external_id: string;
+  config_json: string;
+  last_synced_at: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface WorkspaceSyncStatusResponse {
+  bindings: WorkspaceSyncBinding[];
+  env_defaults: {
+    google_calendar_id: string | null;
+    google_sheet_id: string | null;
+  };
+  ops_accounts: Array<{
+    id: number;
+    label: string;
+    email_address: string;
+    account_role: AccountRole;
+    status: string;
+    has_calendar_events: boolean;
+    has_calendar_create?: boolean;
+    has_sheets_write: boolean;
+  }>;
+}
+
+export interface BacklinkJudgement {
+  success?: boolean;
+  failure_reason?: string | null;
+  prompt_injection?: boolean;
+  captcha?: boolean;
+  gotchas?: string[] | string | null;
+  reasoning?: string | null;
+}
+
+export interface BacklinkBrowserSessionInfo {
+  target_domain: string;
+  workspace_account_id: number | null;
+  has_storage_state: boolean;
+  has_portal_creds: boolean;
+  portal_username: string | null;
+  expires_at: string | null;
+  expired: boolean;
+  last_used_at: string | null;
+}
+
+export interface BacklinkActionItem {
+  id: number;
+  prospect_id: number | null;
+  funnel: string;
+  action_type: string;
+  target_url: string;
+  canonical_url_key: string;
+  target_domain: string;
+  status: string;
+  payload: Record<string, unknown>;
+  execution_log: Array<Record<string, unknown>>;
+  judgement: BacklinkJudgement | null;
+  screenshot_path: string | null;
+  result_url: string | null;
+  rel_attribute: string | null;
+  needs_human_reason: string | null;
+  last_paused_url?: string | null;
+  otp_attempts_used?: number;
+  retry_count?: number;
+  domain_session?: BacklinkBrowserSessionInfo | null;
+  interactive_handoff_available?: boolean;
+  interactive_handoff_active?: boolean;
+  steps_taken: number;
+  cost_usd: number;
+  approved_by: string | null;
+  approved_at: string | null;
+  submitted_at: string | null;
+  verified_at: string | null;
+  link_check_count: number;
+  link_next_check_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BacklinkFunnelSummary {
+  funnel: string;
+  label: string;
+  phase: number;
+  implemented: boolean;
+  execution_mode: string;
+  description: string;
+  total: number;
+  discovered: number;
+  pending_approval: number;
+  approved: number;
+  needs_human_action: number;
+  submitted: number;
+  verified_live: number;
+  rejected: number;
+  failed: number;
+  dofollow: number;
+  nofollow: number;
+  canonical: number;
+  cost_usd: number;
+  steps_taken: number;
+  daily_limit: number | null;
+  used_today: number;
+  remaining_today: number | null;
+}
+
+export interface BacklinkStatsResponse {
+  totals: {
+    total: number;
+    pending_approval: number;
+    needs_human_action: number;
+    submitted: number;
+    verified_live: number;
+    failed: number;
+    dofollow: number;
+    nofollow: number;
+    canonical: number;
+    cost_usd: number;
+    steps_taken: number;
+  };
+  attention_count: number;
+  funnels?: BacklinkFunnelSummary[];
+  by_funnel?: Array<Record<string, unknown>>;
+  automation?: {
+    auto_discover_enabled: boolean;
+    auto_preview_enabled: boolean;
+    auto_execute_approved: boolean;
+    auto_approve_safe_directories: boolean;
+    autonomy_tier: string;
+  };
+  browser_quota?: {
+    enabled: boolean;
+    unlimited?: boolean;
+    mode?: string;
+    available: boolean;
+    agent_available?: boolean;
+    llm_configured?: boolean;
+    provider: string;
+    model?: string;
+    used: number;
+    daily_limit: number;
+    remaining: number | null;
+    date_pt: string;
+    interactive_handoff_available?: boolean;
+    vision_enabled?: boolean;
+    otp_enabled?: boolean;
+  };
+}
+
+export interface BrandKit {
+  site_name: string;
+  site_url: string;
+  handle?: string;
+  tagline: string;
+  short_description: string;
+  long_description: string;
+  categories: string[];
+  founder_name: string;
+  founder_bio?: string;
+  support_email: string;
+  pricing_model?: string;
+  location?: string;
+  github_url: string;
+  twitter_url: string;
+  linkedin_url?: string;
+  youtube_url?: string;
+  discord_url?: string;
+  logo_asset: string | null;
+  screenshot_assets: string[];
+}
+
+export interface SyncStateItem {
+  resource_key: string;
+  cooldown_seconds: number;
+  last_synced_at: string | null;
+  next_eligible_at: string | null;
+  last_status: string;
+  last_etag: string | null;
+  last_payload_hash: string | null;
+  last_error: string | null;
+  calls_saved_count: number;
+  updated_at: string;
+}
+
+export interface SyncStatusResponse {
+  states: SyncStateItem[];
+  total_calls_saved: number;
+  cooldown_hours: {
+    analytics: number;
+    snapshot: number;
+    github: number;
+    workspace_ops: number;
+    search_cache: number;
+  };
+  site_profile?: {
+    site_name: string;
+    site_domain: string;
+    site_base_url: string;
+    repo_path: string | null;
+    site_public_dir: string;
+    site_migrations_dir: string;
+    github_repo: string | null;
+    brand_mention_exclude_domains: string[];
+    politeness_default_delay_seconds: number;
+  };
 }
 
 const JWT_STORAGE_KEY = "oas_session_jwt";
@@ -333,16 +876,48 @@ export const api = {
   issueWsTicket: () => request<{ ticket: string; expires_in: number }>("/auth/ws-ticket", { method: "POST" }),
   getOverview: (days = 7) => request<OverviewResponse>(`/overview?period_days=${days}`),
   getWeeklyReport: () => request<{ markdown: string }>("/reports/weekly"),
+  triggerSnapshot: (force = false) =>
+    request<Record<string, unknown>>("/reports/snapshot", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  getSyncStatus: () => request<SyncStatusResponse>("/system/sync-status"),
+  getVerifierStatus: () => request<VerifierStatusResponse>("/system/verifier-status"),
 
-  listProspects: (params: { status?: string; domain?: string; search?: string; limit?: number; offset?: number }) => {
+  listProspects: (params: {
+    status?: string;
+    verification_status?: string;
+    discovery_mode?: string;
+    domain?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (params.status) sp.set("status", params.status);
+    if (params.verification_status) sp.set("verification_status", params.verification_status);
+    if (params.discovery_mode) sp.set("discovery_mode", params.discovery_mode);
     if (params.domain) sp.set("domain", params.domain);
     if (params.search) sp.set("search", params.search);
     if (params.limit) sp.set("limit", String(params.limit));
     if (params.offset !== undefined) sp.set("offset", String(params.offset));
     return request<{ prospects: Prospect[]; total: number }>(`/prospects?${sp.toString()}`);
   },
+  verifyProspect: (id: number, force = false) =>
+    request<Prospect & Record<string, unknown>>(`/prospects/${id}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  verifyProspectsBatch: (body: { prospect_ids?: number[]; limit?: number; force?: boolean }) =>
+    request<VerifyBatchResponse>("/prospects/verify-batch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  verifyEmailAddress: (email: string, force = false) =>
+    request<EmailVerificationResult>("/prospects/verify-email", {
+      method: "POST",
+      body: JSON.stringify({ email, force }),
+    }),
   createProspect: (body: {
     target_url: string;
     contact_email?: string | null;
@@ -351,13 +926,54 @@ export const api = {
     suggested_tool_url?: string | null;
     page_section?: string | null;
     anchor_text?: string | null;
+    discovery_mode?: string;
   }) => request<Prospect>("/prospects", { method: "POST", body: JSON.stringify(body) }),
+  updateProspect: (
+    id: number,
+    body: {
+      contact_email?: string | null;
+      contact_name?: string | null;
+      contact_role?: string | null;
+      suggested_tool_url?: string | null;
+      status?: string | null;
+      notes?: string | null;
+    }
+  ) => request<Prospect>(`/prospects/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  promoteProspectContact: (id: number, email: string) =>
+    request<Prospect>(`/prospects/${id}/promote-contact`, {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
 
   listDrafts: (status = "pending") => request<{ drafts: Draft[]; total: number }>(`/drafts?status=${encodeURIComponent(status)}&limit=100`),
-  createDraft: (body: { prospect_id: number; step_number?: number; custom_subject?: string; custom_body?: string }) =>
-    request<Draft>("/drafts", { method: "POST", body: JSON.stringify(body) }),
+  createDraft: (body: {
+    prospect_id: number;
+    step_number?: number;
+    template_variant?: string;
+    custom_subject?: string;
+    custom_body?: string;
+  }) => request<Draft>("/drafts", { method: "POST", body: JSON.stringify(body) }),
+  runFollowupBatch: (body?: { limit?: number; template_variant?: string }) =>
+    request<{
+      candidates_checked: number;
+      drafts_created: number;
+      draft_ids: number[];
+      skipped_suppressed: number;
+      skipped_errors?: number;
+      by_step?: Record<string, number>;
+      by_variant?: Record<string, number>;
+      reason?: string;
+    }>("/drafts/followup-batch", {
+      method: "POST",
+      body: JSON.stringify(body ?? { limit: 25, template_variant: "auto" }),
+    }),
   editDraft: (id: number, body: { subject?: string; body_text?: string }) =>
     request<Draft>(`/drafts/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  lintDraft: (id: number) =>
+    request<Draft & { lint?: { blocking_errors: number; warnings: DraftQualityWarning[] } }>(
+      `/drafts/${id}/lint`,
+      { method: "POST" }
+    ),
   approveDraft: (id: number) => request<Draft>(`/drafts/${id}/approve`, { method: "POST" }),
   rejectDraft: (id: number, reason: string) =>
     request<Draft>(`/drafts/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) }),
@@ -366,8 +982,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ account_id }),
     }),
-  sendBatch: (account_label: string, limit = 5) =>
-    request<{ enqueued: number; job_ids: number[] }>("/drafts/send-batch", {
+  sendBatch: (account_label = "auto", limit = 5) =>
+    request<{
+      enqueued: number;
+      job_ids: number[];
+      mode?: string;
+      account_assignments?: Record<string, number>;
+      skipped_unverified?: number;
+      reason?: string;
+    }>("/drafts/send-batch", {
       method: "POST",
       body: JSON.stringify({ account_label, limit }),
     }),
@@ -390,13 +1013,29 @@ export const api = {
   deleteQuery: (id: number) => request<{ deleted: boolean }>(`/queries/${id}`, { method: "DELETE" }),
   runQueryNow: (id: number) => request<{ job: JobItem }>(`/queries/${id}/run`, { method: "POST" }),
   getSearchStatus: () => request<SearchStatusResponse>("/queries/search-status"),
-  runTestSearch: (body: { query: string; limit?: number; provider_hint?: string | null }) =>
+  runTestSearch: (body: {
+    query: string;
+    limit?: number;
+    provider_hint?: string | null;
+    bypass_cache?: boolean;
+  }) =>
     request<{
       query: string;
       provider_used: string | null;
+      cached?: boolean;
       results: TestSearchResultItem[];
       status: SearchStatusResponse;
     }>("/queries/test-search", { method: "POST", body: JSON.stringify(body) }),
+  runDiscoveryMode: (body: {
+    mode: string;
+    target?: string | null;
+    limit?: number;
+    persist?: boolean;
+  }) =>
+    request<Record<string, unknown>>("/queries/discover-mode", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   listSuppression: () => request<{ entries: SuppressionItem[]; total: number }>("/suppression?limit=200"),
   checkSuppression: (value: string) =>
@@ -426,10 +1065,25 @@ export const api = {
   updateWorkspace: (id: number, body: Partial<Pick<WorkspaceAccount, "warmup_phase" | "daily_cap" | "status" | "account_role">>) =>
     request<WorkspaceAccount>(`/workspaces/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteWorkspace: (id: number) =>
-    request<{ deleted: boolean; id: number; label: string; email_address: string }>(
-      `/workspaces/${id}`,
-      { method: "DELETE" }
-    ),
+    request<{
+      deleted: boolean;
+      id: number;
+      label: string;
+      email_address: string;
+      google_revoked?: boolean;
+    }>(`/workspaces/${id}`, { method: "DELETE" }),
+  sweepWorkspaceTokenHealth: (refresh_window_minutes = 30) =>
+    request<{
+      checked: number;
+      healthy_count: number;
+      refreshed_count: number;
+      needs_reauth_count: number;
+      failed_count: number;
+      skipped_count: number;
+    }>("/workspaces/health-sweep", {
+      method: "POST",
+      body: JSON.stringify({ refresh_window_minutes }),
+    }),
   getOAuthAuthorizeUrl: (id: number) =>
     request<{ authorize_url: string }>(`/workspaces/${id}/oauth/authorize-url`, { method: "POST" }),
   testWorkspace: (id: number) =>
@@ -438,17 +1092,25 @@ export const api = {
     request<{ processed: number; auto_suppressed: number; bounces: number }>(`/workspaces/${id}/sync`, { method: "POST" }),
   listWorkspaceThreads: (
     id: number,
-    params: { folder?: "inbox" | "sent" | "all"; q?: string; limit?: number; page_token?: string | null }
+    params: {
+      folder?: "inbox" | "sent" | "all";
+      q?: string;
+      limit?: number;
+      page_token?: string | null;
+      refresh?: boolean;
+    }
   ) => {
     const sp = new URLSearchParams();
     if (params.folder) sp.set("folder", params.folder);
     if (params.q) sp.set("q", params.q);
     if (params.limit) sp.set("limit", String(params.limit));
     if (params.page_token) sp.set("page_token", params.page_token);
+    if (params.refresh) sp.set("refresh", "true");
     return request<{
       threads: GmailThreadSummary[];
       next_page_token: string | null;
       result_size_estimate: number;
+      cached?: boolean;
     }>(`/workspaces/${id}/threads?${sp.toString()}`);
   },
   getWorkspaceThread: (id: number, threadId: string) =>
@@ -488,4 +1150,1279 @@ export const api = {
     const q = actor_scope ? `?actor_scope=${encodeURIComponent(actor_scope)}&limit=50` : "?limit=100";
     return request<{ items: AuditItem[]; total: number }>(`/audit${q}`);
   },
+
+  // Growth OS: Analytics & SEO
+  getAnalyticsSummary: (params: {
+    days?: number;
+    account_id?: number;
+    ga4_property_id?: string;
+    gsc_site_url?: string;
+  } = {}) => {
+    const sp = new URLSearchParams();
+    sp.set("days", String(params.days ?? 28));
+    if (params.account_id) sp.set("account_id", String(params.account_id));
+    if (params.ga4_property_id) sp.set("ga4_property_id", params.ga4_property_id);
+    if (params.gsc_site_url) sp.set("gsc_site_url", params.gsc_site_url);
+    return request<AnalyticsSummaryResponse>(`/analytics/summary?${sp.toString()}`);
+  },
+  listAnalyticsPages: (params: {
+    filter?: "all" | "striking_distance" | "low_ctr" | "index_issues";
+    min_impressions?: number;
+    max_ctr?: number;
+    pos_min?: number;
+    pos_max?: number;
+    account_id?: number;
+    ga4_property_id?: string;
+    gsc_site_url?: string;
+    limit?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.filter) sp.set("filter", params.filter);
+    if (params.min_impressions !== undefined) sp.set("min_impressions", String(params.min_impressions));
+    if (params.max_ctr !== undefined) sp.set("max_ctr", String(params.max_ctr));
+    if (params.pos_min !== undefined) sp.set("pos_min", String(params.pos_min));
+    if (params.pos_max !== undefined) sp.set("pos_max", String(params.pos_max));
+    if (params.account_id) sp.set("account_id", String(params.account_id));
+    if (params.ga4_property_id) sp.set("ga4_property_id", params.ga4_property_id);
+    if (params.gsc_site_url) sp.set("gsc_site_url", params.gsc_site_url);
+    if (params.limit !== undefined) sp.set("limit", String(params.limit));
+    return request<{ pages: SeoPageOpportunity[]; total: number }>(`/analytics/pages?${sp.toString()}`);
+  },
+  syncAnalytics: (body: {
+    account_id?: number;
+    ga4_property_id?: string | null;
+    gsc_site_url?: string | null;
+    sync_all_in_account?: boolean;
+    days_back?: number;
+    inspect_limit?: number;
+    force?: boolean;
+  } = {}) =>
+    request<Record<string, unknown>>("/analytics/sync", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getAnalyticsSources: (params: { account_id?: number; discover?: boolean; refresh?: boolean } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.account_id) sp.set("account_id", String(params.account_id));
+    if (params.discover) sp.set("discover", "true");
+    if (params.refresh) sp.set("refresh", "true");
+    return request<AnalyticsSourcesResponse>(`/analytics/sources?${sp.toString()}`);
+  },
+  saveAnalyticsSources: (body: {
+    workspace_account_id: number;
+    ga4_property_id?: string | null;
+    gsc_site_url?: string | null;
+    property_key?: string | null;
+    is_primary?: boolean;
+  }) =>
+    request<AnalyticsSourcesResponse>("/analytics/sources", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  listPrLift: (params: { status?: string; limit?: number; offset?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.status) sp.set("status", params.status);
+    if (params.limit !== undefined) sp.set("limit", String(params.limit));
+    if (params.offset !== undefined) sp.set("offset", String(params.offset));
+    return request<{ items: SeoPrLiftItem[]; total: number }>(`/analytics/pr-lift?${sp.toString()}`);
+  },
+  evaluatePrLift: () =>
+    request<{
+      max_gsc_date?: string | null;
+      baselines_captured: number;
+      d14_evaluated: number;
+      d28_evaluated: number;
+    }>("/analytics/pr-lift/evaluate", { method: "POST" }),
+
+  // Growth OS: Goals
+  listGoals: (params: { cadence?: string; status?: string; limit?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.cadence) sp.set("cadence", params.cadence);
+    if (params.status) sp.set("status", params.status);
+    if (params.limit) sp.set("limit", String(params.limit));
+    return request<{ goals: GrowthGoal[]; total: number }>(`/goals?${sp.toString()}`);
+  },
+  createGoal: (body: {
+    title: string;
+    description?: string | null;
+    cadence: GoalCadence;
+    goal_type: GoalType;
+    metric_key?: string | null;
+    target_value: number;
+    unit?: string;
+    is_recurring?: boolean;
+    period_start?: string | null;
+    period_end?: string | null;
+  }) => request<GrowthGoal>("/goals", { method: "POST", body: JSON.stringify(body) }),
+  updateGoal: (
+    id: number,
+    body: Partial<Pick<GrowthGoal, "title" | "description" | "target_value" | "current_value" | "status" | "is_recurring">>
+  ) => request<GrowthGoal>(`/goals/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteGoal: (id: number) => request<{ deleted: boolean }>(`/goals/${id}`, { method: "DELETE" }),
+  evaluateGoals: (sync_workspace = false) =>
+    request<Record<string, unknown>>("/goals/evaluate", {
+      method: "POST",
+      body: JSON.stringify({ sync_workspace }),
+    }),
+
+  // Growth OS: Bugs & PRs
+  listBugs: (params: { source?: string; severity?: string; status?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.source) sp.set("source", params.source);
+    if (params.severity) sp.set("severity", params.severity);
+    if (params.status) sp.set("status", params.status);
+    return request<{ bugs: BugReport[]; total: number }>(`/bugs?${sp.toString()}`);
+  },
+  createBug: (body: {
+    title: string;
+    description: string;
+    severity?: BugSeverity;
+    source?: BugSource;
+    affected_url?: string | null;
+    push_to_github?: boolean;
+  }) => request<BugReport>("/bugs", { method: "POST", body: JSON.stringify(body) }),
+  updateBug: (
+    id: number,
+    body: Partial<Pick<BugReport, "status" | "severity" | "title" | "description" | "linked_pr_id">>
+  ) => request<BugReport>(`/bugs/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  pushBugToGithub: (id: number) =>
+    request<BugReport>(`/bugs/${id}/push-github`, { method: "POST" }),
+  linkBugToGoal: (id: number, cadence: GoalCadence = "weekly") =>
+    request<GrowthGoal>(`/bugs/${id}/link-goal`, {
+      method: "POST",
+      body: JSON.stringify({ cadence }),
+    }),
+  listPrs: (params: { status?: string; source?: string } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.status) sp.set("status", params.status);
+    if (params.source) sp.set("source", params.source);
+    return request<{ prs: CodebasePr[]; total: number }>(`/prs?${sp.toString()}`);
+  },
+  syncGithub: (force = false) =>
+    request<Record<string, unknown>>("/prs/sync-github", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+
+  // Growth OS: Workspace Sync (Calendar & Master Sheet)
+  getWorkspaceSyncStatus: () => request<WorkspaceSyncStatusResponse>("/workspaces/sync/status"),
+  discoverWorkspaceSyncResources: (account_id?: number) => {
+    const q = account_id ? `?account_id=${account_id}` : "";
+    return request<WorkspaceSyncDiscoverResponse>(`/workspaces/sync/discover${q}`);
+  },
+  upsertWorkspaceSyncBinding: (body: {
+    binding_type: "calendar_goals" | "sheet_master" | "ga4_property" | "gsc_site";
+    workspace_account_id: number;
+    external_id: string;
+    property_key?: string | null;
+    is_primary?: boolean;
+  }) =>
+    request<WorkspaceSyncBinding>("/workspaces/sync/bindings", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deleteWorkspaceSyncBinding: (bindingId: number) =>
+    request<{ deleted: boolean; id: number }>(`/workspaces/sync/bindings/${bindingId}`, {
+      method: "DELETE",
+    }),
+  reconcileGoalsFromSheet: (body: { property_key?: string | null; account_id?: number } = {}) =>
+    request<{
+      skipped?: boolean;
+      reason?: string;
+      tab?: string;
+      reconciled: Array<Record<string, unknown>>;
+      conflicts: Array<Record<string, unknown>>;
+      skipped_finalized: number;
+    }>("/workspaces/sync/reconcile-goals", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  runWorkspaceSync: (
+    body: {
+      calendar?: boolean;
+      sheets?: boolean;
+      reconcile_goals?: boolean;
+      property_key?: string | null;
+      account_id?: number;
+      force?: boolean;
+    } = {}
+  ) =>
+    request<Record<string, unknown>>("/workspaces/sync/run", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createWorkspaceCalendar: (
+    body: { summary?: string; time_zone?: string; account_id?: number; bind?: boolean } = {}
+  ) =>
+    request<{
+      account_id: number;
+      calendar: { id: string; summary: string; time_zone: string };
+      binding: WorkspaceSyncBinding | null;
+    }>("/workspaces/sync/create-calendar", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createWorkspaceSheet: (
+    body: {
+      title?: string;
+      account_id?: number;
+      bind?: boolean;
+      sync_immediately?: boolean;
+    } = {}
+  ) =>
+    request<{
+      account_id: number;
+      spreadsheet: { id: string; name: string; url: string; tabs: string[] };
+      binding: WorkspaceSyncBinding | null;
+      sync: Record<string, unknown> | null;
+    }>("/workspaces/sync/create-sheet", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  // claude-seo v2.5.0: SEO & 5-Pillar GEO Studio
+  listSeoAudits: (
+    params: {
+      audit_type?: string;
+      min_overall?: number;
+      max_overall?: number;
+      has_critical?: boolean;
+      q?: string;
+      limit?: number;
+      offset?: number;
+    } = {}
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.audit_type) sp.set("audit_type", params.audit_type);
+    if (params.min_overall !== undefined) sp.set("min_overall", String(params.min_overall));
+    if (params.max_overall !== undefined) sp.set("max_overall", String(params.max_overall));
+    if (params.has_critical !== undefined) sp.set("has_critical", String(params.has_critical));
+    if (params.q) sp.set("q", params.q);
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.offset !== undefined) sp.set("offset", String(params.offset));
+    return request<{ items: SeoAuditItem[]; summary: SeoAuditSummary }>(`/seo-audits?${sp.toString()}`);
+  },
+  getSeoAuditDetail: (id: number) => request<SeoAuditItem>(`/seo-audits/${id}`),
+  runSeoAudit: (body: {
+    url?: string;
+    urls?: string[];
+    limit?: number;
+    force?: boolean;
+    check_internal_links?: boolean;
+    check_spa?: boolean;
+    fetch_cwv?: boolean;
+  }) =>
+    request<{
+      audit?: SeoAuditItem;
+      audited_count?: number;
+      cached_count?: number;
+      audits?: SeoAuditItem[];
+      errors?: { url: string; error: string }[];
+    }>("/seo-audits/run", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  runSitemapParityAudit: (
+    body: { origin?: string; probe_limit?: number; force?: boolean } = {}
+  ) =>
+    request<{ audit?: SeoAuditItem }>("/seo-audits/sitemap-parity", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  proposeSeoFixPr: (
+    auditId: number,
+    body: {
+      patch_operations?: Record<string, unknown>[];
+      create_root_ai_files?: boolean;
+      branch_name?: string;
+      dry_run?: boolean;
+    } = {}
+  ) =>
+    request<SeoProposePrResponse>(`/seo-audits/${auditId}/propose-pr`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  // Target Site Catalog (toolbox24.org)
+  getCatalogSummary: () => request<CatalogSummaryResponse>("/catalog/summary"),
+  listCatalogRoutes: (
+    params: {
+      q?: string;
+      route_type?: string;
+      category?: string;
+      is_indexable?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {}
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set("q", params.q);
+    if (params.route_type) sp.set("route_type", params.route_type);
+    if (params.category) sp.set("category", params.category);
+    if (params.is_indexable !== undefined) sp.set("is_indexable", String(params.is_indexable));
+    if (params.limit !== undefined) sp.set("limit", String(params.limit));
+    if (params.offset !== undefined) sp.set("offset", String(params.offset));
+    return request<CatalogRoutesResponse>(`/catalog/routes?${sp.toString()}`);
+  },
+  testCatalogMatch: (body: {
+    anchor_text?: string | null;
+    page_section?: string | null;
+    broken_url?: string | null;
+    limit?: number;
+  }) =>
+    request<CatalogMatchResponse>("/catalog/match", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  syncLiveCatalog: (include_currency_pairs = true) =>
+    request<CatalogSyncResponse>("/catalog/sync", {
+      method: "POST",
+      body: JSON.stringify({ include_currency_pairs }),
+    }),
+
+  sendProspectToContactForm: (prospectId: number) =>
+    request<{ action: BacklinkActionItem; created: boolean }>(
+      `/prospects/${prospectId}/to-contact-form`,
+      { method: "POST" }
+    ),
+
+  getBacklinksStats: () => request<BacklinkStatsResponse>("/backlinks/stats"),
+  listBacklinkActions: (params: {
+    funnel?: string;
+    status?: string;
+    action_type?: string;
+    rel_attribute?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.funnel) sp.set("funnel", params.funnel);
+    if (params.status) sp.set("status", params.status);
+    if (params.action_type) sp.set("action_type", params.action_type);
+    if (params.rel_attribute) sp.set("rel_attribute", params.rel_attribute);
+    if (params.search) sp.set("search", params.search);
+    if (params.limit !== undefined) sp.set("limit", String(params.limit));
+    if (params.offset !== undefined) sp.set("offset", String(params.offset));
+    return request<{ actions: BacklinkActionItem[]; total: number }>(
+      `/backlinks/actions?${sp.toString()}`
+    );
+  },
+  discoverBacklinkFunnel: (body: {
+    funnel: string;
+    seed_topic: string;
+    limit?: number;
+    tool_slug?: string;
+    discovery_source?: "auto" | "search" | "browser_use";
+  }) =>
+    request<{
+      funnel: string;
+      phase: number;
+      implemented: boolean;
+      created: number;
+      deduplicated: number;
+      tool_slug?: string;
+      discovery_source?: string;
+      actions: BacklinkActionItem[];
+      message?: string;
+    }>("/backlinks/discover", { method: "POST", body: JSON.stringify(body) }),
+  previewBacklinkAction: (id: number) =>
+    request<BacklinkActionItem>(`/backlinks/actions/${id}/preview`, { method: "POST" }),
+  getBacklinkAction: (id: number) =>
+    request<BacklinkActionItem>(`/backlinks/actions/${id}`),
+  executeBacklinkAction: (id: number) =>
+    request<Record<string, unknown>>(`/backlinks/actions/${id}/execute`, { method: "POST" }),
+  startBacklinkHandoffBrowser: (id: number) =>
+    request<{ action_id: number; started: boolean; already_active: boolean; target_url: string }>(
+      `/backlinks/actions/${id}/handoff-browser`,
+      { method: "POST" }
+    ),
+  completeBacklinkHandoffBrowser: (id: number, autoResume = true) =>
+    request<{ action: BacklinkActionItem; job: Record<string, unknown> | null }>(
+      `/backlinks/actions/${id}/handoff-complete`,
+      { method: "POST", body: JSON.stringify({ auto_resume: autoResume }) }
+    ),
+  resumeBacklinkAction: (id: number, enqueueExecution = false) =>
+    request<{ action: BacklinkActionItem; job: Record<string, unknown> | null }>(
+      `/backlinks/actions/${id}/resume`,
+      { method: "POST", body: JSON.stringify({ enqueue_execution: enqueueExecution }) }
+    ),
+  revealBacklinkCredentials: (id: number) =>
+    request<{ target_domain: string; username: string; password: string }>(
+      `/backlinks/actions/${id}/credentials`
+    ),
+  clearBacklinkSession: (domain: string) =>
+    request<{ target_domain: string; deleted: number }>(
+      `/backlinks/sessions/${encodeURIComponent(domain)}`,
+      { method: "DELETE" }
+    ),
+  retryFailedBacklinkActions: (body?: {
+    action_ids?: number[];
+    funnel?: string;
+    include_approved?: boolean;
+    execute_now?: boolean;
+  }) =>
+    request<{
+      retried_count: number;
+      executed_count: number;
+      retried_ids: number[];
+      errors: Array<{ action_id: number; error: string }>;
+    }>("/backlinks/retry-failed", { method: "POST", body: JSON.stringify(body ?? {}) }),
+  runBacklinkAutomation: (body?: {
+    funnels?: string[];
+    seed_topic?: string;
+    tool_slug?: string;
+    limit_per_funnel?: number;
+    discovery_source?: "auto" | "search" | "browser_use";
+    preview_new?: boolean;
+    approve_eligible?: boolean;
+    execute_approved?: boolean;
+    retry_failed?: boolean;
+  }) =>
+    request<{
+      funnels: string[];
+      discovered_created: number;
+      deduplicated: number;
+      previewed: number;
+      approved: number;
+      executed: number;
+      retried?: { retried_count: number; executed_count: number } | null;
+      funnel_breakdown: Array<Record<string, unknown>>;
+      errors: Array<Record<string, unknown>>;
+    }>("/backlinks/automate", { method: "POST", body: JSON.stringify(body ?? {}) }),
+  browseFreeBacklinks: (body: {
+    queries?: string[];
+    seed_urls?: string[];
+    target_url?: string;
+    task_prompt?: string;
+    limit?: number;
+  }) =>
+    request<Record<string, unknown>>("/backlinks/browse", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  approveBacklinkAction: (
+    id: number,
+    body?: { payload?: Record<string, unknown>; enqueue_execution?: boolean }
+  ) =>
+    request<{ action: BacklinkActionItem; job: Record<string, unknown> | null }>(
+      `/backlinks/actions/${id}/approve`,
+      { method: "POST", body: JSON.stringify(body ?? {}) }
+    ),
+  rejectBacklinkAction: (id: number, reason?: string) =>
+    request<BacklinkActionItem>(`/backlinks/actions/${id}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  completeManualBacklinkAction: (
+    id: number,
+    body: { result_url?: string; rel_attribute?: string; notes?: string }
+  ) =>
+    request<{ action: BacklinkActionItem; scheduled_verify_jobs: number }>(
+      `/backlinks/actions/${id}/complete-manual`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  verifyBacklinkAction: (id: number) =>
+    request<Record<string, unknown>>(`/backlinks/actions/${id}/verify`, { method: "POST" }),
+  bulkBacklinkActions: (body: {
+    action_ids: number[];
+    operation: "approve" | "reject" | "verify" | "retry";
+    reason?: string;
+  }) =>
+    request<{ processed: number; failed: number }>("/backlinks/actions/bulk", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  async fetchBacklinkScreenshotBlobUrl(actionId: number): Promise<string> {
+    const token = getStoredJwt();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`/api/v1/backlinks/actions/${actionId}/screenshot`, { headers });
+    if (!resp.ok) {
+      throw new ApiError("Failed to fetch screenshot", resp.status);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+  getBrandKit: () => request<BrandKit>("/backlinks/brand-kit"),
+  updateBrandKit: (body: Partial<BrandKit>) =>
+    request<BrandKit>("/backlinks/brand-kit", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  async uploadBrandKitAsset(
+    kind: "logo" | "screenshot",
+    file: File
+  ): Promise<{ filename: string; kind: string; brand_kit: BrandKit }> {
+    const token = getStoredJwt();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const fd = new FormData();
+    fd.append("file", file);
+    const resp = await fetch(`/api/v1/backlinks/brand-kit/assets?kind=${kind}`, {
+      method: "POST",
+      headers,
+      body: fd,
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      let msg = resp.statusText;
+      try {
+        const parsed = JSON.parse(text) as { detail?: string };
+        if (parsed.detail) msg = parsed.detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(msg, resp.status);
+    }
+    return (await resp.json()) as { filename: string; kind: string; brand_kit: BrandKit };
+  },
+  async fetchBrandKitAssetBlobUrl(filename: string): Promise<string> {
+    const token = getStoredJwt();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(
+      `/api/v1/backlinks/brand-kit/assets/${encodeURIComponent(filename)}`,
+      { headers }
+    );
+    if (!resp.ok) {
+      throw new ApiError("Failed to load brand asset", resp.status);
+    }
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  },
+
+  // Shared Persistent Live Browser & Residential/Mobile Proxy Relay
+  getBrowserStatus: () => request<SharedBrowserStatus>("/browser/status"),
+  getBrowserContext: (url?: string) => {
+    const q = url ? `?url=${encodeURIComponent(url)}` : "";
+    return request<SharedBrowserContext>(`/browser/context${q}`);
+  },
+  takeBrowserControl: (body?: { url?: string; action_id?: number }) =>
+    request<SharedBrowserStatus>("/browser/take-control", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  releaseBrowserControl: (body?: { save_domain_session?: boolean; handoff_action_id?: number }) =>
+    request<SharedBrowserStatus & { handoff_job?: Record<string, unknown> | null }>(
+      "/browser/release",
+      { method: "POST", body: JSON.stringify(body ?? {}) }
+    ),
+  navigateBrowser: (body: {
+    action: "goto" | "back" | "forward" | "reload" | "new_tab" | "activate_tab" | "close_tab";
+    url?: string;
+    tab_id?: string;
+  }) =>
+    request<{ navigation: Record<string, unknown>; status: SharedBrowserStatus }>(
+      "/browser/navigate",
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  saveBrowserLoginToVault: (body: {
+    platform_name?: string;
+    login_email?: string;
+    profile_url?: string;
+    username?: string;
+    password?: string;
+    domain?: string;
+  }) =>
+    request<Record<string, unknown>>("/browser/save-to-vault", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getBrowserProxy: () => request<BrowserProxyConfig>("/browser/proxy"),
+  updateBrowserProxy: (body: {
+    enabled: boolean;
+    fail_closed: boolean;
+    label?: string;
+    protocol: "http" | "https" | "socks5" | "socks5h";
+    host: string;
+    port: number;
+    username?: string | null;
+    password?: string | null;
+    clear_credentials?: boolean;
+    bypass_hosts?: string[];
+  }) =>
+    request<BrowserProxyConfig>("/browser/proxy", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testBrowserProxy: (body?: {
+    enabled?: boolean;
+    fail_closed?: boolean;
+    label?: string;
+    protocol?: "http" | "https" | "socks5" | "socks5h";
+    host?: string;
+    port?: number;
+    username?: string | null;
+    password?: string | null;
+    clear_credentials?: boolean;
+  }) =>
+    request<BrowserProxyTestResult>("/browser/proxy/test", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+
+  // Domain-Centric Prospects & Domain 360 Hub
+  listDomains: (params?: {
+    status?: string;
+    site_type?: string;
+    search?: string;
+    preset?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set("status", params.status);
+    if (params?.site_type) sp.set("site_type", params.site_type);
+    if (params?.search) sp.set("search", params.search);
+    if (params?.preset) sp.set("preset", params.preset);
+    if (params?.limit) sp.set("limit", String(params.limit));
+    if (params?.offset) sp.set("offset", String(params.offset));
+    const q = sp.toString();
+    return request<ListDomainsResponse>(`/domains${q ? `?${q}` : ""}`);
+  },
+  createDomain: (body: {
+    domain: string;
+    display_name?: string;
+    site_type?: string;
+    priority_score?: number;
+    tags?: string[];
+    notes?: string;
+  }) =>
+    request<TargetDomainItem>("/domains", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getDomain360: (domainId: number) => request<Domain360Response>(`/domains/${domainId}`),
+  updateDomain: (
+    domainId: number,
+    body: {
+      display_name?: string | null;
+      site_type?: string;
+      status?: string;
+      priority_score?: number;
+      tags?: string[];
+      notes?: string | null;
+      reminder_at?: string | null;
+    }
+  ) =>
+    request<TargetDomainItem>(`/domains/${domainId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  verifyDomainLinks: (domainId: number) =>
+    request<{ domain: TargetDomainItem; results: Record<string, unknown> }>(
+      `/domains/${domainId}/verify-links`,
+      { method: "POST" }
+    ),
+
+  // Saved Profiles & Credentials Vault
+  listCredentials: (params?: {
+    verification_status?: string;
+    target_domain_id?: number;
+    domain?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.verification_status) sp.set("verification_status", params.verification_status);
+    if (params?.target_domain_id !== undefined) {
+      sp.set("target_domain_id", String(params.target_domain_id));
+    }
+    if (params?.domain) sp.set("domain", params.domain);
+    if (params?.search) sp.set("search", params.search);
+    if (params?.limit) sp.set("limit", String(params.limit));
+    if (params?.offset) sp.set("offset", String(params.offset));
+    const q = sp.toString();
+    return request<ListCredentialsResponse>(`/credentials${q ? `?${q}` : ""}`);
+  },
+  createCredential: (body: {
+    platform_name: string;
+    portal_url: string;
+    login_email: string;
+    domain?: string;
+    login_url?: string;
+    profile_url?: string;
+    auth_method?: string;
+    username?: string;
+    password?: string;
+    recovery_notes?: string;
+    notes?: string;
+    verification_status?: string;
+    login_verified?: boolean;
+  }) =>
+    request<PortalCredentialItem>("/credentials", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateCredential: (
+    credId: number,
+    body: {
+      platform_name?: string;
+      portal_url?: string;
+      login_url?: string | null;
+      profile_url?: string | null;
+      auth_method?: string;
+      login_email?: string;
+      username?: string | null;
+      password?: string | null;
+      recovery_notes?: string | null;
+      verification_status?: string;
+      notes?: string | null;
+    }
+  ) =>
+    request<PortalCredentialItem>(`/credentials/${credId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteCredential: (credId: number) =>
+    request<{ deleted: boolean }>(`/credentials/${credId}`, { method: "DELETE" }),
+  revealCredential: (credId: number) =>
+    request<RevealedCredentialResponse>(`/credentials/${credId}/reveal`, { method: "POST" }),
+  verifyCredential: (
+    credId: number,
+    body?: {
+      login_verified?: boolean;
+      profile_url_verified?: boolean;
+      backlink_verified?: boolean;
+      verified_rel?: string;
+      notes?: string;
+      run_live_link_check?: boolean;
+    }
+  ) =>
+    request<{ credential: PortalCredentialItem; live_check: Record<string, unknown> | null }>(
+      `/credentials/${credId}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
 };
+
+export interface TargetDomainItem {
+  id: number;
+  domain: string;
+  display_name: string | null;
+  site_type: "directory" | "edu" | "blog" | "github" | "media" | "saas" | "website" | string;
+  status: "discovered" | "active" | "engaged" | "won" | "suppressed" | string;
+  priority_score: number;
+  tags: string[];
+  notes: string | null;
+  reminder_at: string | null;
+  links_live_count: number;
+  dofollow_count: number;
+  last_activity_at: string | null;
+  created_at: string;
+  updated_at: string;
+  prospects_count?: number;
+  actions_count?: number;
+  credentials_count?: number;
+  active_funnels?: string[];
+  best_deliverability_score?: number;
+  best_verification_status?: string | null;
+  has_session?: boolean;
+  needs_attention_count?: number;
+  mx_provider?: string | null;
+  is_catch_all?: boolean | null;
+  robots_txt_status?: string;
+  saved_profiles_count?: number;
+  email_intel?: {
+    domain: string;
+    mx_provider: string | null;
+    is_catch_all: boolean | null;
+    learned_pattern: string | null;
+    pattern_confidence: number;
+    checked_at: string;
+  } | null;
+}
+
+export interface ListDomainsResponse {
+  domains: TargetDomainItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  summary: {
+    total_domains: number;
+    domains_with_live_links: number;
+    by_status: Record<string, number>;
+  };
+}
+
+export interface NextBestPlay {
+  id: string;
+  code: string;
+  priority: number;
+  title: string;
+  reason: string;
+  action_type: string;
+  funnel: string;
+  payload: Record<string, unknown>;
+}
+
+export interface PortalCredentialItem {
+  id: number;
+  target_domain_id: number;
+  backlink_action_id: number | null;
+  workspace_account_id: number | null;
+  domain: string;
+  platform_name: string;
+  portal_url: string;
+  login_url: string | null;
+  profile_url: string | null;
+  auth_method: "email_otp" | "password" | "magic_link" | "oauth" | string;
+  login_email: string;
+  username: string | null;
+  has_password: boolean;
+  password_mask: string | null;
+  has_recovery_notes: boolean;
+  extra_meta: Record<string, unknown>;
+  verification_status:
+    | "unverified"
+    | "manual_verified"
+    | "live_verified"
+    | "needs_attention"
+    | "suspended"
+    | string;
+  login_verified: boolean;
+  profile_url_verified: boolean;
+  backlink_verified: boolean;
+  verified_rel: string | null;
+  verified_by: string | null;
+  verified_at: string | null;
+  last_checked_at: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ListCredentialsResponse {
+  credentials: PortalCredentialItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  summary: {
+    total: number;
+    unverified: number;
+    manual_verified: number;
+    live_verified: number;
+    needs_attention: number;
+    suspended: number;
+  };
+}
+
+export interface RevealedCredentialResponse {
+  id: number;
+  domain: string;
+  platform_name: string;
+  login_email: string;
+  username: string;
+  password: string;
+  recovery_notes: string;
+  login_url: string | null;
+  profile_url: string | null;
+}
+
+export interface Domain360Response {
+  domain: TargetDomainItem;
+  achieved: {
+    live_links: Array<{
+      source_type: string;
+      source_id: number;
+      funnel: string;
+      result_url: string;
+      rel_attribute: string;
+      anchor_text?: string | null;
+      verified_at: string | null;
+    }>;
+    verified_profiles: PortalCredentialItem[];
+    merged_prs: CodebasePr[];
+    positive_replies: ReplyItem[];
+  };
+  next_plays: NextBestPlay[];
+  opportunities: Array<{
+    kind: "prospect" | "backlink_action" | string;
+    id: number;
+    funnel: string;
+    action_type?: string;
+    target_url: string;
+    broken_url?: string | null;
+    result_url?: string | null;
+    rel_attribute?: string | null;
+    anchor_text?: string | null;
+    suggested_tool_url?: string | null;
+    status: string;
+    link_status?: string | null;
+    contact_email?: string | null;
+    email_verification_status?: string | null;
+    needs_human_reason?: string | null;
+    screenshot_path?: string | null;
+    last_paused_url?: string | null;
+    notes?: string | null;
+    verified_at?: string | null;
+    updated_at: string;
+  }>;
+  contacts: Array<{
+    email: string;
+    name: string | null;
+    role: string | null;
+    source: string;
+    confidence: number;
+    verification_status: string;
+    deliverability_score: number;
+    mx_provider: string | null;
+    is_catch_all: boolean | null;
+    prospect_id: number;
+    is_primary: boolean;
+  }>;
+  drafts: Draft[];
+  emails_sent: Array<{
+    id: number;
+    to_email: string;
+    from_email: string;
+    subject: string;
+    status: string;
+    step_number: number;
+    sent_at: string | null;
+    created_at: string;
+  }>;
+  replies: ReplyItem[];
+  credentials: PortalCredentialItem[];
+  browser_sessions: Array<
+    BacklinkBrowserSessionInfo & {
+      hours_remaining: number | null;
+      platform_name?: string | null;
+      profile_url?: string | null;
+      logged_in_confirmed?: boolean;
+    }
+  >;
+  timeline: Array<{
+    ts: string | null;
+    type: string;
+    title: string;
+    detail: string | null;
+  }>;
+}
+
+export interface SharedBrowserTab {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export interface SharedBrowserLease {
+  lease_state: "idle" | "human_control" | "bot_control" | string;
+  holder_id: string | null;
+  action_id: number | null;
+  current_url: string | null;
+  active_tab_id: string | null;
+  cancel_requested: boolean;
+  remaining_seconds: number | null;
+  last_heartbeat_at: string | null;
+  expires_at: string | null;
+  updated_at: string;
+}
+
+export interface BrowserProxyConfig {
+  enabled: boolean;
+  fail_closed: boolean;
+  label: string;
+  protocol: "http" | "https" | "socks5" | "socks5h";
+  host: string;
+  port: number;
+  bypass_hosts: string[];
+  has_credentials: boolean;
+  username_masked: string | null;
+  last_tested_ip: string | null;
+  last_tested_at: string | null;
+  last_test_ok: boolean | null;
+  last_test_latency_ms: number | null;
+  last_test_error: string | null;
+  relay_reachable: boolean;
+  relay_configured: boolean;
+  relay_mode: string;
+}
+
+export interface BrowserProxyTestResult {
+  ok: boolean;
+  exit_ip: string | null;
+  latency_ms: number;
+  error: string | null;
+  tested_at: string;
+  mode: string;
+}
+
+export interface SharedBrowserStatus {
+  enabled: boolean;
+  mode: "novnc_proxy" | "cdp_screencast";
+  running: boolean;
+  browser_version: string | null;
+  lease: SharedBrowserLease;
+  tabs: SharedBrowserTab[];
+  active_tab: SharedBrowserTab | null;
+  logged_in_domains: Array<BacklinkBrowserSessionInfo & {
+    platform_name?: string | null;
+    profile_url?: string | null;
+    logged_in_confirmed?: boolean;
+    profile_synced_at?: string | null;
+  }>;
+  proxy: BrowserProxyConfig;
+}
+
+export interface SharedBrowserContext {
+  domain: string | null;
+  brand_kit: Partial<BrandKit>;
+  session: (BacklinkBrowserSessionInfo & {
+    platform_name?: string | null;
+    profile_url?: string | null;
+    logged_in_confirmed?: boolean;
+    profile_synced_at?: string | null;
+  }) | null;
+  actions: BacklinkActionItem[];
+}
+
+export interface EmailVerificationResult {
+  email: string;
+  status: "verified" | "risky" | "guess" | "invalid" | "unverified" | string;
+  provider: string;
+  mx_provider: string | null;
+  is_catch_all: boolean | null;
+  detail: string | null;
+  checked_at: string;
+  cached?: boolean;
+}
+
+export interface VerifyBatchResponse {
+  requested: number;
+  summary: {
+    verified: number;
+    risky: number;
+    guess: number;
+    invalid: number;
+    skipped: number;
+    errors: number;
+  };
+  results: (Prospect & Record<string, unknown>)[];
+}
+
+export interface VerifierStatusResponse {
+  keyless_mx: boolean;
+  smtp_control_probe: boolean;
+  api_providers: string[];
+  has_external_api: boolean;
+  daily_quota: {
+    date_pt: string;
+    used: number;
+    limit: number;
+    remaining: number;
+  };
+  cache_ttl_days: number;
+  prospect_counts: Record<string, number>;
+  lychee: {
+    available: boolean;
+    binary: string;
+    cache_dir: string;
+  };
+}
+
+export interface SeoAuditIssueItem {
+  id: number;
+  audit_id: number;
+  category: string;
+  rule_id: string;
+  severity: "critical" | "high" | "medium" | "low" | "info" | string;
+  title: string;
+  evidence: string;
+  recommended_fix: string;
+  auto_fixable: boolean;
+  status: string;
+  bug_report_id: number | null;
+  remediation_artifact_path?: string | null;
+  created_at: string;
+}
+
+export interface SeoAuditItem {
+  id: number;
+  page_url: string;
+  audit_type?: string;
+  http_status: number;
+  canonical_url: string | null;
+  is_noindex: boolean;
+  overall_score: number;
+  technical_score: number;
+  onpage_score: number;
+  schema_score: number;
+  geo_score: number;
+  cwv_source?: string | null;
+  cwv_lcp_ms?: number | null;
+  cwv_inp_ms?: number | null;
+  cwv_cls?: number | null;
+  cwv_performance_score?: number | null;
+  spa_hydration_json?: {
+    rendered?: boolean;
+    canonical_drift?: boolean;
+    noindex_drift?: boolean;
+    pre_js_canonical?: string | null;
+    post_js_canonical?: string | null;
+    pre_js_noindex?: boolean;
+    post_js_noindex?: boolean;
+    pre_js_schemas?: string[];
+    post_js_schemas?: string[];
+    pre_js_word_count?: number;
+    post_js_word_count?: number;
+  } | null;
+  geo_breakdown: {
+    pillars?: {
+      citability: number;
+      structural_readability: number;
+      authority_eeat: number;
+      multi_modal: number;
+      technical_ai_access: number;
+    };
+    crawler_access?: {
+      robots_txt_present: boolean;
+      search_index: Record<string, boolean>;
+      search_citability: Record<string, boolean>;
+      training: Record<string, boolean>;
+      citability_blocked_bots: string[];
+      training_blocked_bots: string[];
+    };
+    llms_txt_present?: boolean;
+    llms_txt_note?: string;
+    anti_gaming_clean?: boolean;
+    anti_gaming_flags?: string[];
+    word_count?: number;
+    catalog_indexable_total?: number;
+    sitemap_urls_total?: number;
+    missing_from_sitemap_count?: number;
+    confirmed_non_indexable_leaks_count?: number;
+    redirect_urls?: string[];
+    error_urls?: string[];
+    non_self_canonical_urls?: string[];
+    accidental_noindex_urls?: string[];
+    missing_from_sitemap_sample?: string[];
+    confirmed_non_indexable_leaks_sample?: string[];
+    redirect_chain?: Array<Record<string, unknown>>;
+    hreflang?: {
+      count?: number;
+      invalid_codes?: string[];
+    };
+  };
+  detected_schemas: string[];
+  issues_count_critical: number;
+  issues_count_high: number;
+  linked_pr_id: number | null;
+  audited_at: string;
+  cached?: boolean;
+  issues?: SeoAuditIssueItem[];
+}
+
+export interface SeoAuditSummary {
+  total_audits: number;
+  avg_overall_score: number;
+  avg_geo_score: number;
+  total_critical: number;
+  total_high: number;
+}
+
+export interface SeoProposePrResponse {
+  audit_id: number;
+  dry_run: boolean;
+  patch_result: {
+    success?: boolean;
+    dry_run?: boolean;
+    branch?: string;
+    files_changed?: string[];
+    diff?: string;
+    pr_url?: string;
+    codebase_pr_id?: number;
+  } | null;
+  operations: Array<{
+    relative_path?: string;
+    content?: string;
+    [key: string]: unknown;
+  }>;
+  remediation_proposals: {
+    rule_id: string;
+    title: string;
+    recommended_fix: string;
+    target_surface: string;
+    suggested_json_ld?: Record<string, unknown>;
+    suggested_meta_description?: string;
+  }[];
+  message?: string;
+}
+
+export interface CatalogFacetItem {
+  value: string;
+  count: number;
+}
+
+export interface CatalogSummaryResponse {
+  site_base_url: string;
+  catalog_path: string | null;
+  stats: {
+    source: string;
+    total_routes: number;
+    indexable_routes: number;
+    indexable_pct?: number;
+    scraped_at?: string;
+  };
+  ping: {
+    status: string;
+    items?: number;
+    indexable_routes?: number;
+    scraped_at?: string;
+    error?: string;
+  };
+  scrape_stats: {
+    physical_converter_pairs?: number;
+    currency_pairs?: number;
+    standalone_tools?: number;
+    categories?: number;
+    disciplines?: number;
+    missing_bundles?: string[];
+    sitemaps?: Record<string, number>;
+  };
+  facets: {
+    route_types: CatalogFacetItem[];
+    categories: CatalogFacetItem[];
+  };
+}
+
+export interface CatalogRouteItem {
+  slug: string;
+  url: string;
+  title: string;
+  route_type: string;
+  category: string | null;
+  is_indexable: boolean;
+  tags: string[];
+}
+
+export interface CatalogRoutesResponse {
+  items: CatalogRouteItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CatalogMatchItem {
+  slug: string;
+  url: string;
+  title: string;
+  score: number;
+  passes_threshold: boolean;
+}
+
+export interface CatalogMatchResponse {
+  matches: CatalogMatchItem[];
+  elapsed_ms: number;
+}
+
+export interface CatalogSyncResponse {
+  synced: boolean;
+  elapsed_seconds: number;
+  output_path: string;
+  summary: CatalogSummaryResponse;
+}

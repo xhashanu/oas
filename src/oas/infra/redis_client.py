@@ -9,6 +9,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -23,6 +24,15 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"""
+
+_LUA_LEADER_LEASE = """
+local current = redis.call("get", KEYS[1])
+if not current or current == ARGV[1] then
+    redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
+    return 1
+end
+return 0
 """
 
 
@@ -94,13 +104,34 @@ class EventBusClient:
     async def allow_rate_limit(
         self, bucket_key: str, *, limit: int, window_seconds: int
     ) -> bool:
-        """Check and increment a sliding/fixed rate limit bucket."""
+        """Check and increment a true sliding-window rate limit bucket."""
+        if limit <= 0:
+            return False
         if self._redis is not None:
             try:
-                count = int(await self._redis.incr(bucket_key))
-                if count == 1:
-                    await self._redis.expire(bucket_key, window_seconds)
-                return count <= limit
+                now_ms = int(time.time() * 1000)
+                window_ms = max(1, int(window_seconds)) * 1000
+                cutoff_ms = now_ms - window_ms
+                member = f"{now_ms}:{time.monotonic_ns()}"
+                lua_script = (
+                    "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]))\n"
+                    "local current = redis.call('ZCARD', KEYS[1])\n"
+                    "if current >= tonumber(ARGV[2]) then return 0 end\n"
+                    "redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[4])\n"
+                    "redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[5]))\n"
+                    "return 1\n"
+                )
+                allowed_num = await self._redis.eval(
+                    lua_script,
+                    1,
+                    bucket_key,
+                    cutoff_ms,
+                    limit,
+                    now_ms,
+                    member,
+                    window_ms,
+                )
+                return int(allowed_num) == 1
             except Exception as exc:
                 logger.warning("redis_rate_limit_fallback", bucket=bucket_key, error=str(exc))
 
@@ -204,3 +235,55 @@ class EventBusClient:
         async for key in self._redis.scan_iter(match=f"{prefix}*"):
             deleted += int(await self._redis.delete(key))
         return deleted
+
+    async def try_acquire_or_renew_leader(
+        self,
+        key: str,
+        token: str,
+        *,
+        ttl_seconds: int = 45,
+    ) -> bool:
+        """Acquire or renew an exclusive Redis leader lease (fail-closed on Redis errors)."""
+        if self._redis is None:
+            return True
+        try:
+            res = await self._redis.eval(_LUA_LEADER_LEASE, 1, key, token, int(ttl_seconds))
+            return int(res) == 1
+        except Exception as exc:
+            logger.warning("redis_leader_lease_failed", key=key, error=str(exc))
+            return False
+
+    async def release_leader(self, key: str, token: str) -> bool:
+        """Release Redis leader lease only if still owned by token."""
+        if self._redis is None:
+            return True
+        try:
+            res = await self._redis.eval(_LUA_RELEASE_LOCK, 1, key, token)
+            return int(res) == 1
+        except Exception as exc:
+            logger.warning("redis_leader_release_failed", key=key, error=str(exc))
+            return False
+
+    async def set_hermes_last_seen(self, iso_ts: str, *, ttl_seconds: int = 86400) -> bool:
+        """Store passive Hermes MCP heartbeat timestamp in Redis if configured."""
+        if self._redis is None:
+            return False
+        try:
+            await self._redis.set("oas:hermes:last_seen", iso_ts, ex=ttl_seconds)
+            return True
+        except Exception as exc:
+            logger.warning("redis_hermes_heartbeat_write_failed", error=str(exc))
+            return False
+
+    async def get_hermes_last_seen(self) -> datetime | None:
+        """Read passive Hermes MCP heartbeat timestamp from Redis if configured."""
+        if self._redis is None:
+            return None
+        try:
+            raw = await self._redis.get("oas:hermes:last_seen")
+            if not raw:
+                return None
+            return datetime.fromisoformat(str(raw).strip()).replace(tzinfo=None)
+        except Exception as exc:
+            logger.warning("redis_hermes_heartbeat_read_failed", error=str(exc))
+            return None

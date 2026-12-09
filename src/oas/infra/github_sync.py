@@ -1,0 +1,392 @@
+"""Async GitHub REST client for bi-directional Issues and Pull Requests sync."""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime
+from typing import Any
+
+import httpx
+
+from oas.domain.errors import ExternalRateLimitError, ValidationError
+
+
+def _parse_github_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _infer_severity_from_labels(labels: list[dict[str, Any]]) -> str:
+    names = {str(lb.get("name") or "").lower() for lb in labels}
+    for sev in ("critical", "high", "medium", "low"):
+        if sev in names or f"severity:{sev}" in names or f"priority:{sev}" in names:
+            return sev
+    return "medium"
+
+
+class GitHubSyncClient:
+    """Async GitHub Issues and PRs adapter using OAS_GITHUB_TOKEN + OAS_GITHUB_REPO."""
+
+    API_BASE = "https://api.github.com"
+
+    def __init__(
+        self,
+        *,
+        github_repo: str | None,
+        github_token: str | None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._repo = github_repo.strip() if github_repo else None
+        self._token = github_token.strip() if github_token else None
+        self._http = http_client
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._repo and self._token)
+
+    def _headers(self) -> dict[str, str]:
+        if not self._repo or not self._token:
+            raise ValidationError("OAS_GITHUB_REPO and OAS_GITHUB_TOKEN must be configured")
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        headers_extra: dict[str, str] | None = None,
+        allow_not_modified: bool = False,
+    ) -> httpx.Response:
+        headers = self._headers()
+        if headers_extra:
+            headers.update(headers_extra)
+        assert self._repo is not None
+        url = f"{self.API_BASE}/repos/{self._repo}{path}"
+        client = self._http or httpx.AsyncClient(timeout=20.0)
+        close_after = self._http is None
+        try:
+            resp = await client.request(method, url, headers=headers, params=params, json=json_body)
+            if allow_not_modified and resp.status_code == 304:
+                return resp
+            if resp.status_code in {403, 429} and "rate limit" in resp.text.lower():
+                raise ExternalRateLimitError(
+                    f"GitHub API rate limit exceeded ({resp.status_code})",
+                    retry_after_seconds=600,
+                )
+            resp.raise_for_status()
+            return resp
+        finally:
+            if close_after:
+                await client.aclose()
+
+    async def list_issues_conditional(
+        self,
+        *,
+        labels: list[str] | None = None,
+        per_page: int = 100,
+        if_none_match: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, bool]:
+        """List open and closed GitHub Issues using optional ETag If-None-Match."""
+        params: dict[str, Any] = {
+            "state": "all",
+            "sort": "updated",
+            "direction": "desc",
+            "per_page": min(max(1, per_page), 100),
+        }
+        if labels:
+            params["labels"] = ",".join(lb.strip() for lb in labels if lb.strip())
+        headers_extra = {"If-None-Match": if_none_match} if if_none_match else None
+        resp = await self._request(
+            "GET",
+            "/issues",
+            params=params,
+            headers_extra=headers_extra,
+            allow_not_modified=True,
+        )
+        if resp.status_code == 304:
+            return [], if_none_match, True
+        new_etag = resp.headers.get("ETag") or resp.headers.get("etag")
+        issues: list[dict[str, Any]] = []
+        for item in resp.json():
+            # GitHub /issues endpoint includes PRs unless filtered out
+            if "pull_request" in item:
+                continue
+            raw_labels = list(item.get("labels") or [])
+            gh_state = str(item.get("state") or "open").lower()
+            user_obj = item.get("user") or {}
+            issues.append(
+                {
+                    "issue_number": int(item["number"]),
+                    "issue_url": str(item["html_url"]),
+                    "title": str(item.get("title") or ""),
+                    "description": str(item.get("body") or ""),
+                    "severity": _infer_severity_from_labels(raw_labels),
+                    "status": "resolved" if gh_state == "closed" else "open",
+                    "created_by": f"github:{user_obj.get('login') or 'unknown'}",
+                }
+            )
+        return issues, new_etag, False
+
+    async def list_issues(
+        self, *, labels: list[str] | None = None, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        """List open and closed GitHub Issues (excluding pull requests) ordered by recent update."""
+        issues, _, _ = await self.list_issues_conditional(labels=labels, per_page=per_page)
+        return issues
+
+    async def create_issue(
+        self,
+        *,
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"title": title[:255], "body": body}
+        if labels:
+            payload["labels"] = labels
+        resp = await self._request("POST", "/issues", json_body=payload)
+        data = resp.json()
+        return {
+            "issue_number": int(data["number"]),
+            "issue_url": str(data["html_url"]),
+        }
+
+    async def list_pulls_conditional(
+        self, *, per_page: int = 100, if_none_match: str | None = None
+    ) -> tuple[list[dict[str, Any]], str | None, bool]:
+        """List open, draft, closed, and merged GitHub PRs using optional ETag If-None-Match."""
+        headers_extra = {"If-None-Match": if_none_match} if if_none_match else None
+        resp = await self._request(
+            "GET",
+            "/pulls",
+            params={
+                "state": "all",
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": min(max(1, per_page), 100),
+            },
+            headers_extra=headers_extra,
+            allow_not_modified=True,
+        )
+        if resp.status_code == 304:
+            return [], if_none_match, True
+        new_etag = resp.headers.get("ETag") or resp.headers.get("etag")
+        pulls: list[dict[str, Any]] = []
+        for item in resp.json():
+            merged_dt = _parse_github_dt(item.get("merged_at"))
+            gh_state = str(item.get("state") or "open").lower()
+            is_draft = bool(item.get("draft"))
+            if merged_dt is not None:
+                status = "merged"
+            elif gh_state == "closed":
+                status = "closed"
+            elif is_draft:
+                status = "draft"
+            else:
+                status = "open"
+            head = item.get("head") or {}
+            pulls.append(
+                {
+                    "pr_number": int(item["number"]),
+                    "title": str(item.get("title") or ""),
+                    "branch_name": str(head.get("ref") or ""),
+                    "status": status,
+                    "github_url": str(item["html_url"]),
+                    "merged_at": merged_dt,
+                }
+            )
+        return pulls, new_etag, False
+
+    async def list_pulls(self, *, per_page: int = 100) -> list[dict[str, Any]]:
+        """List open, draft, closed, and merged GitHub Pull Requests ordered by recent update."""
+        pulls, _, _ = await self.list_pulls_conditional(per_page=per_page)
+        return pulls
+
+    async def _request_absolute_repo(
+        self,
+        method: str,
+        repo_slug: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        allow_statuses: set[int] | None = None,
+    ) -> httpx.Response:
+        if not self._token:
+            raise ValidationError("OAS_GITHUB_TOKEN must be configured for GitHub operations")
+        clean_repo = repo_slug.strip().strip("/")
+        if "/" not in clean_repo or len(clean_repo.split("/")) != 2:
+            raise ValidationError(f"Invalid GitHub repo slug '{repo_slug}' (expected owner/repo)")
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        url = f"{self.API_BASE}/repos/{clean_repo}{path}"
+        client = self._http or httpx.AsyncClient(timeout=20.0)
+        close_after = self._http is None
+        try:
+            resp = await client.request(method, url, headers=headers, params=params, json=json_body)
+            if resp.status_code in {403, 429} and "rate limit" in resp.text.lower():
+                raise ExternalRateLimitError(
+                    f"GitHub API rate limit exceeded ({resp.status_code})",
+                    retry_after_seconds=600,
+                )
+            if allow_statuses and resp.status_code in allow_statuses:
+                return resp
+            resp.raise_for_status()
+            return resp
+        finally:
+            if close_after:
+                await client.aclose()
+
+    async def inspect_external_repo(self, repo_slug: str, *, target_file: str = "README.md") -> dict[str, Any]:
+        """Inspect an external GitHub repository's default branch, CONTRIBUTING guide, and README snippet."""
+        meta_resp = await self._request_absolute_repo("GET", repo_slug, "")
+        meta = meta_resp.json()
+        default_branch = str(meta.get("default_branch") or "main")
+
+        contributing_text: str | None = None
+        for contrib_path in ("CONTRIBUTING.md", "contributing.md"):
+            c_resp = await self._request_absolute_repo(
+                "GET",
+                repo_slug,
+                f"/contents/{contrib_path}",
+                params={"ref": default_branch},
+                allow_statuses={404},
+            )
+            if c_resp.status_code == 200:
+                raw_b64 = str(c_resp.json().get("content") or "")
+                try:
+                    contributing_text = base64.b64decode(raw_b64).decode("utf-8", errors="replace")[:3000]
+                except Exception:
+                    contributing_text = None
+                break
+
+        readme_resp = await self._request_absolute_repo(
+            "GET",
+            repo_slug,
+            f"/contents/{target_file.lstrip('/')}",
+            params={"ref": default_branch},
+            allow_statuses={404},
+        )
+        readme_sha: str | None = None
+        readme_text = ""
+        if readme_resp.status_code == 200:
+            rj = readme_resp.json()
+            readme_sha = str(rj.get("sha") or "") or None
+            raw_b64 = str(rj.get("content") or "")
+            try:
+                readme_text = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+            except Exception:
+                readme_text = ""
+
+        return {
+            "repo": repo_slug,
+            "default_branch": default_branch,
+            "stars": int(meta.get("stargazers_count") or 0),
+            "description": str(meta.get("description") or ""),
+            "contributing_excerpt": contributing_text,
+            "target_file": target_file,
+            "target_file_sha": readme_sha,
+            "target_file_excerpt": readme_text[:4000],
+            "target_file_full": readme_text,
+        }
+
+    async def open_external_awesome_pr(
+        self,
+        *,
+        repo_slug: str,
+        branch_name: str,
+        file_path: str,
+        updated_content: str,
+        commit_message: str,
+        pr_title: str,
+        pr_body: str,
+        draft: bool = True,
+    ) -> dict[str, Any]:
+        """Fork an external awesome-list repo, commit a branch update, and open a PR."""
+        if branch_name in {"main", "master"}:
+            raise ValidationError("Branch name cannot be main or master")
+
+        meta_resp = await self._request_absolute_repo("GET", repo_slug, "")
+        default_branch = str(meta_resp.json().get("default_branch") or "main")
+
+        ref_resp = await self._request_absolute_repo(
+            "GET", repo_slug, f"/git/ref/heads/{default_branch}"
+        )
+        base_sha = str(ref_resp.json()["object"]["sha"])
+
+        fork_resp = await self._request_absolute_repo(
+            "POST", repo_slug, "/forks", json_body={}, allow_statuses={200, 201, 202}
+        )
+        fork_data = fork_resp.json()
+        fork_full_name = str(fork_data.get("full_name") or "")
+        fork_owner = str((fork_data.get("owner") or {}).get("login") or "")
+        if not fork_full_name or not fork_owner:
+            raise ValidationError("GitHub fork response missing owner/full_name")
+
+        # Create branch on fork (ignore 422 if branch already exists)
+        await self._request_absolute_repo(
+            "POST",
+            fork_full_name,
+            "/git/refs",
+            json_body={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            allow_statuses={201, 422},
+        )
+
+        # Resolve current file SHA on fork branch
+        clean_file = file_path.lstrip("/")
+        file_resp = await self._request_absolute_repo(
+            "GET",
+            fork_full_name,
+            f"/contents/{clean_file}",
+            params={"ref": branch_name},
+        )
+        file_sha = str(file_resp.json()["sha"])
+
+        encoded = base64.b64encode(updated_content.encode("utf-8")).decode("ascii")
+        await self._request_absolute_repo(
+            "PUT",
+            fork_full_name,
+            f"/contents/{clean_file}",
+            json_body={
+                "message": commit_message[:200],
+                "content": encoded,
+                "sha": file_sha,
+                "branch": branch_name,
+            },
+        )
+
+        pr_resp = await self._request_absolute_repo(
+            "POST",
+            repo_slug,
+            "/pulls",
+            json_body={
+                "title": pr_title[:255],
+                "body": pr_body,
+                "head": f"{fork_owner}:{branch_name}",
+                "base": default_branch,
+                "draft": draft,
+            },
+        )
+        pr_json = pr_resp.json()
+        return {
+            "repo": repo_slug,
+            "fork_repo": fork_full_name,
+            "branch_name": branch_name,
+            "pr_number": int(pr_json["number"]),
+            "pr_url": str(pr_json["html_url"]),
+            "status": "draft" if bool(pr_json.get("draft")) else "open",
+        }

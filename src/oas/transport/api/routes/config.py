@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from oas.domain.enums import AutonomyTier
 from oas.services.auth_service import Principal
@@ -24,6 +24,48 @@ class UpdateConfigRequest(BaseModel):
     min_send_gap_seconds: int | None = None
     max_send_gap_seconds: int | None = None
     followup_wait_days: int | None = None
+    require_verified_to_send: bool | None = None
+    allow_risky_catchall: bool | None = None
+    allow_high_confidence_mailto_guess: bool | None = None
+    min_guess_deliverability_score: float | None = None
+    allow_pattern_guess_send: bool | None = None
+    default_template_variant: Literal["default", "value_first", "concise_nudge", "auto"] | None = None
+    auto_approve_verified_followups: bool | None = None
+    auto_approve_root_seo_prs: bool | None = None
+    quiet_hours_enabled: bool | None = None
+    quiet_hours_start_hour: int | None = None
+    quiet_hours_end_hour: int | None = None
+    browser_use_enabled: bool | None = None
+    browser_use_unlimited: bool | None = None
+    browser_use_mode: Literal["agent"] | None = None
+
+    @field_validator("browser_use_mode", mode="before")
+    @classmethod
+    def _normalize_browser_use_mode(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        return "agent"
+    browser_use_llm_provider: Literal["gemini", "openai", "anthropic", "ollama", "browser_use"] | None = None
+    browser_use_llm_model: str | None = None
+    browser_use_headless: bool | None = None
+    browser_use_vision_enabled: bool | None = None
+    browser_use_otp_enabled: bool | None = None
+    browser_use_otp_account_label: str | None = None
+    browser_use_allow_password_signup: bool | None = None
+    browser_use_non_captcha_max_retries: int | None = None
+    browser_use_session_ttl_hours: int | None = None
+    browser_use_daily_limit: int | None = None
+    brand_profile_daily_limit: int | None = None
+    directory_daily_limit: int | None = None
+    contact_form_daily_limit: int | None = None
+    github_pr_daily_limit: int | None = None
+    listicle_daily_limit: int | None = None
+    funnel_auto_discover_enabled: bool | None = None
+    funnel_auto_preview_enabled: bool | None = None
+    funnel_auto_execute_approved: bool | None = None
+    funnel_auto_approve_safe_directories: bool | None = None
+    auto_execute_awesome_draft_prs: bool | None = None
+    auto_execute_canonical_syndication_drafts: bool | None = None
 
 
 class PauseRequest(BaseModel):

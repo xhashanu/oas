@@ -6,6 +6,7 @@ import path from "node:path";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
+    target: "esnext",
     outDir: path.resolve(__dirname, "../src/oas/transport/api/static"),
     emptyOutDir: true,
     sourcemap: false,

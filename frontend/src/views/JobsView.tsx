@@ -1,11 +1,44 @@
 import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CodeBlock } from "@astryxdesign/core/CodeBlock";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
+import { Section } from "@astryxdesign/core/Section";
+import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { Tab, TabList } from "@astryxdesign/core/TabList";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
 import { api, JobItem } from "../api/client";
-import { Card, formatTime, StatusBadge } from "../components/ui";
+import { formatTime, StatusBadge } from "../components/ui";
+
+const JOB_STATUS_TABS = [
+  "all",
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "dead_letter",
+  "cancelled",
+] as const;
 
 export function JobsView({
   onNotify,
+  embedded = false,
 }: {
   onNotify: (msg: string, kind?: "info" | "error") => void;
+  embedded?: boolean;
 }) {
   const [status, setStatus] = useState("all");
   const [jobs, setJobs] = useState<JobItem[]>([]);
@@ -56,118 +89,215 @@ export function JobsView({
     }
   };
 
+  const formattedLogs =
+    selectedJob?.logs && selectedJob.logs.length > 0
+      ? selectedJob.logs
+          .map((log) => `[${formatTime(log.created_at)}] ${log.level.toUpperCase()} ${log.message}`)
+          .join("\n")
+      : "";
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <div className="lg:col-span-7 space-y-4">
-        <div className="flex flex-wrap gap-2">
-          {["all", "queued", "running", "completed", "failed", "dead_letter", "cancelled"].map((st) => (
-            <button
-              key={st}
-              onClick={() => setStatus(st)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
-                status === st
-                  ? "bg-slate-900 text-white border-slate-900"
-                  : "bg-white text-slate-600 border-slate-200"
-              }`}
-            >
-              {st}
-            </button>
-          ))}
-        </div>
+    <Layout
+      height="auto"
+      padding={0}
+      header={
+        embedded ? undefined : (
+          <LayoutHeader hasDivider>
+            <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
+              <VStack gap={0.5}>
+                <Heading level={1}>Background Jobs &amp; Workers</Heading>
+                <Text type="supporting" color="secondary">
+                  Inspect worker queues, retry dead-letter tasks, or review job execution logs
+                </Text>
+              </VStack>
+              <Button
+                variant="ghost"
+                size="sm"
+                isIconOnly
+                label="Refresh jobs"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                onClick={() => void load()}
+              />
+            </HStack>
+          </LayoutHeader>
+        )
+      }
+      content={
+        <LayoutContent padding={0}>
+          <VStack gap={4}>
+            {embedded && (
+              <HStack justify="between" align="center">
+                <Heading level={3}>Background Job Queue</Heading>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  label="Refresh Jobs"
+                  onClick={() => void load()}
+                />
+              </HStack>
+            )}
+            <TabList value={status} onChange={setStatus} size="sm" hasDivider>
+              {JOB_STATUS_TABS.map((st) => (
+                <Tab key={st} value={st} label={st} />
+              ))}
+            </TabList>
 
-        <Card>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="border-b border-slate-200 text-slate-500">
-                <tr>
-                  <th className="py-2 pr-3">ID</th>
-                  <th className="py-2 pr-3">Type</th>
-                  <th className="py-2 pr-3">Status</th>
-                  <th className="py-2 pr-3">Attempts</th>
-                  <th className="py-2 pr-3">Scheduled</th>
-                  <th className="py-2">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {jobs.map((j) => (
-                  <tr
-                    key={j.id}
-                    onClick={() => void inspectJob(j.id)}
-                    className={`cursor-pointer hover:bg-slate-50 ${
-                      selectedJob?.id === j.id ? "bg-indigo-50/50" : ""
-                    }`}
-                  >
-                    <td className="py-2 pr-3 font-mono">#{j.id}</td>
-                    <td className="py-2 pr-3 font-medium">{j.job_type}</td>
-                    <td className="py-2 pr-3"><StatusBadge value={j.status} /></td>
-                    <td className="py-2 pr-3 font-mono">{j.attempts}/{j.max_attempts}</td>
-                    <td className="py-2 pr-3 text-slate-500">{formatTime(j.scheduled_at)}</td>
-                    <td className="py-2 flex gap-1.5" onClick={(e) => e.stopPropagation()}>
-                      {j.status === "queued" && (
-                        <button
-                          onClick={() => void cancel(j.id)}
-                          className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 text-xs"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                      {["failed", "dead_letter", "cancelled"].includes(j.status) && (
-                        <button
-                          onClick={() => void retry(j.id)}
-                          className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-xs"
-                        >
-                          Retry
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {jobs.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="py-6 text-center text-slate-500">
-                      No jobs found.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      </div>
-
-      <div className="lg:col-span-5">
-        <Card title={selectedJob ? `Job #${selectedJob.id} Logs` : "Job Inspector"}>
-          {selectedJob ? (
-            <div className="space-y-3">
-              <div className="text-xs space-y-1 bg-slate-50 p-3 rounded-lg border border-slate-200">
-                <p><strong>Type:</strong> {selectedJob.job_type}</p>
-                <p><strong>Claimed by:</strong> {selectedJob.claimed_by ?? "-"}</p>
-                {selectedJob.error_message && (
-                  <p className="text-rose-700"><strong>Error:</strong> {selectedJob.error_message}</p>
-                )}
-                {selectedJob.result_json && (
-                  <pre className="mt-2 text-xs bg-white p-2 rounded border border-slate-200 overflow-x-auto">
-                    {selectedJob.result_json}
-                  </pre>
-                )}
-              </div>
-              <div className="space-y-1.5 max-h-80 overflow-y-auto">
-                {(selectedJob.logs ?? []).map((log) => (
-                  <div key={log.id} className="text-xs font-mono bg-slate-900 text-slate-100 p-2 rounded">
-                    <span className="text-slate-400">[{formatTime(log.created_at)}]</span>{" "}
-                    <span className="text-emerald-400">{log.level}</span> {log.message}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              <div className="lg:col-span-7">
+                <Card padding={4} elevation="low">
+                  <div style={{ overflowX: "auto" }}>
+                    <Table density="compact" dividers="rows" hasHover>
+                      <TableHeader>
+                        <TableRow isHeaderRow>
+                          <TableHeaderCell>ID</TableHeaderCell>
+                          <TableHeaderCell>Type</TableHeaderCell>
+                          <TableHeaderCell>Status</TableHeaderCell>
+                          <TableHeaderCell>Attempts</TableHeaderCell>
+                          <TableHeaderCell>Scheduled</TableHeaderCell>
+                          <TableHeaderCell>Actions</TableHeaderCell>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {jobs.map((j) => (
+                          <TableRow
+                            key={j.id}
+                            onClick={() => void inspectJob(j.id)}
+                            style={{ cursor: "pointer" }}
+                          >
+                            <TableCell>
+                              <Text type="code" hasTabularNumbers>
+                                #{j.id}
+                              </Text>
+                            </TableCell>
+                            <TableCell>
+                              <Text type="label">{j.job_type}</Text>
+                            </TableCell>
+                            <TableCell>
+                              <StatusBadge value={j.status} />
+                            </TableCell>
+                            <TableCell>
+                              <Text type="code" hasTabularNumbers>
+                                {j.attempts}/{j.max_attempts}
+                              </Text>
+                            </TableCell>
+                            <TableCell>
+                              <Text type="supporting" color="secondary" hasTabularNumbers>
+                                {formatTime(j.scheduled_at)}
+                              </Text>
+                            </TableCell>
+                            <TableCell>
+                              <div onClick={(e) => e.stopPropagation()}>
+                                <HStack gap={1.5} wrap="nowrap">
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    label="Inspect"
+                                    onClick={() => void inspectJob(j.id)}
+                                  />
+                                  {j.status === "queued" && (
+                                    <Button
+                                      variant="destructive"
+                                      size="sm"
+                                      label="Cancel"
+                                      onClick={() => void cancel(j.id)}
+                                    />
+                                  )}
+                                  {["failed", "dead_letter", "cancelled"].includes(j.status) && (
+                                    <Button
+                                      variant="primary"
+                                      size="sm"
+                                      label="Retry"
+                                      onClick={() => void retry(j.id)}
+                                    />
+                                  )}
+                                </HStack>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                        {jobs.length === 0 && (
+                          <TableRow>
+                            <TableCell colSpan={6}>
+                              <EmptyState title="No jobs found" isCompact />
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </TableBody>
+                    </Table>
                   </div>
-                ))}
-                {(selectedJob.logs ?? []).length === 0 && (
-                  <p className="text-xs text-slate-500">No logs recorded for this job.</p>
-                )}
+                </Card>
+              </div>
+
+              <div className="lg:col-span-5">
+                <Card padding={5} elevation="low">
+                  <VStack gap={3}>
+                    <Heading level={3}>
+                      {selectedJob ? `Job #${selectedJob.id} Logs` : "Job Inspector"}
+                    </Heading>
+                    <Divider />
+                    {selectedJob ? (
+                      <VStack gap={3}>
+                        <Section variant="muted" padding={3}>
+                          <VStack gap={1}>
+                            <Text type="supporting">
+                              <strong>Type:</strong> {selectedJob.job_type}
+                            </Text>
+                            <Text type="supporting">
+                              <strong>Claimed by:</strong> {selectedJob.claimed_by ?? "-"}
+                            </Text>
+                          </VStack>
+                        </Section>
+
+                        {selectedJob.error_message && (
+                          <Banner
+                            status="error"
+                            container="card"
+                            title="Execution Error"
+                            description={selectedJob.error_message}
+                          />
+                        )}
+
+                        {selectedJob.result_json && (
+                          <CodeBlock
+                            title="Result JSON"
+                            language="json"
+                            code={selectedJob.result_json}
+                            hasCopyButton
+                            width="100%"
+                            maxHeight={200}
+                          />
+                        )}
+
+                        {formattedLogs ? (
+                          <CodeBlock
+                            title="Execution Logs"
+                            code={formattedLogs}
+                            hasCopyButton
+                            width="100%"
+                            maxHeight={320}
+                          />
+                        ) : (
+                          <EmptyState
+                            title="No logs recorded for this job"
+                            isCompact
+                          />
+                        )}
+                      </VStack>
+                    ) : (
+                      <EmptyState
+                        title="No Job Selected"
+                        description="Click any job row or Inspect button to view logs and payload."
+                        isCompact
+                      />
+                    )}
+                  </VStack>
+                </Card>
               </div>
             </div>
-          ) : (
-            <p className="text-sm text-slate-500">Click any job row to view logs and execution details.</p>
-          )}
-        </Card>
-      </div>
-    </div>
+          </VStack>
+        </LayoutContent>
+      }
+    />
   );
 }

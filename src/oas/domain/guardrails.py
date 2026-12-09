@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from oas.domain.enums import TIER_MAX_PR_PAGES, AccountRole, AccountStatus, DraftStatus
+from oas.domain.enums import (
+    TIER_MAX_PR_PAGES,
+    AccountRole,
+    AccountStatus,
+    AutonomyTier,
+    BacklinkActionStatus,
+    BacklinkActionType,
+    BacklinkFunnel,
+    DraftStatus,
+    EmailVerificationStatus,
+)
 from oas.domain.models import PolicyContext, PolicyDecision, RuntimeConfig
 
 FORBIDDEN_ACTIONS = frozenset(
@@ -45,6 +55,15 @@ def extract_domain_chain(email_or_domain: str) -> list[str]:
     return chain
 
 
+def is_in_quiet_hours(hour: int, start_hour: int, end_hour: int) -> bool:
+    """Return True if local hour (0..23) lies in [start_hour, end_hour), handling midnight wrap."""
+    if start_hour == end_hour:
+        return False
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
 class GuardrailPolicyEngine:
     """Pure policy evaluator enforced across all OAS service mutation boundaries."""
 
@@ -75,6 +94,10 @@ class GuardrailPolicyEngine:
             return cls._eval_deploy_pr(ctx, cfg)
         if action == "workspace.tool_call":
             return cls._eval_workspace_tool(ctx)
+        if action == "backlink_action.approve":
+            return cls._eval_backlink_approve(ctx, cfg)
+        if action == "backlink_action.execute":
+            return cls._eval_backlink_execute(ctx, cfg)
 
         return PolicyDecision(
             allowed=False,
@@ -132,13 +155,6 @@ class GuardrailPolicyEngine:
 
     @classmethod
     def _eval_draft_approve(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
-        if "admin:*" not in ctx.actor_scopes and "outreach:approve" not in ctx.actor_scopes:
-            return PolicyDecision(
-                allowed=False,
-                code="OWNER_APPROVAL_REQUIRED",
-                reason="Actor lacks outreach:approve or admin:* scope",
-            )
-
         if ctx.draft_status != DraftStatus.PENDING:
             return PolicyDecision(
                 allowed=False,
@@ -146,7 +162,110 @@ class GuardrailPolicyEngine:
                 reason=f"Draft must be 'pending' to approve (got '{ctx.draft_status}')",
             )
 
+        has_owner_scope = "admin:*" in ctx.actor_scopes or "outreach:approve" in ctx.actor_scopes
+        if not has_owner_scope:
+            if cfg.autonomy_tier == AutonomyTier.TIER1:
+                return PolicyDecision(
+                    allowed=False,
+                    code="OWNER_APPROVAL_REQUIRED",
+                    reason="Actor lacks outreach:approve or admin:* scope (Tier 1 requires manual owner approval)",
+                )
+            if not cfg.auto_approve_verified_followups:
+                return PolicyDecision(
+                    allowed=False,
+                    code="AUTO_APPROVAL_DISABLED",
+                    reason="auto_approve_verified_followups is disabled in RuntimeConfig",
+                )
+            if ctx.draft_step_number not in {2, 3}:
+                return PolicyDecision(
+                    allowed=False,
+                    code="OWNER_APPROVAL_REQUIRED",
+                    reason="Step 1 cold outreach always requires human owner approval",
+                )
+            if not ctx.prior_step_human_approved:
+                return PolicyDecision(
+                    allowed=False,
+                    code="PRIOR_STEP_NOT_HUMAN_APPROVED",
+                    reason="Follow-up auto-approval requires a previously human-approved sent step on this thread",
+                )
+            if ctx.email_verification_status != EmailVerificationStatus.VERIFIED:
+                return PolicyDecision(
+                    allowed=False,
+                    code="EMAIL_NOT_VERIFIED",
+                    reason="Auto-approval requires recipient email verification status 'verified'",
+                )
+            if ctx.quality_blocking_errors > 0:
+                return PolicyDecision(
+                    allowed=False,
+                    code="DRAFT_QUALITY_BLOCKED",
+                    reason=f"Draft has {ctx.quality_blocking_errors} pre-flight quality error(s)",
+                )
+            base_decision = cls._eval_draft_create_without_daily_cap(ctx, cfg)
+            if not base_decision.allowed:
+                return base_decision
+            return PolicyDecision(
+                allowed=True,
+                code=f"AUTO_APPROVED_{cfg.autonomy_tier.value.upper()}_FOLLOWUP",
+                reason=f"Policy-gated {cfg.autonomy_tier.value} auto-approval for verified step-{ctx.draft_step_number} follow-up",
+                details={"auto_approved": True, "policy": "verified_followup"},
+            )
+
+        verif_decision = cls._eval_email_verification(ctx, cfg)
+        if not verif_decision.allowed:
+            return verif_decision
+
         return cls._eval_draft_create_without_daily_cap(ctx, cfg)
+
+    @staticmethod
+    def _eval_email_verification(ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        if not cfg.require_verified_to_send:
+            return PolicyDecision(
+                allowed=True, code="OK", reason="Email verification gate disabled"
+            )
+        if ctx.email_verification_status == EmailVerificationStatus.VERIFIED:
+            return PolicyDecision(allowed=True, code="OK", reason="Recipient email verified")
+        if (
+            ctx.email_verification_status == EmailVerificationStatus.RISKY
+            and cfg.allow_risky_catchall
+        ):
+            return PolicyDecision(
+                allowed=True,
+                code="OK",
+                reason="Catch-all recipient allowed by allow_risky_catchall toggle",
+            )
+        if ctx.email_verification_status == EmailVerificationStatus.GUESS:
+            if ctx.contact_source == "pattern_guess" and not cfg.allow_pattern_guess_send:
+                return PolicyDecision(
+                    allowed=False,
+                    code="EMAIL_NOT_VERIFIED",
+                    reason=(
+                        "Pattern-guessed recipient email ('pattern_guess') requires "
+                        "Tier 2 verification before approval or send"
+                    ),
+                )
+            if (
+                cfg.allow_high_confidence_mailto_guess
+                and ctx.contact_source == "mailto"
+                and ctx.email_mx_provider in {"google_workspace", "microsoft_365"}
+                and ctx.email_is_catch_all is not True
+                and ctx.deliverability_score >= cfg.min_guess_deliverability_score
+            ):
+                return PolicyDecision(
+                    allowed=True,
+                    code="OK",
+                    reason=(
+                        f"High-confidence mailto contact on {ctx.email_mx_provider} "
+                        f"(score={ctx.deliverability_score:.2f}) allowed by policy"
+                    ),
+                )
+        return PolicyDecision(
+            allowed=False,
+            code="EMAIL_NOT_VERIFIED",
+            reason=(
+                f"Recipient email verification status is '{ctx.email_verification_status.value}'; "
+                "must be 'verified' before approval or send"
+            ),
+        )
 
     @classmethod
     def _eval_draft_create_without_daily_cap(
@@ -209,6 +328,27 @@ class GuardrailPolicyEngine:
         if not sup_decision.allowed:
             return sup_decision
 
+        verif_decision = cls._eval_email_verification(ctx, cfg)
+        if not verif_decision.allowed:
+            return verif_decision
+
+        if (
+            cfg.quiet_hours_enabled
+            and ctx.now_local_hour is not None
+            and is_in_quiet_hours(
+                ctx.now_local_hour, cfg.quiet_hours_start_hour, cfg.quiet_hours_end_hour
+            )
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="QUIET_HOURS_ACTIVE",
+                reason=(
+                    f"Current local hour ({ctx.now_local_hour:02d}:00) falls within "
+                    f"quiet hours ({cfg.quiet_hours_start_hour:02d}:00-"
+                    f"{cfg.quiet_hours_end_hour:02d}:00)"
+                ),
+            )
+
         if ctx.account_bounce_rate_7d_pct >= cfg.bounce_rate_breaker_pct:
             return PolicyDecision(
                 allowed=False,
@@ -236,7 +376,11 @@ class GuardrailPolicyEngine:
         return PolicyDecision(allowed=True, code="OK", reason="Outreach send allowed")
 
     @staticmethod
-    def _eval_deploy_pr(ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+    def _normalize_repo_rel_path(path: str) -> str:
+        return path.strip().replace("\\", "/").lstrip("./")
+
+    @classmethod
+    def _eval_deploy_pr(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
         if ctx.target_branch in {"main", "master"}:
             return PolicyDecision(
                 allowed=False,
@@ -255,7 +399,36 @@ class GuardrailPolicyEngine:
                 ),
             )
 
-        return PolicyDecision(allowed=True, code="OK", reason="PR deployment allowed")
+        draft_pr = True
+        pr_policy = "tier1_draft_only"
+        if cfg.autonomy_tier == AutonomyTier.TIER3 and ctx.pr_validation_passed:
+            draft_pr = False
+            pr_policy = "tier3_validated_open_pr"
+        elif cfg.autonomy_tier == AutonomyTier.TIER2:
+            allowed_exact = {
+                cls._normalize_repo_rel_path(p)
+                for p in ctx.allowed_root_seo_paths
+                if p.strip()
+            } or {"robots.txt", "llms.txt", "ai-catalog.json"}
+            normalized_files = [
+                cls._normalize_repo_rel_path(p) for p in ctx.pr_file_paths if p.strip()
+            ]
+            is_root_seo_only = bool(normalized_files) and all(
+                p in allowed_exact for p in normalized_files
+            )
+            if cfg.auto_approve_root_seo_prs and ctx.pr_validation_passed and is_root_seo_only:
+                draft_pr = False
+                pr_policy = "tier2_root_seo_open_pr"
+            else:
+                draft_pr = True
+                pr_policy = "tier2_draft_pr"
+
+        return PolicyDecision(
+            allowed=True,
+            code="OK",
+            reason="PR deployment allowed",
+            details={"draft_pr": draft_pr, "policy": pr_policy},
+        )
 
     @staticmethod
     def _eval_workspace_tool(ctx: PolicyContext) -> PolicyDecision:
@@ -265,10 +438,161 @@ class GuardrailPolicyEngine:
                 code="WORKSPACE_ACCOUNT_INACTIVE",
                 reason=f"Workspace account status is '{ctx.account_status}'",
             )
-        if ctx.required_google_scope and ctx.required_google_scope not in ctx.account_scopes:
+        if ctx.accepted_google_scopes:
+            if not (ctx.accepted_google_scopes & ctx.account_scopes):
+                expected = " or ".join(sorted(ctx.accepted_google_scopes))
+                return PolicyDecision(
+                    allowed=False,
+                    code="MISSING_GOOGLE_SCOPE",
+                    reason=f"Workspace account lacks any accepted scope ({expected})",
+                )
+        elif ctx.required_google_scope and ctx.required_google_scope not in ctx.account_scopes:
             return PolicyDecision(
                 allowed=False,
                 code="MISSING_GOOGLE_SCOPE",
                 reason=f"Workspace account lacks required scope '{ctx.required_google_scope}'",
             )
         return PolicyDecision(allowed=True, code="OK", reason="Workspace tool allowed")
+
+    @classmethod
+    def _eval_backlink_content_safety(cls, ctx: PolicyContext) -> PolicyDecision:
+        sup_decision = cls._eval_suppression(ctx)
+        if not sup_decision.allowed:
+            return sup_decision
+
+        if ctx.backlink_requires_reciprocal:
+            return PolicyDecision(
+                allowed=False,
+                code="RECIPROCAL_LINK_FARM_REJECTED",
+                reason="Directories requiring forced reciprocal footer links are disallowed by policy",
+            )
+
+        if (
+            ctx.backlink_funnel == BacklinkFunnel.EMBED_WIDGET.value
+            and not ctx.backlink_embed_has_nofollow
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="EMBED_REQUIRES_NOFOLLOW",
+                reason="Embeddable widgets/badges must include rel='nofollow' under Google Link Spam Policy",
+            )
+
+        if (
+            ctx.backlink_funnel == BacklinkFunnel.SYNDICATION_RECLAIM.value
+            and ctx.backlink_action_type == BacklinkActionType.API_SYNDICATE.value
+            and (ctx.backlink_gsc_indexed_days is None or ctx.backlink_gsc_indexed_days < 2)
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="SYNDICATION_REQUIRES_GSC_INDEX",
+                reason="Canonical syndication requires the original URL to be GSC-indexed for >= 2 days",
+            )
+
+        return PolicyDecision(allowed=True, code="OK", reason="Backlink action content compliant")
+
+    @classmethod
+    def _eval_backlink_approve(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        has_owner_scope = (
+            "admin:*" in ctx.actor_scopes
+            or "outreach:approve" in ctx.actor_scopes
+            or "dashboard:write" in ctx.actor_scopes
+        )
+        tier2_auto_pr = (
+            cfg.autonomy_tier in {AutonomyTier.TIER2, AutonomyTier.TIER3}
+            and cfg.auto_execute_awesome_draft_prs
+            and ctx.backlink_funnel == BacklinkFunnel.GITHUB_AWESOME.value
+            and ctx.backlink_action_type == BacklinkActionType.GITHUB_PR.value
+            and ctx.backlink_is_draft_pr
+        )
+        tier2_auto_syndicate = (
+            cfg.autonomy_tier in {AutonomyTier.TIER2, AutonomyTier.TIER3}
+            and cfg.auto_execute_canonical_syndication_drafts
+            and ctx.backlink_funnel == BacklinkFunnel.SYNDICATION_RECLAIM.value
+            and ctx.backlink_action_type == BacklinkActionType.API_SYNDICATE.value
+        )
+        tier2_auto_safe_directory = (
+            cfg.autonomy_tier in {AutonomyTier.TIER2, AutonomyTier.TIER3}
+            and cfg.funnel_auto_approve_safe_directories
+            and ctx.backlink_funnel
+            in {
+                BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+                BacklinkFunnel.BRAND_PROFILE.value,
+                BacklinkFunnel.CONTACT_FORM.value,
+            }
+            and not ctx.backlink_requires_reciprocal
+        )
+        if not has_owner_scope and not (
+            tier2_auto_pr or tier2_auto_syndicate or tier2_auto_safe_directory
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="OWNER_APPROVAL_REQUIRED",
+                reason="Actor lacks owner approval scope and Tier 2 opt-in auto-execute rule does not match",
+            )
+
+        if ctx.backlink_action_status not in {
+            BacklinkActionStatus.DISCOVERED.value,
+            BacklinkActionStatus.PENDING_APPROVAL.value,
+        }:
+            return PolicyDecision(
+                allowed=False,
+                code="INVALID_BACKLINK_ACTION_STATE",
+                reason=f"Action status '{ctx.backlink_action_status}' cannot be approved",
+            )
+
+        return cls._eval_backlink_content_safety(ctx)
+
+    @classmethod
+    def _eval_backlink_execute(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        if ctx.backlink_action_status not in {
+            BacklinkActionStatus.APPROVED.value,
+            BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+        }:
+            return PolicyDecision(
+                allowed=False,
+                code="BACKLINK_APPROVAL_REQUIRED",
+                reason=f"Action must be approved before execution (got '{ctx.backlink_action_status}')",
+            )
+
+        safety_decision = cls._eval_backlink_content_safety(ctx)
+        if not safety_decision.allowed:
+            return safety_decision
+
+        funnel_caps: dict[str, int] = {
+            BacklinkFunnel.BRAND_PROFILE.value: cfg.brand_profile_daily_limit,
+            BacklinkFunnel.DIRECTORY_LAUNCHPAD.value: cfg.directory_daily_limit,
+            BacklinkFunnel.CONTACT_FORM.value: cfg.contact_form_daily_limit,
+            BacklinkFunnel.GITHUB_AWESOME.value: cfg.github_pr_daily_limit,
+            BacklinkFunnel.LISTICLE_ROUNDUP.value: cfg.listicle_daily_limit,
+        }
+        funnel_cap = funnel_caps.get(ctx.backlink_funnel or "")
+        if (
+            not cfg.browser_use_unlimited
+            and funnel_cap is not None
+            and funnel_cap > 0
+            and ctx.backlink_funnel_used_today >= funnel_cap
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="FUNNEL_DAILY_CAP_REACHED",
+                reason=f"Funnel '{ctx.backlink_funnel}' reached daily limit ({funnel_cap})",
+            )
+
+        if (
+            not cfg.browser_use_unlimited
+            and cfg.browser_use_daily_limit > 0
+            and ctx.backlink_action_type
+            in {
+                BacklinkActionType.BROWSER_FORM.value,
+                BacklinkActionType.DIRECTORY_SUBMIT.value,
+                BacklinkActionType.PROFILE_CREATE.value,
+            }
+            and ctx.backlink_browser_used_today >= cfg.browser_use_daily_limit
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="BROWSER_USE_DAILY_CAP_REACHED",
+                reason=f"Daily browser-use limit ({cfg.browser_use_daily_limit}) reached",
+            )
+
+        return PolicyDecision(allowed=True, code="OK", reason="Backlink action execution allowed")

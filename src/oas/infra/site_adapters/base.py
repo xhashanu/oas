@@ -25,6 +25,8 @@ class SiteCatalogAdapter(Protocol):
         anchor_text: str | None,
         page_section: str | None,
         broken_url: str | None,
+        page_title: str | None = None,
+        context_text: str | None = None,
         limit: int = 3,
     ) -> list[CatalogMatch]:
         ...

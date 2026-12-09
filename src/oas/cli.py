@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import signal
 import sqlite3
+import time
+from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -20,7 +23,9 @@ from oas.observability import configure_logging, get_logger
 
 app = typer.Typer(name="oas", help="OAS v2.0 Execution Plane & Workspace Host CLI")
 db_app = typer.Typer(name="db", help="Database migrations, seeding, and key generation")
+hermes_app = typer.Typer(name="hermes", help="Configure and inspect ~/.hermes Hermes Agent setup")
 app.add_typer(db_app, name="db")
+app.add_typer(hermes_app, name="hermes")
 
 DEFAULT_SEED_QUERIES: list[tuple[str, str, int]] = [
     ('intitle:"resources" "unit conversion" site:.edu', "broken_link", 80),
@@ -95,6 +100,38 @@ def db_keygen() -> None:
     typer.echo(f"OAS_DASHBOARD_KEY=sk-oas-dash-{secrets.token_urlsafe(32)}")
     typer.echo(f"OAS_JWT_SECRET={secrets.token_urlsafe(48)}")
     typer.echo(f"OAS_VAULT_KEY={Fernet.generate_key().decode('ascii')}")
+
+
+@db_app.command("sync-catalog")
+def db_sync_catalog(
+    base_url: str | None = typer.Option(None, help="Target site base URL (defaults to OAS_SITE_BASE_URL)"),
+    output: Path | None = typer.Option(
+        None,
+        help="Destination JSON path (defaults to OAS_CATALOG_JSON_PATH or ./data/toolbox24_catalog.json)",
+    ),
+    include_currency: bool = typer.Option(
+        True,
+        "--include-currency/--no-currency",
+        help="Include generated currency converter pairs from ai-catalog.json",
+    ),
+) -> None:
+    """Scrape live site sitemaps, ai-catalog.json, and converter bundles into a local JSON catalog."""
+    from oas.infra.site_adapters.live_scraper import scrape_live_catalog, write_catalog_json
+
+    settings = get_settings()
+    target_base = base_url or settings.site_base_url
+    dest_path = output or settings.catalog_json_path or Path("data/toolbox24_catalog.json")
+
+    t0 = time.monotonic()
+    payload = asyncio.run(
+        scrape_live_catalog(target_base, include_currency_pairs=include_currency)
+    )
+    written_path = write_catalog_json(payload, dest_path)
+    elapsed = round(time.monotonic() - t0, 2)
+    stats = dict(payload.get("stats") or {})
+    stats["output_path"] = str(written_path)
+    stats["elapsed_seconds"] = elapsed
+    typer.echo(f"Synced live catalog: {json.dumps(stats)}")
 
 
 @db_app.command("migrate-v1")
@@ -223,11 +260,101 @@ def run_telegram() -> None:
     telegram_main()
 
 
+@hermes_app.command("sync")
+def hermes_sync(
+    hermes_dir: Path | None = typer.Option(None, help="Target Hermes dir (defaults to ~/.hermes)"),
+    mcp_url: str | None = typer.Option(None, help="Override OAS MCP HTTP URL"),
+) -> None:
+    """Configure ~/.hermes against http://127.0.0.1:8765/mcp using hermes/cron.yaml."""
+    from oas.runtime.hermes_sync import sync_hermes_home
+
+    settings = get_settings()
+    repo_root = Path(__file__).resolve().parents[2]
+    resolved_url = mcp_url or f"http://{settings.mcp_host}:{settings.mcp_port}/mcp"
+    res = sync_hermes_home(
+        repo_root=repo_root,
+        hermes_dir=hermes_dir,
+        mcp_url=resolved_url,
+    )
+    typer.echo(json.dumps(res, indent=2))
+
+
+@hermes_app.command("status")
+def hermes_status(
+    hermes_dir: Path | None = typer.Option(None, help="Target Hermes dir (defaults to ~/.hermes)"),
+) -> None:
+    """Inspect local ~/.hermes MCP and cron configuration status."""
+    from oas.runtime.hermes_sync import inspect_hermes_home
+
+    typer.echo(json.dumps(inspect_hermes_home(hermes_dir=hermes_dir), indent=2))
+
+
+@app.command("scheduler")
+def run_scheduler(
+    poll_interval: float = typer.Option(30.0, min=1.0, max=300.0, help="Leader poll interval (seconds)"),
+    ttl: int = typer.Option(45, min=10, max=300, help="Redis leader lease TTL (seconds)"),
+    cron_file: Path | None = typer.Option(None, help="Override path to hermes/cron.yaml"),
+    once: bool = typer.Option(False, help="Run a single scheduler tick and exit"),
+    at: str | None = typer.Option(None, help="Override UTC timestamp (ISO-8601) for --once testing"),
+    force_due: bool = typer.Option(False, help="Force-enqueue all fallback jobs regardless of cron clock"),
+    ignore_hermes: bool = typer.Option(False, help="Ignore active Hermes MCP heartbeat grace window"),
+) -> None:
+    """Run Redis-leader-elected fallback scheduler dispatching idempotent OAS jobs."""
+    from oas.container import build_container
+    from oas.runtime.scheduler import SchedulerRuntime
+
+    settings = get_settings()
+    configure_logging(settings.log_level, json_output=settings.env == "prod")
+    repo_root = Path(__file__).resolve().parents[2]
+    resolved_cron = cron_file or (repo_root / "hermes" / "cron.yaml")
+    parsed_at = datetime.fromisoformat(at) if at else None
+
+    async def _run() -> dict[str, object] | None:
+        container = build_container(settings)
+        runtime = SchedulerRuntime(
+            container,
+            cron_file=resolved_cron,
+            poll_interval_seconds=poll_interval,
+            ttl_seconds=ttl,
+            ignore_hermes=ignore_hermes,
+        )
+        try:
+            if once:
+                return await runtime.tick(
+                    now_utc=parsed_at,
+                    force_due=force_due,
+                    ignore_hermes=ignore_hermes,
+                )
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    try:
+                        loop.add_signal_handler(sig, stop_event.set)
+                    except NotImplementedError:
+                        pass
+            await runtime.start()
+            await stop_event.wait()
+            return None
+        finally:
+            await runtime.stop()
+            await container.close()
+
+    try:
+        out = asyncio.run(_run())
+        if out is not None:
+            typer.echo(json.dumps(out, indent=2, default=str))
+    except KeyboardInterrupt:
+        get_logger(__name__).info("scheduler_interrupted")
+
+
 @app.command("dev")
 def run_dev(
     host: str | None = typer.Option(None, help="Bind host"),
     port: int | None = typer.Option(None, help="Bind port"),
     worker_concurrency: int = typer.Option(2, min=1, max=8),
+    with_scheduler: bool = typer.Option(False, help="Also run embedded fallback scheduler"),
 ) -> None:
     """Run local single-process development mode (API + embedded worker)."""
     import uvicorn
@@ -241,8 +368,13 @@ def run_dev(
         host=host or settings.api_host,
         port=port or settings.api_port,
         worker_concurrency=worker_concurrency,
+        with_scheduler=with_scheduler,
     )
-    app_instance = create_app(embedded_worker=True, worker_concurrency=worker_concurrency)
+    app_instance = create_app(
+        embedded_worker=True,
+        worker_concurrency=worker_concurrency,
+        embedded_scheduler=with_scheduler,
+    )
     uvicorn.run(
         app_instance,
         host=host or settings.api_host,

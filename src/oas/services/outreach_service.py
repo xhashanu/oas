@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import random
 import secrets
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from email.utils import make_msgid
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -19,6 +20,7 @@ from oas.domain.enums import (
     AccountRole,
     AccountStatus,
     DraftStatus,
+    EmailVerificationStatus,
     ProspectStatus,
     SuppressionEntryType,
     SuppressionReason,
@@ -29,6 +31,7 @@ from oas.domain.errors import (
     ExternalRateLimitError,
     NotFoundError,
     PolicyDeniedError,
+    QuietHoursError,
     ValidationError,
     WorkspaceAuthError,
 )
@@ -37,7 +40,47 @@ from oas.domain.models import PolicyContext
 from oas.infra.gmail_client import WorkspaceApiClient
 from oas.observability import EMAILS_SENT_TOTAL, GUARDRAIL_DENIALS_TOTAL
 from oas.services.config_service import ConfigService
+from oas.services.domain_prospect_service import ensure_target_domain_in_uow
 from oas.services.draft_service import UNSUBSCRIBE_URL_PLACEHOLDER
+
+if TYPE_CHECKING:
+    from oas.services.email_verification_service import EmailVerificationService
+
+
+WARMUP_GRADUATION_RULES: dict[WarmupPhase, tuple[WarmupPhase, int, int, float]] = {
+    WarmupPhase.WEEK_1: (WarmupPhase.WEEK_2, 7, 25, 2.0),
+    WarmupPhase.WEEK_2: (WarmupPhase.WEEK_3_PLUS, 14, 100, 2.0),
+}
+
+
+def _parse_verif_status(raw: Any) -> EmailVerificationStatus:
+    try:
+        return EmailVerificationStatus(str(raw or "guess"))
+    except ValueError:
+        return EmailVerificationStatus.GUESS
+
+
+def _mx_family(mx_provider: str | None) -> str:
+    val = str(mx_provider or "").strip().lower()
+    if val in {"google_workspace", "microsoft_365", "zoho", "fastmail", "proofpoint_mimecast"}:
+        return val
+    return "other"
+
+
+def _next_quiet_hours_end_utc(
+    *,
+    tz_name: str,
+    end_hour: int,
+    jitter_seconds: int = 120,
+) -> datetime:
+    """Compute next occurrence of end_hour in tz_name, returned as naive UTC datetime."""
+    tz = ZoneInfo(tz_name)
+    now_local = datetime.now(UTC).astimezone(tz)
+    target_local = now_local.replace(hour=end_hour, minute=0, second=0, microsecond=0)
+    if target_local <= now_local:
+        target_local = target_local + timedelta(days=1)
+    target_local = target_local + timedelta(seconds=jitter_seconds)
+    return target_local.astimezone(UTC).replace(tzinfo=None)
 
 
 def _normalize_reply_subject(subject: str) -> str:
@@ -73,23 +116,30 @@ class OutreachService:
         uow_factory: UoWFactory,
         config_service: ConfigService,
         gmail_client: WorkspaceApiClient,
+        email_verifier: EmailVerificationService | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
         self._config_service = config_service
         self._gmail = gmail_client
+        self._email_verifier = email_verifier
 
     async def enqueue_approved_sends(
         self,
         *,
-        account_label: str,
+        account_label: str = "auto",
         limit: int = 5,
         actor_id: str,
         actor_scope: str,
         correlation_id: str,
         idempotency_prefix: str | None = None,
     ) -> dict[str, Any]:
-        """Transition approved drafts -> queued_send and stagger send_email jobs (90-180s)."""
+        """Transition approved drafts -> queued_send and stagger send_email jobs (90-180s).
+
+        When ``account_label == "auto"``, rotates across all active outreach/both accounts
+        by MX-provider affinity, lowest 7d bounce rate, and remaining 24h capacity, while
+        pinning step > 1 follow-up drafts to Step 1's mailbox.
+        """
         cfg = await self._config_service.get_runtime_config()
         if cfg.outbound_paused:
             raise PolicyDeniedError(
@@ -99,66 +149,164 @@ class OutreachService:
         now = utcnow()
         since_24h = now - timedelta(hours=24)
         since_7d = now - timedelta(days=7)
+        clean_label = account_label.strip()
+        is_auto = clean_label.lower() == "auto"
 
         async with self._uow_factory() as uow:
-            acct = await uow.workspaces.get_by_label(account_label.strip())
-            if acct is None:
-                raise NotFoundError(f"Workspace account '{account_label}' not found")
-            if acct.account_role == AccountRole.WORKSPACE_OPS.value:
-                raise PolicyDeniedError(
-                    "ACCOUNT_ROLE_FORBIDDEN",
-                    f"Workspace account '{account_label}' has role 'workspace_ops' and cannot send outreach",
-                )
-            if acct.status != AccountStatus.ACTIVE.value:
-                raise PolicyDeniedError(
-                    "WORKSPACE_ACCOUNT_INACTIVE",
-                    f"Workspace account '{account_label}' status is '{acct.status}'",
-                )
-
-            sent_24h = await uow.outreach.count_sent_since(
-                workspace_account_id=acct.id, since=since_24h
-            )
-            bounced_7d, total_7d = await uow.outreach.bounce_stats_since(acct.id, since_7d)
-            bounce_pct = (bounced_7d / total_7d * 100.0) if total_7d > 0 else 0.0
-            if bounce_pct >= cfg.bounce_rate_breaker_pct:
-                await uow.config.set_keys(
-                    {
-                        "outbound_paused": True,
-                        "pause_reason": f"Auto-paused: 7d bounce rate {bounce_pct:.2f}% >= {cfg.bounce_rate_breaker_pct:.2f}%",
-                    },
-                    actor_id="system:circuit_breaker",
-                )
-                raise PolicyDeniedError(
-                    "BOUNCE_CIRCUIT_BREAKER",
-                    f"Bounce rate {bounce_pct:.2f}% tripped breaker",
-                )
-
-            hard_ceiling = 500 if acct.is_trial_account else 2000
-            effective_cap = min(acct.daily_cap, hard_ceiling)
-            remaining = max(0, effective_cap - sent_24h)
-            batch_limit = min(limit, remaining)
-            if batch_limit <= 0:
-                return {"enqueued": 0, "job_ids": [], "reason": "Rolling 24h cap reached"}
-
-            candidates = await uow.drafts.list_approved_for_domain(acct.domain, limit=batch_limit)
-            if len(candidates) < batch_limit and acct.domain != self._settings.site_domain:
-                site_domain_owner = any(
-                    a.domain == self._settings.site_domain
-                    and a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
-                    for a in await uow.workspaces.list_active_syncable()
-                )
-                if not site_domain_owner:
-                    extra = await uow.drafts.list_approved_for_domain(
-                        self._settings.site_domain, limit=batch_limit - len(candidates)
+            pool_accounts: list[dict[str, Any]] = []
+            if not is_auto:
+                acct = await uow.workspaces.get_by_label(clean_label)
+                if acct is None:
+                    raise NotFoundError(f"Workspace account '{clean_label}' not found")
+                if acct.account_role == AccountRole.WORKSPACE_OPS.value:
+                    raise PolicyDeniedError(
+                        "ACCOUNT_ROLE_FORBIDDEN",
+                        f"Workspace account '{clean_label}' has role 'workspace_ops' and cannot send outreach",
                     )
-                    candidates.extend(extra)
-            latest_sched = await uow.jobs.get_latest_scheduled_at("send_email")
-            cursor_time = max(now, latest_sched) if latest_sched else now
+                if acct.status != AccountStatus.ACTIVE.value:
+                    raise PolicyDeniedError(
+                        "WORKSPACE_ACCOUNT_INACTIVE",
+                        f"Workspace account '{clean_label}' status is '{acct.status}'",
+                    )
+                raw_accounts = [acct]
+            else:
+                raw_accounts = [
+                    a
+                    for a in await uow.workspaces.list_active_syncable()
+                    if a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+                ]
+                if not raw_accounts:
+                    raise NotFoundError("No active outreach workspace accounts found")
 
+            tripped_reasons: list[str] = []
+            for acct in raw_accounts:
+                sent_24h = await uow.outreach.count_sent_since(
+                    workspace_account_id=acct.id, since=since_24h
+                )
+                bounced_7d, total_7d = await uow.outreach.bounce_stats_since(acct.id, since_7d)
+                bounce_pct = (bounced_7d / total_7d * 100.0) if total_7d > 0 else 0.0
+                if bounce_pct >= cfg.bounce_rate_breaker_pct:
+                    reason = (
+                        f"Auto-paused: 7d bounce rate {bounce_pct:.2f}% >= "
+                        f"{cfg.bounce_rate_breaker_pct:.2f}% on '{acct.label}'"
+                    )
+                    tripped_reasons.append(reason)
+                    if not is_auto:
+                        await uow.config.set_keys(
+                            {"outbound_paused": True, "pause_reason": reason},
+                            actor_id="system:circuit_breaker",
+                        )
+                        raise PolicyDeniedError(
+                            "BOUNCE_CIRCUIT_BREAKER",
+                            f"Bounce rate {bounce_pct:.2f}% tripped breaker",
+                        )
+                    await uow.workspaces.update_fields(acct.id, status=AccountStatus.PAUSED.value)
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "critical",
+                            "title": f"Account '{acct.label}' Paused by Bounce Breaker",
+                            "details": reason,
+                        },
+                    )
+                    continue
+
+                hard_ceiling = 500 if acct.is_trial_account else 2000
+                effective_cap = min(acct.daily_cap, hard_ceiling)
+                remaining = max(0, effective_cap - sent_24h)
+                acct_intel = await uow.domain_intel.get_by_domain(acct.domain)
+                sender_mx = (
+                    str(acct_intel["mx_provider"])
+                    if acct_intel and acct_intel.get("mx_provider")
+                    else "google_workspace"
+                )
+                pool_accounts.append(
+                    {
+                        "acct": acct,
+                        "effective_cap": effective_cap,
+                        "remaining": remaining,
+                        "bounce_pct": bounce_pct,
+                        "sender_mx": sender_mx,
+                    }
+                )
+
+            if is_auto and not pool_accounts:
+                if tripped_reasons:
+                    await uow.config.set_keys(
+                        {"outbound_paused": True, "pause_reason": tripped_reasons[0]},
+                        actor_id="system:circuit_breaker",
+                    )
+                    raise PolicyDeniedError("BOUNCE_CIRCUIT_BREAKER", tripped_reasons[0])
+                return {
+                    "enqueued": 0,
+                    "job_ids": [],
+                    "draft_ids": [],
+                    "skipped_unverified": 0,
+                    "mode": "auto",
+                    "account_assignments": {},
+                    "reason": "No healthy active outreach accounts available",
+                }
+
+            total_remaining = sum(int(entry["remaining"]) for entry in pool_accounts)
+            batch_limit = min(limit, total_remaining)
+            if batch_limit <= 0:
+                return {
+                    "enqueued": 0,
+                    "job_ids": [],
+                    "draft_ids": [],
+                    "skipped_unverified": 0,
+                    "mode": "auto" if is_auto else "single",
+                    "account_assignments": {},
+                    "reason": "Rolling 24h cap reached",
+                }
+
+            if not is_auto:
+                primary = pool_accounts[0]["acct"]
+                candidates = await uow.drafts.list_approved_for_domain(
+                    primary.domain, limit=batch_limit
+                )
+                if len(candidates) < batch_limit and primary.domain != self._settings.site_domain:
+                    site_domain_owner = any(
+                        a.domain == self._settings.site_domain
+                        and a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+                        for a in await uow.workspaces.list_active_syncable()
+                    )
+                    if not site_domain_owner:
+                        extra = await uow.drafts.list_approved_for_domain(
+                            self._settings.site_domain, limit=batch_limit - len(candidates)
+                        )
+                        candidates.extend(extra)
+            else:
+                eligible_domains = list(
+                    dict.fromkeys(
+                        [entry["acct"].domain for entry in pool_accounts]
+                        + [self._settings.site_domain]
+                    )
+                )
+                # Over-fetch slightly so pinned/unverified skips don't starve batch_limit
+                candidates = await uow.drafts.list_approved_for_domains(
+                    eligible_domains, limit=min(batch_limit * 3, 200)
+                )
+
+            latest_by_acct = await uow.jobs.get_latest_scheduled_at_by_account("send_email")
+            cursor_by_acct: dict[int, datetime] = {}
+            had_existing_by_acct: dict[int, bool] = {}
+            for entry in pool_accounts:
+                aid = int(entry["acct"].id)
+                existing_ts = latest_by_acct.get(aid)
+                cursor_by_acct[aid] = max(now, existing_ts) if existing_ts else now
+                had_existing_by_acct[aid] = existing_ts is not None
+
+            pool_by_id = {int(entry["acct"].id): entry for entry in pool_accounts}
+            account_assignments: dict[str, int] = {}
             job_ids: list[int] = []
             draft_ids: list[int] = []
-            for idx, draft in enumerate(candidates):
-                # Re-verify suppression before queuing
+            skipped_unverified = 0
+
+            for draft in candidates:
+                if len(job_ids) >= batch_limit:
+                    break
+                # Re-verify suppression and verification gate before queuing
                 prospect = await uow.prospects.get_by_id(int(draft["prospect_id"]))
                 if prospect is None or not prospect.get("contact_email"):
                     continue
@@ -168,17 +316,92 @@ class OutreachService:
                 if sup:
                     continue
 
+                verif_status = _parse_verif_status(prospect.get("email_verification_status"))
+                verif_gate = GuardrailPolicyEngine._eval_email_verification(
+                    PolicyContext(
+                        email_verification_status=verif_status,
+                        contact_source=str(prospect.get("contact_source") or "unknown"),
+                        contact_confidence=float(prospect.get("contact_confidence") or 0.0),
+                        email_mx_provider=prospect.get("email_mx_provider"),
+                        email_is_catch_all=prospect.get("email_is_catch_all"),
+                        deliverability_score=float(prospect.get("deliverability_score") or 0.0),
+                    ),
+                    cfg,
+                )
+                if not verif_gate.allowed:
+                    skipped_unverified += 1
+                    continue
+
+                selected_entry: dict[str, Any] | None = None
+                if int(draft["step_number"]) > 1:
+                    step1_row = await uow.outreach.get_step1_thread(int(draft["prospect_id"]))
+                    if step1_row and step1_row.get("workspace_account_id") is not None:
+                        pinned_id = int(step1_row["workspace_account_id"])
+                        pinned_entry = pool_by_id.get(pinned_id)
+                        if pinned_entry is None or int(pinned_entry["remaining"]) <= 0:
+                            # Never split a Gmail thread across different mailboxes
+                            continue
+                        selected_entry = pinned_entry
+
+                if selected_entry is None:
+                    avail = [e for e in pool_accounts if int(e["remaining"]) > 0]
+                    if not avail:
+                        break
+                    rec_mx = prospect.get("email_mx_provider")
+                    if not rec_mx:
+                        rec_intel = await uow.domain_intel.get_by_domain(str(prospect["domain"]))
+                        rec_mx = rec_intel.get("mx_provider") if rec_intel else None
+                    rec_family = _mx_family(str(rec_mx) if rec_mx else None)
+
+                    target_domain = str(draft["sender_domain"])
+
+                    def _score_account(
+                        entry: dict[str, Any],
+                        *,
+                        target_family: str = rec_family,
+                        expected_domain: str = target_domain,
+                    ) -> tuple[int, int, float, float, int]:
+                        acct_obj = entry["acct"]
+                        mx_match = (
+                            1
+                            if target_family != "other"
+                            and _mx_family(entry["sender_mx"]) == target_family
+                            else 0
+                        )
+                        dom_match = 1 if acct_obj.domain == expected_domain else 0
+                        headroom_ratio = int(entry["remaining"]) / max(
+                            1, int(entry["effective_cap"])
+                        )
+                        return (
+                            mx_match,
+                            dom_match,
+                            -float(entry["bounce_pct"]),
+                            headroom_ratio,
+                            -int(acct_obj.id),
+                        )
+
+                    selected_entry = max(avail, key=_score_account)
+
+                selected_acct = selected_entry["acct"]
+                selected_id = int(selected_acct.id)
+
                 transitioned = await uow.drafts.transition_status(
                     int(draft["id"]),
                     expected_status=DraftStatus.APPROVED.value,
                     new_status=DraftStatus.QUEUED_SEND.value,
+                    workspace_account_id=selected_id,
+                    sender_domain=selected_acct.domain,
                 )
                 if transitioned is None:
                     continue
 
-                if idx > 0 or latest_sched is not None:
+                selected_entry["remaining"] = int(selected_entry["remaining"]) - 1
+                acct_count = account_assignments.get(selected_acct.label, 0)
+                if acct_count > 0 or had_existing_by_acct[selected_id]:
                     jitter = random.randint(cfg.min_send_gap_seconds, cfg.max_send_gap_seconds)
-                    cursor_time = cursor_time + timedelta(seconds=jitter)
+                    cursor_by_acct[selected_id] = cursor_by_acct[selected_id] + timedelta(
+                        seconds=jitter
+                    )
 
                 idem_key = (
                     f"{idempotency_prefix}:draft:{draft['id']}"
@@ -188,27 +411,43 @@ class OutreachService:
                 job, _created = await uow.jobs.enqueue(
                     job_type="send_email",
                     payload_json=json.dumps(
-                        {"draft_id": draft["id"], "account_id": acct.id}
+                        {"draft_id": draft["id"], "account_id": selected_id}
                     ),
                     priority=70,
-                    scheduled_at=cursor_time,
+                    scheduled_at=cursor_by_acct[selected_id],
                     max_attempts=3,
                     idempotency_key=idem_key,
                 )
                 job_ids.append(int(job["id"]))
                 draft_ids.append(int(draft["id"]))
+                account_assignments[selected_acct.label] = acct_count + 1
 
+            audit_entity_id = (
+                int(pool_accounts[0]["acct"].id) if not is_auto else "auto"
+            )
             await uow.audit.record(
                 correlation_id=correlation_id,
                 actor_id=actor_id,
                 actor_scope=actor_scope,
                 action="outreach.batch_queued",
                 entity_type="workspace_account",
-                entity_id=acct.id,
-                after={"job_ids": job_ids, "draft_ids": draft_ids},
+                entity_id=audit_entity_id,
+                after={
+                    "mode": "auto" if is_auto else "single",
+                    "job_ids": job_ids,
+                    "draft_ids": draft_ids,
+                    "account_assignments": account_assignments,
+                },
             )
 
-        return {"enqueued": len(job_ids), "job_ids": job_ids, "draft_ids": draft_ids}
+        return {
+            "enqueued": len(job_ids),
+            "job_ids": job_ids,
+            "draft_ids": draft_ids,
+            "skipped_unverified": skipped_unverified,
+            "mode": "auto" if is_auto else "single",
+            "account_assignments": account_assignments,
+        }
 
     async def execute_send_job(
         self,
@@ -230,6 +469,42 @@ class OutreachService:
             DraftStatus.APPROVED.value if direct_send else DraftStatus.QUEUED_SEND.value
         )
 
+        # --- Phase 0: Pre-send 30-day stale re-verification outside claim TX ---
+        if cfg.require_verified_to_send and self._email_verifier is not None:
+            async with self._uow_factory() as uow:
+                pre_draft = await uow.drafts.get_by_id(draft_id)
+                pre_prospect = (
+                    await uow.prospects.get_by_id(int(pre_draft["prospect_id"]))
+                    if pre_draft is not None
+                    else None
+                )
+            if pre_draft is not None and pre_prospect is not None and pre_prospect.get("contact_email"):
+                pre_status = _parse_verif_status(pre_prospect.get("email_verification_status"))
+                verified_at = pre_prospect.get("email_verified_at")
+                stale_cutoff = now - timedelta(days=self._settings.verify_cache_ttl_days)
+                is_stale = (
+                    pre_status == EmailVerificationStatus.VERIFIED
+                    and (verified_at is None or verified_at < stale_cutoff)
+                )
+                if is_stale:
+                    refreshed = await self._email_verifier.verify_prospect(
+                        int(pre_prospect["id"]),
+                        force=True,
+                        actor_id=actor_id,
+                        actor_scope="worker:reverify",
+                        correlation_id=correlation_id,
+                    )
+                    new_verif = _parse_verif_status(
+                        refreshed["prospect"].get("email_verification_status")
+                    )
+                    if new_verif == EmailVerificationStatus.INVALID:
+                        return {
+                            "skipped": True,
+                            "reason": "invalid_after_reverification",
+                            "draft_id": draft_id,
+                            "prospect_id": int(pre_prospect["id"]),
+                        }
+
         # --- Phase 1: Atomic DB Reservation + Guardrail Check ---
         async with self._uow_factory() as uow:
             draft = await uow.drafts.get_by_id(draft_id)
@@ -240,8 +515,16 @@ class OutreachService:
                 raise ConflictError(f"Draft #{draft_id} prospect missing contact_email")
 
             acct = None
+            assigned_acct_id = draft.get("workspace_account_id")
             if account_id is not None:
+                if assigned_acct_id is not None and int(assigned_acct_id) != int(account_id):
+                    raise ConflictError(
+                        f"Draft #{draft_id} assigned to workspace account #{assigned_acct_id}, "
+                        f"cannot dispatch via #{account_id}"
+                    )
                 acct = await uow.workspaces.get_by_id(account_id)
+            elif assigned_acct_id is not None:
+                acct = await uow.workspaces.get_by_id(int(assigned_acct_id))
             else:
                 outreach_candidates = [
                     cand
@@ -282,6 +565,9 @@ class OutreachService:
             bounced_7d, total_7d = await uow.outreach.bounce_stats_since(acct.id, since_7d)
             bounce_pct = (bounced_7d / total_7d * 100.0) if total_7d > 0 else 0.0
 
+            now_local_hour = datetime.now(UTC).astimezone(ZoneInfo(self._settings.goal_timezone)).hour
+            verif_status = _parse_verif_status(prospect.get("email_verification_status"))
+
             decision = GuardrailPolicyEngine.evaluate(
                 "outreach.send",
                 PolicyContext(
@@ -294,6 +580,14 @@ class OutreachService:
                     draft_approved_by=draft.get("approved_by"),
                     direct_send=direct_send,
                     override_warmup=override_warmup,
+                    email_verification_status=verif_status,
+                    email_verified_at=prospect.get("email_verified_at"),
+                    contact_source=str(prospect.get("contact_source") or "unknown"),
+                    contact_confidence=float(prospect.get("contact_confidence") or 0.0),
+                    email_mx_provider=prospect.get("email_mx_provider"),
+                    email_is_catch_all=prospect.get("email_is_catch_all"),
+                    deliverability_score=float(prospect.get("deliverability_score") or 0.0),
+                    now_local_hour=now_local_hour,
                     account_role=AccountRole(acct.account_role),
                     account_status=AccountStatus(acct.status),
                     account_daily_cap=acct.daily_cap,
@@ -304,6 +598,14 @@ class OutreachService:
                 cfg,
             )
             if not decision.allowed:
+                if decision.code == "QUIET_HOURS_ACTIVE":
+                    jitter = random.randint(60, 300)
+                    next_utc = _next_quiet_hours_end_utc(
+                        tz_name=self._settings.goal_timezone,
+                        end_hour=cfg.quiet_hours_end_hour,
+                        jitter_seconds=jitter,
+                    )
+                    raise QuietHoursError(decision.reason, next_eligible_at=next_utc)
                 GUARDRAIL_DENIALS_TOTAL.labels(action="outreach.send", code=decision.code).inc()
                 if decision.trip_circuit_breaker:
                     await uow.config.set_keys(
@@ -346,11 +648,14 @@ class OutreachService:
             in_reply_to = str(step1_row["message_id"]) if step1_row else None
             gmail_thread_id = str(step1_row["gmail_thread_id"]) if step1_row and step1_row.get("gmail_thread_id") else None
 
+            td = await ensure_target_domain_in_uow(uow, recipient_domain)
             reserved = await uow.outreach.reserve_send(
+                target_domain_id=int(td["id"]) if td else None,
                 draft_id=draft_id,
                 prospect_id=int(draft["prospect_id"]),
                 workspace_account_id=acct.id,
                 step_number=int(draft["step_number"]),
+                template_variant=str(draft.get("template_variant") or "default"),
                 sender_domain=acct.domain,
                 from_email=acct.email_address,
                 to_email=to_email,
@@ -461,56 +766,154 @@ class OutreachService:
                 "ws.broadcast",
                 {"type": "outreach.sent", "payload": final_email},
             )
+            await uow.api_cache.delete_by_prefix(f"gmail_list:{acct_id_val}:")
             EMAILS_SENT_TOTAL.labels(sender_domain=acct.domain, status="sent").inc()
         return dict(final_email or {})
 
     async def evaluate_warmup_graduation(self, account_id: int) -> dict[str, Any]:
-        """Evaluate rolling 7d bounce (< 2.0%) and >= 7 active days for warmup advancement."""
-        since_7d = utcnow() - timedelta(days=7)
+        """Evaluate phase-scoped active days, delivered volume, and 7d bounce (< 2.0%) for advancement."""
+        cfg = await self._config_service.get_runtime_config()
+        now = utcnow()
+        since_7d = now - timedelta(days=7)
+
         async with self._uow_factory() as uow:
             acct = await uow.workspaces.get_by_id(account_id)
             if acct is None:
                 raise NotFoundError(f"Workspace account #{account_id} not found")
-            active_days = await uow.outreach.count_active_sending_days(account_id)
+
+            phase_since = acct.phase_started_at or acct.created_at
+            active_days = await uow.outreach.count_active_sending_days(
+                account_id, since=phase_since
+            )
+            delivered_in_phase = await uow.outreach.count_delivered_since(account_id, phase_since)
             bounced, total = await uow.outreach.bounce_stats_since(account_id, since_7d)
             bounce_pct = (bounced / total * 100.0) if total > 0 else 0.0
-
             current_phase = WarmupPhase(acct.warmup_phase)
-            next_phase: WarmupPhase | None = None
-            if current_phase == WarmupPhase.WEEK_1 and active_days >= 7 and bounce_pct < 2.0:
-                next_phase = WarmupPhase.WEEK_2
-            elif current_phase == WarmupPhase.WEEK_2 and active_days >= 14 and bounce_pct < 2.0:
-                next_phase = WarmupPhase.WEEK_3_PLUS
 
-            if next_phase is not None:
-                new_cap = WARMUP_CAPS[next_phase]
-                await uow.workspaces.update_fields(
-                    account_id, warmup_phase=next_phase.value, daily_cap=new_cap
-                )
-                await uow.audit.record(
-                    correlation_id="warmup-eval",
-                    actor_id="system:warmup",
-                    actor_scope="system",
-                    action="warmup.graduated",
-                    entity_type="workspace_account",
-                    entity_id=account_id,
-                    before={"phase": current_phase.value, "cap": acct.daily_cap},
-                    after={"phase": next_phase.value, "cap": new_cap},
-                )
+            if cfg.outbound_paused:
                 return {
-                    "graduated": True,
-                    "phase": next_phase.value,
-                    "daily_cap": new_cap,
+                    "graduated": False,
+                    "skipped": True,
+                    "reason": "outbound_paused",
+                    "account_id": account_id,
+                    "label": acct.label,
+                    "phase": current_phase.value,
+                    "daily_cap": acct.daily_cap,
                     "active_days": active_days,
+                    "delivered_in_phase": delivered_in_phase,
                     "bounce_rate_7d_pct": round(bounce_pct, 2),
                 }
 
+            if acct.status != AccountStatus.ACTIVE.value:
+                return {
+                    "graduated": False,
+                    "skipped": True,
+                    "reason": f"account_status:{acct.status}",
+                    "account_id": account_id,
+                    "label": acct.label,
+                    "phase": current_phase.value,
+                    "daily_cap": acct.daily_cap,
+                    "active_days": active_days,
+                    "delivered_in_phase": delivered_in_phase,
+                    "bounce_rate_7d_pct": round(bounce_pct, 2),
+                }
+
+            rule = WARMUP_GRADUATION_RULES.get(current_phase)
+            if rule is not None:
+                next_phase, min_days, min_delivered, max_bounce_pct = rule
+                if (
+                    active_days >= min_days
+                    and delivered_in_phase >= min_delivered
+                    and bounce_pct < max_bounce_pct
+                ):
+                    new_cap = WARMUP_CAPS[next_phase]
+                    await uow.workspaces.update_fields(
+                        account_id,
+                        warmup_phase=next_phase.value,
+                        daily_cap=new_cap,
+                        phase_started_at=now,
+                    )
+                    await uow.audit.record(
+                        correlation_id="warmup-eval",
+                        actor_id="system:warmup",
+                        actor_scope="system",
+                        action="warmup.graduated",
+                        entity_type="workspace_account",
+                        entity_id=account_id,
+                        before={"phase": current_phase.value, "cap": acct.daily_cap},
+                        after={"phase": next_phase.value, "cap": new_cap},
+                    )
+                    await uow.outbox.emit(
+                        "ws.broadcast",
+                        {
+                            "type": "workspace.updated",
+                            "payload": {
+                                "id": account_id,
+                                "label": acct.label,
+                                "email_address": acct.email_address,
+                                "previous_phase": current_phase.value,
+                                "warmup_phase": next_phase.value,
+                                "daily_cap": new_cap,
+                                "phase_started_at": now.isoformat(),
+                                "warmup_graduated": True,
+                            },
+                        },
+                    )
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "info",
+                            "title": f"Warmup Graduated: {acct.label}",
+                            "details": (
+                                f"{acct.email_address}: {current_phase.value} -> {next_phase.value} "
+                                f"(daily cap {acct.daily_cap} -> {new_cap}; {active_days} active days, "
+                                f"{delivered_in_phase} delivered, {round(bounce_pct, 2)}% 7d bounce)"
+                            ),
+                        },
+                    )
+                    return {
+                        "graduated": True,
+                        "account_id": account_id,
+                        "label": acct.label,
+                        "previous_phase": current_phase.value,
+                        "phase": next_phase.value,
+                        "daily_cap": new_cap,
+                        "active_days": active_days,
+                        "delivered_in_phase": delivered_in_phase,
+                        "bounce_rate_7d_pct": round(bounce_pct, 2),
+                    }
+
         return {
             "graduated": False,
+            "account_id": account_id,
+            "label": acct.label,
             "phase": current_phase.value,
             "daily_cap": acct.daily_cap,
             "active_days": active_days,
+            "delivered_in_phase": delivered_in_phase,
             "bounce_rate_7d_pct": round(bounce_pct, 2),
+        }
+
+    async def evaluate_warmup_all(self, *, account_label: str | None = None) -> dict[str, Any]:
+        """Evaluate warmup graduation across all active outreach/both Workspace accounts."""
+        async with self._uow_factory() as uow:
+            accounts = await uow.workspaces.list_all()
+
+        eligible = [
+            acct
+            for acct in accounts
+            if acct.status == AccountStatus.ACTIVE.value
+            and acct.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+            and (not account_label or acct.label == account_label.strip())
+        ]
+        results: list[dict[str, Any]] = []
+        for acct in eligible:
+            results.append(await self.evaluate_warmup_graduation(acct.id))
+
+        return {
+            "evaluated": len(results),
+            "graduated_count": sum(1 for r in results if r.get("graduated")),
+            "accounts": results,
         }
 
     async def send_manual_email(
@@ -604,6 +1007,31 @@ class OutreachService:
 
         if clean_thread:
             await self._gmail.gmail_verify_thread_exists(account_id, clean_thread)
+        elif cfg.require_verified_to_send and self._email_verifier is not None:
+            # Cold manual sends enforce email verification; inbound thread replies are exempt
+            verif_res = await self._email_verifier.verify_email(
+                clean_to, contact_source="manual", contact_confidence=1.0
+            )
+            verif_gate = GuardrailPolicyEngine._eval_email_verification(
+                PolicyContext(
+                    email_verification_status=verif_res.status,
+                    contact_source="manual",
+                    contact_confidence=1.0,
+                    email_mx_provider=verif_res.mx_provider,
+                    email_is_catch_all=verif_res.is_catch_all,
+                    deliverability_score=verif_res.deliverability_score,
+                ),
+                cfg,
+            )
+            if not verif_gate.allowed:
+                GUARDRAIL_DENIALS_TOTAL.labels(
+                    action="manual.send", code="EMAIL_NOT_VERIFIED"
+                ).inc()
+                raise PolicyDeniedError(
+                    "EMAIL_NOT_VERIFIED",
+                    verif_gate.reason,
+                    status_code=403,
+                )
 
         # --- Phase 1: Guardrail Evaluation & DB Reservation ---
         async with self._uow_factory() as uow:
@@ -668,7 +1096,9 @@ class OutreachService:
             unsub_token = secrets.token_urlsafe(24) if include_unsubscribe else None
             send_source = "reply" if clean_thread else "manual"
 
+            td = await ensure_target_domain_in_uow(uow, recipient_domain)
             reserved = await uow.outreach.reserve_manual_send(
+                target_domain_id=int(td["id"]) if td else None,
                 workspace_account_id=acct.id,
                 prospect_id=linked_prospect_id,
                 send_source=send_source,
@@ -752,6 +1182,7 @@ class OutreachService:
                 "ws.broadcast",
                 {"type": "manual_email.sent", "payload": final_email},
             )
+            await uow.api_cache.delete_by_prefix(f"gmail_list:{account_id}:")
             EMAILS_SENT_TOTAL.labels(sender_domain=acct_domain, status="sent").inc()
 
         return dict(final_email or {})

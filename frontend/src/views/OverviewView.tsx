@@ -1,200 +1,493 @@
-import { useEffect, useState } from "react";
-import { PauseCircle, PlayCircle, ArrowRight } from "lucide-react";
-import { api, OverviewResponse } from "../api/client";
-import { Card, StatusBadge } from "../components/ui";
+import { useCallback, useEffect, useState } from "react";
+import { ArrowRight, RefreshCw } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Icon } from "@astryxdesign/core/Icon";
+import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
+import { Link } from "@astryxdesign/core/Link";
+import { ListItem } from "@astryxdesign/core/List";
+import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { Text } from "@astryxdesign/core/Text";
+import {
+  api,
+  GrowthGoal,
+  OverviewResponse,
+  VerifierStatusResponse,
+} from "../api/client";
+import { LoadingState, StatusIndicator } from "../components/ui";
 
 export function OverviewView({
   overview,
+  verifierStatus,
   onNavigate,
   onRefresh,
   onNotify,
 }: {
   overview: OverviewResponse | null;
+  verifierStatus?: VerifierStatusResponse | null;
   onNavigate: (tab: string) => void;
   onRefresh: () => void;
-  onNotify: (msg: string, kind?: "info" | "error") => void;
+  onNotify?: (msg: string, kind?: "info" | "error") => void;
 }) {
-  const [reportMd, setReportMd] = useState<string | null>(null);
-  const [loadingReport, setLoadingReport] = useState(false);
+  const [dailyGoals, setDailyGoals] = useState<GrowthGoal[]>([]);
+  const [loadingGoals, setLoadingGoals] = useState(true);
+
+  const loadGoals = useCallback(async () => {
+    setLoadingGoals(true);
+    try {
+      const res = await api.listGoals({ cadence: "daily", status: "active", limit: 6 });
+      setDailyGoals(res.goals ?? []);
+    } catch {
+      // Non-fatal on briefing load
+    } finally {
+      setLoadingGoals(false);
+    }
+  }, []);
 
   useEffect(() => {
-    setReportMd(null);
-  }, [overview]);
+    void loadGoals();
+  }, [loadGoals]);
 
   if (!overview) {
-    return <div className="text-sm text-slate-500">Loading overview...</div>;
+    return <LoadingState text="Loading daily growth briefing..." />;
   }
 
   const { current, pending_actions, controls, components, workspaces } = overview;
+  const funnelTotals = overview.backlink_funnels?.totals;
+  const domainSummary = overview.domain_summary;
+  const vaultSummary = overview.vault_summary;
+  const unverifiedProfiles =
+    pending_actions.unverified_profiles ?? vaultSummary?.unverified ?? 0;
+  const totalLiveBacklinks = (funnelTotals?.verified_live ?? 0) + (current.links_won ?? 0);
+  const bouncePct = Number((current.bounce_rate * 100).toFixed(1));
 
-  const togglePause = async () => {
-    try {
-      if (controls.outbound_paused) {
-        await api.resumeOutbound();
-        onNotify("Outbound sending resumed");
-      } else {
-        await api.pauseOutbound("Paused from Overview dashboard");
-        onNotify("Outbound sending paused");
-      }
-      onRefresh();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Toggle failed", "error");
-    }
-  };
+  const funnelChartData = [
+    { stage: "Drafts", count: current.drafts_created },
+    { stage: "Sent", count: current.emails_sent },
+    { stage: "Replies", count: current.replies_received },
+    { stage: "Email Wins", count: current.links_won },
+    { stage: "Submitted", count: funnelTotals?.submitted ?? 0 },
+    { stage: "Live Verified", count: funnelTotals?.verified_live ?? 0 },
+  ];
 
-  const loadWeekly = async () => {
-    setLoadingReport(true);
-    try {
-      const res = await api.getWeeklyReport();
-      setReportMd(res.markdown);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Report failed", "error");
-    } finally {
-      setLoadingReport(false);
-    }
-  };
+  const kpis: Array<{
+    label: string;
+    value: string | number;
+    hint: string;
+    color?: "primary" | "secondary" | "accent";
+    target?: string;
+  }> = [
+    {
+      label: "Live Backlinks",
+      value: totalLiveBacklinks,
+      hint: `${funnelTotals?.verified_live ?? 0} funnel · ${current.links_won} outreach`,
+      color: "primary",
+      target: "backlinks",
+    },
+    {
+      label: "Target Domains",
+      value: domainSummary?.total_domains ?? 0,
+      hint: `${domainSummary?.domains_with_live_links ?? 0} with live links`,
+      target: "domains",
+    },
+    {
+      label: "Saved Profiles",
+      value: vaultSummary?.total ?? 0,
+      hint: `${vaultSummary?.live_verified ?? 0} live · ${unverifiedProfiles} unverified`,
+      target: "vault",
+    },
+    {
+      label: "Needs Handoff",
+      value: pending_actions.backlink_needs_human ?? 0,
+      hint: "CAPTCHA / human sign-off",
+      color: (pending_actions.backlink_needs_human ?? 0) > 0 ? "accent" : "primary",
+      target: "backlinks?preset=needs_human",
+    },
+    {
+      label: "Pending Review",
+      value:
+        (pending_actions.drafts_awaiting_approval ?? 0) +
+        (pending_actions.backlink_pending_approval ?? 0),
+      hint: `${pending_actions.drafts_awaiting_approval} drafts · ${pending_actions.backlink_pending_approval ?? 0} actions`,
+      target: "backlinks?preset=pending_approval",
+    },
+    {
+      label: "7d Bounce Rate",
+      value: `${bouncePct}%`,
+      hint: `${current.emails_sent} sent · ${current.replies_received} replies`,
+      color: bouncePct >= 5 ? "accent" : "primary",
+      target: "settings?tile=deliverability",
+    },
+  ];
+
+  const attentionItems = [
+    {
+      label: "CAPTCHA / Human Handoffs",
+      desc: "Funnel runs paused waiting for interactive browser or credential sign-off",
+      count: pending_actions.backlink_needs_human ?? 0,
+      variant: (pending_actions.backlink_needs_human ?? 0) > 0 ? ("warning" as const) : ("neutral" as const),
+      target: "backlinks?preset=needs_human",
+    },
+    {
+      label: "Unverified Profiles in Vault",
+      desc: "Newly created directory/portal logins waiting for manual or live link verification",
+      count: unverifiedProfiles,
+      variant: unverifiedProfiles > 0 ? ("warning" as const) : ("neutral" as const),
+      target: "vault?status=unverified",
+    },
+    {
+      label: "Backlink Actions Pending Approval",
+      desc: "Queued directory, form, GitHub PR, or syndication submissions",
+      count: pending_actions.backlink_pending_approval ?? 0,
+      variant:
+        (pending_actions.backlink_pending_approval ?? 0) > 0 ? ("info" as const) : ("neutral" as const),
+      target: "backlinks?preset=pending_approval",
+    },
+    {
+      label: "Email Drafts Awaiting Approval",
+      desc: "Broken-link, follow-up, and attribution outreach awaiting Tier-1 sign-off",
+      count: pending_actions.drafts_awaiting_approval,
+      variant:
+        pending_actions.drafts_awaiting_approval > 0 ? ("warning" as const) : ("neutral" as const),
+      target: "backlinks?subtab=drafts",
+    },
+    {
+      label: "Unhandled Inbox Replies",
+      desc: "Incoming prospect replies ready for triage",
+      count: pending_actions.unhandled_replies,
+      variant: pending_actions.unhandled_replies > 0 ? ("info" as const) : ("neutral" as const),
+      target: "inbox?subtab=replies",
+    },
+  ];
+
+  const byFunnel = overview.backlink_funnels?.by_funnel ?? {};
+  const funnelRows = Object.entries(byFunnel).slice(0, 6);
+
+  const lycheeComp =
+    components.lychee && typeof components.lychee === "object"
+      ? (components.lychee as Record<string, unknown>)
+      : null;
+  const browserUseComp =
+    components.browser_use && typeof components.browser_use === "object"
+      ? (components.browser_use as Record<string, unknown>)
+      : null;
+  const gitComp =
+    components.git_repo && typeof components.git_repo === "object"
+      ? (components.git_repo as Record<string, unknown>)
+      : null;
 
   return (
-    <div className="space-y-6">
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
-        {[
-          { label: "Drafts (7d)", val: current.drafts_created },
-          { label: "Sent (7d)", val: current.emails_sent },
-          { label: "Replies (7d)", val: current.replies_received },
-          { label: "Links Won (7d)", val: current.links_won },
-          { label: "Bounce Rate", val: `${(current.bounce_rate * 100).toFixed(2)}%` },
-          { label: "Opt-outs (7d)", val: current.opt_outs },
-        ].map((kpi) => (
-          <div key={kpi.label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs">
-            <p className="text-xs font-medium text-slate-500">{kpi.label}</p>
-            <p className="text-2xl font-bold text-slate-900 mt-1">{kpi.val}</p>
-          </div>
-        ))}
-      </div>
+    <Layout
+      height="auto"
+      padding={0}
+      header={
+        <LayoutHeader hasDivider>
+          <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
+            <VStack gap={0.5}>
+              <Heading level={1}>Dashboard</Heading>
+              <Text type="supporting" color="secondary">
+                Daily growth briefing across target domains, all 10 backlink funnels, saved profiles, and goals
+              </Text>
+            </VStack>
+            <HStack gap={2} align="center" wrap="wrap">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Icon icon={RefreshCw} size="xsm" />}
+                label="Refresh"
+                onClick={() => {
+                  onRefresh();
+                  void loadGoals();
+                  onNotify?.("Dashboard refreshed");
+                }}
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                label="Open Domains"
+                onClick={() => onNavigate("domains")}
+              />
+            </HStack>
+          </HStack>
+        </LayoutHeader>
+      }
+      content={
+        <LayoutContent padding={0}>
+          <VStack gap={5}>
+            {/* Top KPI Strip */}
+            <Grid columns={{ minWidth: 185, max: 6 }} gap={3}>
+              {kpis.map((kpi) => (
+                <Card key={kpi.label} padding={4} elevation="low">
+                  <VStack gap={1}>
+                    <HStack justify="between" align="center">
+                      <Text type="supporting" color="secondary">
+                        {kpi.label}
+                      </Text>
+                      {kpi.target && (
+                        <Link onClick={() => onNavigate(kpi.target!)}>Open</Link>
+                      )}
+                    </HStack>
+                    <Text
+                      type="display-2"
+                      weight="bold"
+                      color={kpi.color ?? "primary"}
+                      hasTabularNumbers
+                    >
+                      {kpi.value}
+                    </Text>
+                    <Text type="supporting" color="secondary">
+                      {kpi.hint}
+                    </Text>
+                  </VStack>
+                </Card>
+              ))}
+            </Grid>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card
-          title="Pending Owner Actions"
-          actions={
-            <button
-              onClick={togglePause}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white ${
-                controls.outbound_paused
-                  ? "bg-emerald-600 hover:bg-emerald-700"
-                  : "bg-rose-600 hover:bg-rose-700"
-              }`}
-            >
-              {controls.outbound_paused ? (
-                <>
-                  <PlayCircle className="w-4 h-4" /> Resume Outbound
-                </>
-              ) : (
-                <>
-                  <PauseCircle className="w-4 h-4" /> Pause Outbound
-                </>
-              )}
-            </button>
-          }
-        >
-          <div className="space-y-3">
-            <button
-              onClick={() => onNavigate("drafts")}
-              className="w-full flex items-center justify-between p-3 rounded-lg bg-amber-50 border border-amber-200 hover:bg-amber-100 text-left"
-            >
-              <div>
-                <p className="text-sm font-medium text-slate-900">Drafts Awaiting Approval</p>
-                <p className="text-xs text-slate-600">{pending_actions.drafts_awaiting_approval} pending</p>
-              </div>
-              <ArrowRight className="w-4 h-4 text-slate-500" />
-            </button>
-            <button
-              onClick={() => onNavigate("replies")}
-              className="w-full flex items-center justify-between p-3 rounded-lg bg-sky-50 border border-sky-200 hover:bg-sky-100 text-left"
-            >
-              <div>
-                <p className="text-sm font-medium text-slate-900">Unhandled Replies</p>
-                <p className="text-xs text-slate-600">{pending_actions.unhandled_replies} awaiting triage</p>
-              </div>
-              <ArrowRight className="w-4 h-4 text-slate-500" />
-            </button>
-          </div>
-        </Card>
+            {/* Attention Queue + Daily Goals */}
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
+              <Card padding={5} elevation="low">
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" gap={2} wrap="wrap">
+                    <VStack gap={0.5}>
+                      <Heading level={3}>Needs Your Attention</Heading>
+                      <Text type="supporting" color="secondary">
+                        Actionable queues across all funnels, profiles, and replies
+                      </Text>
+                    </VStack>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      label="Backlink Studio"
+                      onClick={() => onNavigate("backlinks")}
+                    />
+                  </HStack>
+                  <Divider />
+                  <VStack gap={1.5}>
+                    {attentionItems.map((item) => (
+                      <ListItem
+                        key={item.label}
+                        label={item.label}
+                        description={item.desc}
+                        endContent={
+                          <HStack gap={1.5} align="center">
+                            <Badge variant={item.variant} label={String(item.count)} />
+                            <Icon icon={ArrowRight} size="xsm" />
+                          </HStack>
+                        }
+                        onClick={() => onNavigate(item.target)}
+                      />
+                    ))}
+                  </VStack>
+                </VStack>
+              </Card>
 
-        <Card title="Workspace Rolling 24h Quotas" subtitle="Google Workspace mailbox caps">
-          {workspaces.length === 0 ? (
-            <div className="text-sm text-slate-500">
-              No Workspace accounts connected yet.{" "}
-              <button className="text-indigo-600 underline" onClick={() => onNavigate("workspaces")}>
-                Connect Workspace
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {workspaces.map((ws) => {
-                const pct = ws.daily_cap > 0 ? Math.min(100, (ws.sent_last_24h / ws.daily_cap) * 100) : 0;
-                return (
-                  <div key={ws.label} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-slate-800">
-                        {ws.label} <span className="text-slate-400">({ws.account_role})</span>
-                      </span>
-                      <span className="text-slate-600">
-                        {ws.sent_last_24h} / {ws.daily_cap}
-                      </span>
-                    </div>
-                    <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                      <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Card>
+              <Card padding={5} elevation="low">
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" gap={2} wrap="wrap">
+                    <VStack gap={0.5}>
+                      <Heading level={3}>Daily Goals Progress</Heading>
+                      <Text type="supporting" color="secondary">
+                        Active daily KPIs and sprint targets
+                      </Text>
+                    </VStack>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      label="Goals & Code"
+                      onClick={() => onNavigate("goals")}
+                    />
+                  </HStack>
+                  <Divider />
+                  {loadingGoals ? (
+                    <LoadingState text="Loading daily goals..." />
+                  ) : dailyGoals.length === 0 ? (
+                    <EmptyState
+                      title="No Active Daily Goals"
+                      description="Create daily targets in Goals & Code to track execution progress here."
+                      isCompact
+                      actions={
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          label="Configure Goals"
+                          onClick={() => onNavigate("goals")}
+                        />
+                      }
+                    />
+                  ) : (
+                    <VStack gap={3}>
+                      {dailyGoals.map((goal) => {
+                        const targetVal = Math.max(1, goal.target_value || 1);
+                        return (
+                          <VStack key={goal.id} gap={1}>
+                            <HStack justify="between" align="center" gap={2}>
+                              <Text type="label">{goal.title}</Text>
+                              <Badge
+                                variant={goal.current_value >= targetVal ? "success" : "info"}
+                                label={`${goal.current_value}/${targetVal}`}
+                              />
+                            </HStack>
+                            <ProgressBar
+                              label={goal.title}
+                              isLabelHidden
+                              value={Math.min(targetVal, goal.current_value)}
+                              max={targetVal}
+                              hasValueLabel
+                              formatValueLabel={(v, m) => `${v} / ${m} ${goal.unit || ""}`.trim()}
+                              variant={goal.current_value >= targetVal ? "success" : "accent"}
+                            />
+                          </VStack>
+                        );
+                      })}
+                    </VStack>
+                  )}
+                </VStack>
+              </Card>
+            </Grid>
 
-        <Card title="Runtime Component Probes" subtitle={`Autonomy tier: ${controls.autonomy_tier}`}>
-          <dl className="space-y-2 text-xs">
-            <div className="flex justify-between py-1 border-b border-slate-100">
-              <dt className="text-slate-500">Primary DB</dt>
-              <dd><StatusBadge value={String(components.primary_db === "ok" ? "active" : "failed")} /></dd>
-            </div>
-            <div className="flex justify-between py-1 border-b border-slate-100">
-              <dt className="text-slate-500">Redis</dt>
-              <dd className="font-mono text-slate-800">{String(components.redis)}</dd>
-            </div>
-            <div className="flex justify-between py-1 border-b border-slate-100">
-              <dt className="text-slate-500">Active Workers</dt>
-              <dd className="font-mono text-slate-800">{String(components.active_workers)}</dd>
-            </div>
-            <div className="flex justify-between py-1">
-              <dt className="text-slate-500">Telegram Alerts</dt>
-              <dd className="font-mono text-slate-800">{String(components.telegram_alerts)}</dd>
-            </div>
-          </dl>
-        </Card>
-      </div>
+            {/* Activity Chart + Multi-Funnel Breakdown & Workspaces */}
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
+              <Card padding={5} elevation="low">
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" wrap="wrap">
+                    <VStack gap={0.5}>
+                      <Heading level={3}>Multi-Funnel &amp; Outreach Activity (7d)</Heading>
+                      <Text type="supporting" color="secondary">
+                        Email sequences combined with automated/interactive funnel submissions
+                      </Text>
+                    </VStack>
+                    <Badge variant="neutral" label="7d Window" />
+                  </HStack>
+                  <Divider />
+                  <ResponsiveContainer width="100%" height={220}>
+                    <BarChart data={funnelChartData} margin={{ top: 8, right: 12, left: -16, bottom: 2 }}>
+                      <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                      <XAxis dataKey="stage" tick={{ fontSize: 11 }} />
+                      <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+                      <Tooltip />
+                      <Bar dataKey="count" fill="var(--color-accent, #18181b)" radius={[6, 6, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </VStack>
+              </Card>
 
-      <Card
-        title="Weekly Growth Brief"
-        actions={
-          <button
-            onClick={loadWeekly}
-            disabled={loadingReport}
-            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
-          >
-            {loadingReport ? "Generating..." : "Generate Brief"}
-          </button>
-        }
-      >
-        {reportMd ? (
-          <pre className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-4 whitespace-pre-wrap overflow-x-auto">
-            {reportMd}
-          </pre>
-        ) : (
-          <p className="text-xs text-slate-500">Click "Generate Brief" to build the latest funnel + catalog summary.</p>
-        )}
-      </Card>
-    </div>
+              <Card padding={5} elevation="low">
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" wrap="wrap">
+                    <VStack gap={0.5}>
+                      <Heading level={3}>Funnel Coverage &amp; Workspace Quotas</Heading>
+                      <Text type="supporting" color="secondary">
+                        Top backlink channels and rolling 24h mailbox utilization
+                      </Text>
+                    </VStack>
+                    <Link onClick={() => onNavigate("settings?tile=workspaces")}>
+                      Manage Workspaces
+                    </Link>
+                  </HStack>
+                  <Divider />
+                  {funnelRows.length > 0 && (
+                    <VStack gap={1.5}>
+                      {funnelRows.map(([funnelKey, countsRaw]) => {
+                        const counts = (countsRaw ?? {}) as {
+                          total?: number;
+                          verified_live?: number;
+                        };
+                        return (
+                          <HStack key={funnelKey} justify="between" align="center">
+                            <Text type="supporting" color="secondary">
+                              {funnelKey}
+                            </Text>
+                            <HStack gap={1.5} align="center">
+                              <Badge variant="neutral" label={`${counts.total ?? 0} total`} />
+                              <Badge variant="success" label={`${counts.verified_live ?? 0} live`} />
+                            </HStack>
+                          </HStack>
+                        );
+                      })}
+                    </VStack>
+                  )}
+                  <Divider />
+                  {workspaces.length === 0 ? (
+                    <Text type="supporting" color="secondary">
+                      No Google Workspace accounts connected. Connect accounts in Settings → Workspaces.
+                    </Text>
+                  ) : (
+                    <VStack gap={2}>
+                      {workspaces.map((ws) => (
+                        <VStack key={ws.label} gap={1}>
+                          <HStack justify="between" align="center" gap={2}>
+                            <Text type="label">
+                              {ws.label} ({ws.domain})
+                            </Text>
+                            <Badge
+                              variant={ws.status === "active" ? "success" : "warning"}
+                              label={`${ws.sent_last_24h}/${ws.daily_cap} (24h)`}
+                            />
+                          </HStack>
+                          <ProgressBar
+                            label={`${ws.label} 24h quota`}
+                            isLabelHidden
+                            value={ws.sent_last_24h}
+                            max={Math.max(1, ws.daily_cap)}
+                            variant={ws.sent_last_24h >= ws.daily_cap ? "warning" : "accent"}
+                          />
+                        </VStack>
+                      ))}
+                    </VStack>
+                  )}
+                </VStack>
+              </Card>
+            </Grid>
+
+            {/* Compact Read-Only System Health Strip */}
+            <Card padding={4} elevation="low">
+              <HStack justify="between" align="center" gap={3} wrap="wrap">
+                <HStack gap={3} align="center" wrap="wrap">
+                  <Text type="label">Health Strip</Text>
+                  <StatusIndicator
+                    variant={components.primary_db === "ok" ? "success" : "error"}
+                    text={`DB: ${components.primary_db === "ok" ? "OK" : String(components.primary_db)}`}
+                  />
+                  <Badge variant="neutral" label={`Redis: ${String(components.redis ?? "unknown")}`} />
+                  <Badge variant="neutral" label={`Workers: ${String(components.active_workers ?? 0)}`} />
+                  <Badge
+                    variant={lycheeComp?.available ? "success" : "warning"}
+                    label={`Links: ${lycheeComp?.available ? "Lychee" : "SafeHttp"}`}
+                  />
+                  <Badge
+                    variant={browserUseComp?.available && browserUseComp?.enabled ? "success" : "neutral"}
+                    label={`Browser-Use: ${browserUseComp?.enabled ? "On" : "Off"}`}
+                  />
+                  <Badge
+                    variant={gitComp?.ready ? "success" : "neutral"}
+                    label={`Git Repo: ${gitComp?.ready ? "Ready" : "Check"}`}
+                  />
+                  {verifierStatus && (
+                    <Badge
+                      variant="info"
+                      label={`Verify API: ${verifierStatus.daily_quota.used}/${verifierStatus.daily_quota.limit}`}
+                    />
+                  )}
+                  <Badge variant="neutral" label={`Autonomy: ${controls.autonomy_tier}`} />
+                </HStack>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label="All Controls in Settings"
+                  onClick={() => onNavigate("settings?tile=system")}
+                />
+              </HStack>
+            </Card>
+          </VStack>
+        </LayoutContent>
+      }
+    />
   );
 }

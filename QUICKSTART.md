@@ -29,6 +29,12 @@ oas db seed-queries
 
 ## 3. Running Services
 
+### Bare-Metal Deployment (No Docker, Vendored & Locked)
+All browser-use dependencies (`vendor/browser-use`, `vendor/browser-harness`, `vendor/cdp-use`) are vendored in-repo with locked versions in `vendor/vendor-lock.json`, `requirements.lock`, and `frontend/package-lock.json`.
+
+- **Windows (PowerShell):** `.\deploy\setup.ps1`
+- **Linux / macOS:** `bash deploy/setup.sh`
+
 ### Local Development (Single Process)
 ```bash
 oas dev

@@ -16,7 +16,7 @@ logger = get_logger(__name__)
 async def _run_worker_forever(concurrency: int) -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_output=settings.env == "prod")
-    container = build_container(settings)
+    container = build_container(settings, can_spawn_local_browser=False)
     runtime = WorkerRuntime(container, concurrency=concurrency)
     stop_event = asyncio.Event()
 

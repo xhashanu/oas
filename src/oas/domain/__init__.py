@@ -7,8 +7,12 @@ from oas.domain.enums import (
     AccountRole,
     AccountStatus,
     AutonomyTier,
+    BugSeverity,
+    BugSource,
+    BugStatus,
     DraftStatus,
     EmailStatus,
+    EmailVerificationStatus,
     JobStatus,
     OutboxEventStatus,
     ProspectStatus,
@@ -24,11 +28,13 @@ from oas.domain.errors import (
     NotFoundError,
     OASError,
     PolicyDeniedError,
+    QuietHoursError,
     SSRFBlockedError,
+    TransientVerificationError,
     ValidationError,
     WorkspaceAuthError,
 )
-from oas.domain.guardrails import GuardrailPolicyEngine, extract_domain_chain
+from oas.domain.guardrails import GuardrailPolicyEngine, extract_domain_chain, is_in_quiet_hours
 from oas.domain.models import PolicyContext, PolicyDecision, RuntimeConfig
 
 __all__ = [
@@ -36,9 +42,13 @@ __all__ = [
     "AccountRole",
     "AccountStatus",
     "AutonomyTier",
+    "BugSeverity",
+    "BugSource",
+    "BugStatus",
     "ConflictError",
     "DraftStatus",
     "EmailStatus",
+    "EmailVerificationStatus",
     "ExternalRateLimitError",
     "GuardrailPolicyEngine",
     "JobStatus",
@@ -49,6 +59,7 @@ __all__ = [
     "PolicyDecision",
     "PolicyDeniedError",
     "ProspectStatus",
+    "QuietHoursError",
     "ROLE_SCOPE_PRESETS",
     "ReplyAction",
     "ReplyClassification",
@@ -56,9 +67,11 @@ __all__ = [
     "SSRFBlockedError",
     "SuppressionEntryType",
     "SuppressionReason",
+    "TransientVerificationError",
     "ValidationError",
     "WARMUP_CAPS",
     "WarmupPhase",
     "WorkspaceAuthError",
     "extract_domain_chain",
+    "is_in_quiet_hours",
 ]

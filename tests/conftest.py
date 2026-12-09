@@ -20,10 +20,13 @@ def test_settings(tmp_path: Path) -> Settings:
     reset_settings_cache()
     db_file = tmp_path / "oas_test.db"
     return Settings(
+        _env_file=None,  # type: ignore[call-arg]
         env="test",
         public_base_url="https://oas.example.org",
         database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}",
         redis_url=None,
+        prod_db_url=None,
+        catalog_json_path=None,
         api_key="sk-oas-master-" + ("a" * 32),
         agent_key="sk-oas-agent-" + ("b" * 32),
         dashboard_key="sk-oas-dash-" + ("c" * 32),

@@ -10,7 +10,16 @@ RUN npm run build
 FROM python:3.11-slim
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*
+
+# Install official prebuilt lychee binary (falls back cleanly to SafeHttpClient if unavailable)
+RUN arch="$(uname -m)" && \
+    if [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; then target="aarch64-unknown-linux-gnu"; else target="x86_64-unknown-linux-gnu"; fi && \
+    curl -fsSL "https://github.com/lycheeverse/lychee/releases/latest/download/lychee-${target}.tar.gz" -o /tmp/lychee.tar.gz && \
+    mkdir -p /tmp/lychee-unpack && \
+    tar -xzf /tmp/lychee.tar.gz -C /tmp/lychee-unpack && \
+    find /tmp/lychee-unpack -type f -name lychee -exec install -m 0755 {} /usr/local/bin/lychee \; && \
+    rm -rf /tmp/lychee.tar.gz /tmp/lychee-unpack
 
 COPY pyproject.toml alembic.ini README.md ./
 COPY migrations/ ./migrations/

@@ -11,7 +11,15 @@ import uuid
 from typing import Any
 
 from oas.container import ServiceContainer
-from oas.domain.errors import ConflictError, ExternalRateLimitError, PolicyDeniedError
+from oas.domain.enums import AccountRole
+from oas.domain.errors import (
+    BrowserBusyHumanError,
+    ConflictError,
+    ExternalRateLimitError,
+    PolicyDeniedError,
+    ProxyUnreachableError,
+    QuietHoursError,
+)
 from oas.infra.site_adapters.git_updater import PatchPlan
 from oas.observability import (
     JOB_DURATION_SECONDS,
@@ -228,6 +236,31 @@ class WorkerRuntime:
                 )
                 await uow.outbox.emit("ws.broadcast", {"type": "job.updated", "payload": completed_job})
 
+        except (QuietHoursError, BrowserBusyHumanError, ProxyUnreachableError) as exc:
+            async with self._c.uow_factory() as uow:
+                resched_job = await uow.jobs.reschedule_without_penalty(
+                    job_id,
+                    scheduled_at=exc.next_eligible_at,
+                    reason=str(exc),
+                )
+                await uow.jobs.add_log(
+                    job_id=job_id,
+                    level="WARNING" if isinstance(exc, ProxyUnreachableError) else "INFO",
+                    message=f"Deferred to {exc.next_eligible_at.isoformat()} ({exc.reason})",
+                )
+                if isinstance(exc, ProxyUnreachableError):
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "warning",
+                            "title": "Browser Proxy Unreachable (Fail-Closed)",
+                            "details": f"Job #{job_id} ({job_type}) deferred: {exc.reason}",
+                        },
+                    )
+                await uow.outbox.emit(
+                    "ws.broadcast", {"type": "job.updated", "payload": resched_job}
+                )
+
         except (PolicyDeniedError, ConflictError) as exc:
             # Non-retryable policy/state conflicts fail immediately
             JOBS_PROCESSED_TOTAL.labels(job_type=job_type, status="failed").inc()
@@ -298,22 +331,201 @@ class WorkerRuntime:
             )
 
         if job_type == "inbox_sync":
-            return await self._c.inbox.sync_account(
-                account_label=str(payload["account_label"]),
-                actor_id=f"worker:{self._worker_id}",
-                correlation_id=f"job:{job_id}",
-            )
+            account_label = payload.get("account_label")
+            if account_label:
+                return await self._c.inbox.sync_account(
+                    account_label=str(account_label),
+                    actor_id=f"worker:{self._worker_id}",
+                    correlation_id=f"job:{job_id}",
+                )
+            async with self._c.uow_factory() as uow:
+                active = await uow.workspaces.list_active_syncable()
+            outreach_accts = [
+                a
+                for a in active
+                if a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+            ]
+            synced_accounts: list[dict[str, Any]] = []
+            for acct in outreach_accts:
+                synced_accounts.append(
+                    await self._c.inbox.sync_account(
+                        account_label=acct.label,
+                        actor_id=f"worker:{self._worker_id}",
+                        correlation_id=f"job:{job_id}",
+                    )
+                )
+            return {"accounts_synced": len(synced_accounts), "results": synced_accounts}
 
         if job_type == "metrics_snapshot":
             return await self._c.reporting.capture_daily_snapshot()
 
+        if job_type == "token_health_check":
+            return await self._c.workspaces.sweep_token_health(
+                refresh_window_minutes=int(payload.get("refresh_window_minutes", 30)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "warmup_evaluate":
+            label_raw = payload.get("account_label")
+            return await self._c.outreach.evaluate_warmup_all(
+                account_label=str(label_raw) if label_raw else None
+            )
+
+        if job_type == "analytics_sync":
+            inspect_urls_raw = payload.get("inspect_urls")
+            return await self._c.analytics.sync(
+                account_label=str(payload["account_label"]) if payload.get("account_label") else None,
+                ga4_property_id=str(payload["ga4_property_id"]) if payload.get("ga4_property_id") else None,
+                gsc_site_url=str(payload["gsc_site_url"]) if payload.get("gsc_site_url") else None,
+                sync_all_in_account=bool(payload.get("sync_all_in_account", False)),
+                days_back=int(payload.get("days_back", 5)),
+                inspect_limit=int(payload.get("inspect_limit", 20)),
+                inspect_urls=[str(u) for u in inspect_urls_raw] if isinstance(inspect_urls_raw, list) else None,
+                force=bool(payload.get("force", False)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "goals_evaluate":
+            eval_res = await self._c.goals.evaluate_and_rollover(
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+            ws_res: dict[str, Any] | None = None
+            if payload.get("sync_workspace"):
+                ws_res = await self._c.workspace_sync.sync_ops(
+                    calendar=True,
+                    sheets=True,
+                    actor_id=f"worker:{self._worker_id}",
+                    actor_scope="worker",
+                    correlation_id=f"job:{job_id}",
+                )
+            return {**eval_res, "workspace_sync": ws_res}
+
+        if job_type == "link_verify":
+            if payload.get("backlink_action_id") is not None:
+                return await self._c.discovery.verify_backlink_action_link(
+                    int(payload["backlink_action_id"]),
+                    checkpoint_day=(
+                        int(payload["checkpoint_day"])
+                        if payload.get("checkpoint_day") is not None
+                        else None
+                    ),
+                    force=bool(payload.get("force", False)),
+                    actor_id=f"worker:{self._worker_id}",
+                    actor_scope="worker",
+                    correlation_id=f"job:{job_id}",
+                )
+            if payload.get("prospect_id") is not None:
+                return await self._c.discovery.verify_won_prospect_link(
+                    int(payload["prospect_id"]),
+                    checkpoint_day=(
+                        int(payload["checkpoint_day"])
+                        if payload.get("checkpoint_day") is not None
+                        else None
+                    ),
+                    force=bool(payload.get("force", False)),
+                    actor_id=f"worker:{self._worker_id}",
+                    actor_scope="worker",
+                    correlation_id=f"job:{job_id}",
+                )
+            won_res = await self._c.discovery.verify_due_won_links(
+                limit=int(payload.get("limit", 25)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+            action_res = await self._c.discovery.verify_due_backlink_actions(
+                limit=int(payload.get("limit", 25)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+            return {**won_res, "won_prospects": won_res, "backlink_actions": action_res}
+
         if job_type == "deploy_pr":
+            if payload.get("reply_id") is not None:
+                return await self._c.inbox.execute_reply_deploy_job(
+                    payload,
+                    job_id=job_id,
+                    actor_id=f"worker:{self._worker_id}",
+                    actor_scope="worker",
+                    correlation_id=f"job:{job_id}",
+                )
             if "operations" not in payload:
-                return {"skipped": True, "reason": "Manual patch operations required for reply suggestion"}
+                return {"skipped": True, "reason": "Manual patch operations required for deploy_pr"}
             plan = PatchPlan.model_validate(payload)
             return await self._c.updater.apply_patch_plan(
                 plan,
                 dry_run=bool(payload.get("dry_run", True)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "followup_draft_batch":
+            return await self._c.drafts.run_followup_draft_batch(
+                limit=int(payload.get("limit", 25)),
+                template_variant=str(payload.get("template_variant") or "auto"),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "backlink_discover_funnel":
+            return await self._c.backlinks.discover_funnel(
+                funnel=str(payload.get("funnel") or "directory_launchpad"),
+                seed_topic=str(payload.get("seed_topic") or "online converter utilities"),
+                limit=int(payload.get("limit", 8)),
+                tool_slug=payload.get("tool_slug"),
+                discovery_source=str(payload.get("discovery_source") or "auto"),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "backlink_run_automation":
+            raw_funnels = payload.get("funnels")
+            funnels_list = (
+                [str(item) for item in raw_funnels]
+                if isinstance(raw_funnels, list) and raw_funnels
+                else None
+            )
+            return await self._c.backlinks.run_automation_cycle(
+                funnels=funnels_list,
+                seed_topic=str(payload.get("seed_topic") or "online converter utilities"),
+                tool_slug=payload.get("tool_slug"),
+                limit_per_funnel=int(payload.get("limit_per_funnel", 5)),
+                discovery_source=str(payload.get("discovery_source") or "auto"),
+                preview_new=payload.get("preview_new"),
+                approve_eligible=False,
+                execute_approved=payload.get("execute_approved"),
+                retry_failed=bool(payload.get("retry_failed", False)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scopes={"worker"},
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "backlink_execute_action":
+            return await self._c.backlinks.execute_action(
+                int(payload["action_id"]),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scopes={"worker"},
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "seo_audit_batch":
+            urls_raw = payload.get("urls")
+            urls_list = [str(u) for u in urls_raw] if isinstance(urls_raw, list) else None
+            return await self._c.seo_audits.run_batch(
+                urls=urls_list,
+                limit=int(payload["limit"]) if payload.get("limit") is not None else None,
+                force=bool(payload.get("force", False)),
+                check_internal_links=bool(payload.get("check_internal_links", False)),
                 actor_id=f"worker:{self._worker_id}",
                 actor_scope="worker",
                 correlation_id=f"job:{job_id}",

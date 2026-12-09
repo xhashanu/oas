@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -12,9 +13,15 @@ from oas.services.auth_service import AuthService, Principal
 class MCPAuthMiddleware:
     """Enforces OAS_AGENT_KEY or OAS_API_KEY on every HTTP/SSE MCP request."""
 
-    def __init__(self, app: ASGIApp, auth_service: AuthService) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        auth_service: AuthService,
+        on_authenticated: Callable[[Principal], Awaitable[None]] | None = None,
+    ) -> None:
         self._app = app
         self._auth = auth_service
+        self._on_authenticated = on_authenticated
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -56,4 +63,6 @@ class MCPAuthMiddleware:
             return
 
         scope["oas_principal"] = principal
+        if self._on_authenticated is not None:
+            await self._on_authenticated(principal)
         await self._app(scope, receive, send)

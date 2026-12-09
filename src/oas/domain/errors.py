@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 
 class OASError(Exception):
     """Base exception for all OAS domain and application errors."""
@@ -29,6 +31,18 @@ class PolicyDeniedError(OASError):
         super().__init__(f"[{code}] {reason}")
 
 
+class QuietHoursError(PolicyDeniedError):
+    """Raised when sending is deferred due to configured recipient quiet hours."""
+
+    def __init__(self, reason: str, *, next_eligible_at: datetime) -> None:
+        self.next_eligible_at = next_eligible_at
+        super().__init__(code="QUIET_HOURS_ACTIVE", reason=reason, status_code=403)
+
+
+class TransientVerificationError(OASError):
+    """Raised when an external email verification provider hits a transient 5xx or timeout."""
+
+
 class WorkspaceAuthError(OASError):
     """Raised when Workspace OAuth or token refresh fails."""
 
@@ -43,3 +57,21 @@ class ExternalRateLimitError(OASError):
 
 class SSRFBlockedError(OASError):
     """Raised when SafeHttpClient blocks an unsafe target URL or IP."""
+
+
+class BrowserBusyHumanError(OASError):
+    """Raised when a worker defers a browser_use job because the human owner holds the browser lease."""
+
+    def __init__(self, reason: str, *, next_eligible_at: datetime) -> None:
+        self.next_eligible_at = next_eligible_at
+        self.reason = reason
+        super().__init__(reason)
+
+
+class ProxyUnreachableError(OASError):
+    """Raised when a fail-closed residential/mobile browser proxy upstream is unreachable."""
+
+    def __init__(self, reason: str, *, next_eligible_at: datetime) -> None:
+        self.next_eligible_at = next_eligible_at
+        self.reason = reason
+        super().__init__(reason)

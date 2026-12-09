@@ -87,3 +87,6 @@ dmypy.json
 frontend/node_modules/
 frontend/dist/
 src/oas/transport/api/static/
+
+# Large OS-specific Playwright browser binaries (downloaded by deploy scripts into vendor/ms-playwright)
+vendor/ms-playwright/

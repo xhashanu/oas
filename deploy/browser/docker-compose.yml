@@ -1,0 +1,24 @@
+# Standalone browser-only sidecar for host-native `oas dev` / `oas api` + `oas worker`.
+# Usage: docker compose -f deploy/browser/docker-compose.yml up -d --build
+services:
+  oas-browser:
+    build:
+      context: ../..
+      dockerfile: deploy/browser/Dockerfile
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      OAS_BROWSER_RELAY_TOKEN: ${OAS_BROWSER_RELAY_TOKEN:-}
+      OAS_BROWSER_RELAY_REQUIRE_SYNC: ${OAS_BROWSER_RELAY_REQUIRE_SYNC:-true}
+    ports:
+      - "127.0.0.1:9222:9222"
+      - "127.0.0.1:6080:6080"
+      - "127.0.0.1:6081:6081"
+      - "127.0.0.1:8889:8889"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - oas_browser_profile:/data/browser_profile
+
+volumes:
+  oas_browser_profile:

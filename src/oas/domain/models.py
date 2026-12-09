@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from oas.domain.enums import (
     AccountAuthType,
@@ -13,6 +13,7 @@ from oas.domain.enums import (
     AccountStatus,
     AutonomyTier,
     DraftStatus,
+    EmailVerificationStatus,
     WarmupPhase,
 )
 
@@ -32,6 +33,46 @@ class RuntimeConfig(BaseModel):
     min_send_gap_seconds: int = Field(default=90, ge=10, le=3600)
     max_send_gap_seconds: int = Field(default=180, ge=10, le=3600)
     followup_wait_days: int = Field(default=5, ge=1, le=30)
+    require_verified_to_send: bool = True
+    allow_risky_catchall: bool = False
+    allow_high_confidence_mailto_guess: bool = False
+    min_guess_deliverability_score: float = Field(default=0.75, ge=0.0, le=1.0)
+    allow_pattern_guess_send: bool = False
+    default_template_variant: Literal["default", "value_first", "concise_nudge", "auto"] = "default"
+    auto_approve_verified_followups: bool = False
+    auto_approve_root_seo_prs: bool = False
+    quiet_hours_enabled: bool = False
+    quiet_hours_start_hour: int = Field(default=22, ge=0, le=23)
+    quiet_hours_end_hour: int = Field(default=7, ge=0, le=23)
+    browser_use_enabled: bool = True
+    browser_use_unlimited: bool = False
+    browser_use_mode: Literal["agent"] = "agent"
+    browser_use_llm_provider: Literal["gemini", "openai", "anthropic", "ollama", "browser_use"] = "gemini"
+    browser_use_llm_model: str = "gemini-2.5-flash"
+    browser_use_headless: bool = True
+    browser_use_vision_enabled: bool = True
+    browser_use_otp_enabled: bool = True
+    browser_use_otp_account_label: str | None = None
+    browser_use_allow_password_signup: bool = False
+    browser_use_non_captcha_max_retries: int = Field(default=2, ge=0, le=5)
+    browser_use_session_ttl_hours: int = Field(default=72, ge=1, le=720)
+    browser_use_daily_limit: int = Field(default=15, ge=0, le=100000)
+    brand_profile_daily_limit: int = Field(default=15, ge=0, le=10000)
+    directory_daily_limit: int = Field(default=8, ge=0, le=10000)
+    contact_form_daily_limit: int = Field(default=10, ge=0, le=10000)
+    github_pr_daily_limit: int = Field(default=3, ge=0, le=1000)
+    listicle_daily_limit: int = Field(default=10, ge=0, le=10000)
+    funnel_auto_discover_enabled: bool = False
+    funnel_auto_preview_enabled: bool = True
+    funnel_auto_execute_approved: bool = True
+    funnel_auto_approve_safe_directories: bool = False
+    auto_execute_awesome_draft_prs: bool = False
+    auto_execute_canonical_syndication_drafts: bool = False
+
+    @field_validator("browser_use_mode", mode="before")
+    @classmethod
+    def _normalize_browser_use_mode(cls, v: Any) -> str:
+        return "agent"
 
     @model_validator(mode="after")
     def _validate_gaps(self) -> RuntimeConfig:
@@ -51,7 +92,10 @@ class WorkspaceAccountInfo(BaseModel):
     domain: str
     from_name: str
     scopes: list[str]
+    missing_scopes: list[str] = Field(default_factory=list)
+    needs_scope_upgrade: bool = False
     warmup_phase: WarmupPhase
+    phase_started_at: datetime | None = None
     daily_cap: int
     is_trial_account: bool = False
     status: AccountStatus
@@ -78,8 +122,19 @@ class PolicyContext(BaseModel):
     # Draft & send gate inputs
     draft_status: DraftStatus | None = None
     draft_approved_by: str | None = None
+    draft_step_number: int = 1
+    prior_step_human_approved: bool = False
+    quality_blocking_errors: int = 0
     direct_send: bool = False
     override_warmup: bool = False
+    email_verification_status: EmailVerificationStatus = EmailVerificationStatus.GUESS
+    email_verified_at: datetime | None = None
+    contact_source: str | None = None
+    contact_confidence: float = 0.0
+    email_mx_provider: str | None = None
+    email_is_catch_all: bool | None = None
+    deliverability_score: float = 0.0
+    now_local_hour: int | None = None
 
     # Workspace account inputs
     account_role: AccountRole | None = None
@@ -90,11 +145,26 @@ class PolicyContext(BaseModel):
     account_bounce_rate_7d_pct: float = 0.0
     account_scopes: set[str] = Field(default_factory=set)
     required_google_scope: str | None = None
+    accepted_google_scopes: set[str] = Field(default_factory=set)
 
     # PR / Updater inputs
     changed_pages_count: int = 0
     target_branch: str | None = None
+    pr_file_paths: list[str] = Field(default_factory=list)
+    allowed_root_seo_paths: list[str] = Field(default_factory=list)
+    pr_validation_passed: bool = False
     forbidden_action: str | None = None
+
+    # Multi-funnel backlink action inputs
+    backlink_funnel: str | None = None
+    backlink_action_type: str | None = None
+    backlink_action_status: str | None = None
+    backlink_requires_reciprocal: bool = False
+    backlink_embed_has_nofollow: bool = True
+    backlink_gsc_indexed_days: int | None = None
+    backlink_is_draft_pr: bool = False
+    backlink_funnel_used_today: int = 0
+    backlink_browser_used_today: int = 0
 
 
 class PolicyDecision(BaseModel):

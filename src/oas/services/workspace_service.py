@@ -16,7 +16,12 @@ from oas.config import Settings, validate_display_name
 from oas.db.models import WorkspaceAccount, utcnow
 from oas.db.uow import UoWFactory
 from oas.domain.enums import (
+    CALENDAR_EVENTS_SCOPE,
+    CALENDAR_READONLY_SCOPE,
+    CALENDAR_SCOPE,
     ROLE_SCOPE_PRESETS,
+    SHEETS_READONLY_SCOPE,
+    SHEETS_SCOPE,
     WARMUP_CAPS,
     AccountAuthType,
     AccountRole,
@@ -24,7 +29,13 @@ from oas.domain.enums import (
     DraftStatus,
     WarmupPhase,
 )
-from oas.domain.errors import ConflictError, NotFoundError, ValidationError, WorkspaceAuthError
+from oas.domain.errors import (
+    ConflictError,
+    NotFoundError,
+    PolicyDeniedError,
+    ValidationError,
+    WorkspaceAuthError,
+)
 from oas.infra.gmail_client import GOOGLE_TOKEN_URL, WorkspaceApiClient
 from oas.infra.vault import VaultCrypto
 
@@ -57,6 +68,10 @@ class WorkspaceService:
 
     @staticmethod
     def _serialize_account(acct: WorkspaceAccount, *, sent_24h: int = 0) -> dict[str, Any]:
+        granted = list(json.loads(acct.scopes_json))
+        granted_set = set(granted)
+        preset = list(ROLE_SCOPE_PRESETS[AccountRole(acct.account_role)])
+        missing_scopes = [scope for scope in preset if scope not in granted_set]
         return {
             "id": acct.id,
             "label": acct.label,
@@ -65,8 +80,11 @@ class WorkspaceService:
             "email_address": acct.email_address,
             "domain": acct.domain,
             "from_name": acct.from_name,
-            "scopes": json.loads(acct.scopes_json),
+            "scopes": granted,
+            "missing_scopes": missing_scopes,
+            "needs_scope_upgrade": len(missing_scopes) > 0,
             "warmup_phase": acct.warmup_phase,
+            "phase_started_at": acct.phase_started_at,
             "daily_cap": acct.daily_cap,
             "is_trial_account": acct.is_trial_account,
             "status": acct.status,
@@ -133,6 +151,7 @@ class WorkspaceService:
             scopes_json=json.dumps(scopes),
             encrypted_creds=encrypted,
             warmup_phase=WarmupPhase.WEEK_1.value,
+            phase_started_at=utcnow(),
             daily_cap=WARMUP_CAPS[WarmupPhase.WEEK_1],
             is_trial_account=is_trial_account,
             status=AccountStatus.NEEDS_REAUTH.value,
@@ -194,6 +213,7 @@ class WorkspaceService:
             scopes_json=json.dumps(scopes),
             encrypted_creds=encrypted,
             warmup_phase=WarmupPhase.WEEK_1.value,
+            phase_started_at=utcnow(),
             daily_cap=WARMUP_CAPS[WarmupPhase.WEEK_1],
             is_trial_account=is_trial_account,
             status=AccountStatus.ACTIVE.value,
@@ -245,8 +265,11 @@ class WorkspaceService:
                 created_by=actor_id,
                 expires_at=utcnow() + timedelta(minutes=10),
             )
-            scopes = json.loads(acct.scopes_json)
-            if "openid" not in scopes:
+            existing_scopes = list(json.loads(acct.scopes_json))
+            preset_scopes = list(ROLE_SCOPE_PRESETS[AccountRole(acct.account_role)])
+            # Request full current role preset union existing scopes so Scope Upgrade adds missing grants
+            scopes = list(dict.fromkeys([*preset_scopes, *existing_scopes]))
+            if "https://www.googleapis.com/auth/userinfo.email" not in scopes:
                 scopes = [*scopes, "https://www.googleapis.com/auth/userinfo.email"]
 
         params = {
@@ -336,10 +359,11 @@ class WorkspaceService:
 
         expires_in = int(token_data.get("expires_in", 3600))
         expiry = utcnow() + timedelta(seconds=expires_in)
+        raw_scope_str = str(token_data.get("scope") or "").strip()
         granted_scopes = (
-            str(token_data.get("scope", "")).split()
-            if token_data.get("scope")
-            else json.loads(acct.scopes_json)
+            list(dict.fromkeys(raw_scope_str.split()))
+            if raw_scope_str
+            else list(json.loads(acct.scopes_json))
         )
         new_creds = {
             "client_id": self._settings.google_oauth_client_id,
@@ -408,6 +432,8 @@ class WorkspaceService:
             acct = await uow.workspaces.get_by_id(account_id)
             if acct is None:
                 raise NotFoundError(f"Workspace account #{account_id} not found")
+            if warmup_phase is not None and warmup_phase.value != acct.warmup_phase:
+                updates["phase_started_at"] = utcnow()
             before = self._serialize_account(acct)
             updated = await uow.workspaces.update_fields(account_id, **updates)
             assert updated is not None
@@ -432,7 +458,8 @@ class WorkspaceService:
         actor_scope: str,
         correlation_id: str,
     ) -> dict[str, Any]:
-        """Remove a registered Google Workspace account while preserving historical email/unsubscribe audit rows."""
+        """Remove a registered Google Workspace account and revoke OAuth grants best-effort."""
+        revoke_candidate: str | None = None
         async with self._uow_factory() as uow:
             acct = await uow.workspaces.get_by_id(account_id)
             if acct is None:
@@ -442,6 +469,14 @@ class WorkspaceService:
                     f"Workspace account #{account_id} has an active in-flight send job; try again shortly"
                 )
             before = self._serialize_account(acct)
+            if acct.auth_type == AccountAuthType.OAUTH2_INTERNAL.value:
+                try:
+                    creds = self._vault.decrypt_json(acct.encrypted_creds)
+                    raw_tok = creds.get("refresh_token") or creds.get("access_token")
+                    if raw_tok:
+                        revoke_candidate = str(raw_tok)
+                except Exception:
+                    revoke_candidate = None
 
             affected_drafts = await uow.jobs.cancel_queued_send_jobs_for_account(account_id)
             for did in affected_drafts:
@@ -449,9 +484,11 @@ class WorkspaceService:
                     did,
                     expected_status=DraftStatus.QUEUED_SEND.value,
                     new_status=DraftStatus.APPROVED.value,
+                    workspace_account_id=None,
                 )
 
             await uow.oauth_states.delete_for_account(account_id)
+            await uow.sync_bindings.delete_for_account(account_id)
             await uow.outreach.detach_workspace_account(account_id)
             await uow.replies.detach_workspace_account(account_id)
             await uow.workspaces.delete_account(account_id)
@@ -472,9 +509,186 @@ class WorkspaceService:
                     "payload": {"id": account_id, "label": before["label"]},
                 },
             )
+
+        google_revoked = False
+        if revoke_candidate:
+            try:
+                revoke_res = await self._api.revoke_google_token(revoke_candidate)
+                google_revoked = bool(revoke_res.get("revoked"))
+            except Exception:
+                google_revoked = False
+
         return {
             "deleted": True,
             "id": account_id,
             "label": before["label"],
             "email_address": before["email_address"],
+            "google_revoked": google_revoked,
         }
+
+    async def sweep_token_health(
+        self,
+        *,
+        refresh_window_minutes: int = 30,
+        actor_id: str = "system:sweep",
+        actor_scope: str = "system",
+        correlation_id: str = "token-health-sweep",
+    ) -> dict[str, Any]:
+        """Proactively refresh soon-to-expire OAuth tokens and alert Telegram on broken credentials."""
+        async with self._uow_factory() as uow:
+            accounts = await uow.workspaces.list_all()
+
+        horizon = utcnow() + timedelta(minutes=max(1, refresh_window_minutes))
+        healthy: list[dict[str, Any]] = []
+        refreshed: list[dict[str, Any]] = []
+        needs_reauth: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+
+        for acct in accounts:
+            info = {"id": acct.id, "label": acct.label, "email_address": acct.email_address}
+            if acct.status == AccountStatus.PAUSED.value:
+                skipped.append({**info, "reason": "paused"})
+                continue
+            if acct.status == AccountStatus.NEEDS_REAUTH.value:
+                needs_reauth.append({**info, "reason": "needs_reauth"})
+                continue
+            if acct.auth_type != AccountAuthType.OAUTH2_INTERNAL.value:
+                healthy.append({**info, "auth_type": acct.auth_type})
+                continue
+
+            has_refresh_tok = False
+            try:
+                creds = self._vault.decrypt_json(acct.encrypted_creds)
+                has_refresh_tok = bool(creds.get("refresh_token"))
+            except Exception:
+                has_refresh_tok = False
+
+            if not has_refresh_tok:
+                async with self._uow_factory() as uow:
+                    await uow.workspaces.update_fields(
+                        acct.id, status=AccountStatus.NEEDS_REAUTH.value
+                    )
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "critical",
+                            "title": f"Workspace '{acct.label}' Needs Re-auth",
+                            "details": "OAuth refresh_token missing during proactive token health sweep.",
+                        },
+                    )
+                needs_reauth.append({**info, "reason": "missing_refresh_token"})
+                continue
+
+            expires_at = acct.token_expires_at
+            exp_naive = expires_at.replace(tzinfo=None) if expires_at is not None else None
+            horizon_naive = horizon.replace(tzinfo=None)
+            if expires_at is not None and exp_naive is not None and exp_naive > horizon_naive:
+                healthy.append({**info, "token_expires_at": expires_at.isoformat()})
+                continue
+
+            try:
+                await self._api.get_access_token(acct.id, force_refresh=True)
+                refreshed.append(info)
+            except WorkspaceAuthError as exc:
+                needs_reauth.append({**info, "reason": str(exc)[:200]})
+            except Exception as exc:
+                failed.append({**info, "error": str(exc)[:200]})
+
+        summary = {
+            "checked": len(accounts),
+            "healthy_count": len(healthy),
+            "refreshed_count": len(refreshed),
+            "needs_reauth_count": len(needs_reauth),
+            "failed_count": len(failed),
+            "skipped_count": len(skipped),
+            "healthy": healthy,
+            "refreshed": refreshed,
+            "needs_reauth": needs_reauth,
+            "failed": failed,
+        }
+        async with self._uow_factory() as uow:
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="workspace.token_health_sweep",
+                entity_type="workspace_account",
+                entity_id="all",
+                after={
+                    "checked": summary["checked"],
+                    "refreshed_count": summary["refreshed_count"],
+                    "needs_reauth_count": summary["needs_reauth_count"],
+                    "failed_count": summary["failed_count"],
+                },
+            )
+        return summary
+
+    async def resolve_ops_account_id(
+        self,
+        *,
+        preferred_account_id: int | None = None,
+        preferred_account_label: str | None = None,
+        required_scopes: set[str] | None = None,
+    ) -> int:
+        """Resolve an active workspace_ops (preferred) or both account holding required_scopes."""
+        req = required_scopes or set()
+        async with self._uow_factory() as uow:
+            if preferred_account_id is not None:
+                acct = await uow.workspaces.get_by_id(preferred_account_id)
+                if acct is None:
+                    raise NotFoundError(f"Workspace account #{preferred_account_id} not found")
+                candidates = [acct]
+            elif preferred_account_label is not None:
+                acct = await uow.workspaces.get_by_label(preferred_account_label.strip())
+                if acct is None:
+                    raise NotFoundError(f"Workspace account '{preferred_account_label}' not found")
+                candidates = [acct]
+            else:
+                all_active = [
+                    a
+                    for a in await uow.workspaces.list_active_syncable()
+                    if a.account_role in {AccountRole.WORKSPACE_OPS.value, AccountRole.BOTH.value}
+                ]
+                all_active.sort(
+                    key=lambda a: (0 if a.account_role == AccountRole.WORKSPACE_OPS.value else 1, a.id)
+                )
+                candidates = all_active
+
+        if not candidates:
+            raise ValidationError(
+                "No active 'workspace_ops' or 'both' Google Workspace account connected"
+            )
+
+        for acct in candidates:
+            if acct.status != AccountStatus.ACTIVE.value:
+                if preferred_account_id is not None or preferred_account_label is not None:
+                    raise PolicyDeniedError(
+                        "WORKSPACE_ACCOUNT_INACTIVE",
+                        f"Workspace account '{acct.label}' status is '{acct.status}'",
+                    )
+                continue
+            if acct.account_role not in {AccountRole.WORKSPACE_OPS.value, AccountRole.BOTH.value}:
+                raise PolicyDeniedError(
+                    "ACCOUNT_ROLE_FORBIDDEN",
+                    f"Workspace account '{acct.label}' role '{acct.account_role}' cannot access Workspace Ops APIs",
+                )
+            granted = set(json.loads(acct.scopes_json))
+            effective_granted = set(granted)
+            if CALENDAR_SCOPE in granted:
+                effective_granted.update({CALENDAR_EVENTS_SCOPE, CALENDAR_READONLY_SCOPE})
+            if SHEETS_SCOPE in granted:
+                effective_granted.add(SHEETS_READONLY_SCOPE)
+            missing = sorted(req - effective_granted)
+            if not missing:
+                return acct.id
+            if preferred_account_id is not None or preferred_account_label is not None:
+                raise PolicyDeniedError(
+                    "MISSING_GOOGLE_SCOPE",
+                    f"Workspace account '{acct.label}' missing required scopes: {', '.join(missing)}. Click 'Upgrade Scopes' in Workspaces.",
+                )
+
+        raise PolicyDeniedError(
+            "MISSING_GOOGLE_SCOPE",
+            f"No active workspace_ops/both account holds required scopes: {', '.join(sorted(req))}. Click 'Upgrade Scopes' in Workspaces.",
+        )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from oas.config import DynamicConfigStore
+from oas.config import DynamicConfigStore, Settings
 from oas.db.uow import UoWFactory
 from oas.domain.models import RuntimeConfig
 from oas.infra.redis_client import EventBusClient
@@ -18,10 +18,12 @@ class ConfigService:
         uow_factory: UoWFactory,
         store: DynamicConfigStore,
         bus: EventBusClient,
+        settings: Settings | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._store = store
         self._bus = bus
+        self._settings = settings
 
     async def get_runtime_config(self) -> RuntimeConfig:
         """Return cached RuntimeConfig or load fresh snapshot from system_config."""
@@ -31,6 +33,44 @@ class ConfigService:
 
         async with self._uow_factory() as uow:
             raw, version = await uow.config.get_all()
+            if self._settings is not None:
+                if "require_verified_to_send" not in raw:
+                    raw["require_verified_to_send"] = self._settings.verify_require_verified_to_send
+                if "allow_risky_catchall" not in raw:
+                    raw["allow_risky_catchall"] = self._settings.verify_allow_risky_catchall
+                if "allow_high_confidence_mailto_guess" not in raw:
+                    raw["allow_high_confidence_mailto_guess"] = (
+                        self._settings.verify_allow_high_confidence_mailto_guess
+                    )
+                if "min_guess_deliverability_score" not in raw:
+                    raw["min_guess_deliverability_score"] = (
+                        self._settings.verify_min_guess_deliverability_score
+                    )
+                for cfg_key in (
+                    "browser_use_enabled",
+                    "browser_use_unlimited",
+                    "browser_use_mode",
+                    "browser_use_llm_provider",
+                    "browser_use_llm_model",
+                    "browser_use_headless",
+                    "browser_use_vision_enabled",
+                    "browser_use_otp_enabled",
+                    "browser_use_otp_account_label",
+                    "browser_use_allow_password_signup",
+                    "browser_use_non_captcha_max_retries",
+                    "browser_use_session_ttl_hours",
+                    "browser_use_daily_limit",
+                    "brand_profile_daily_limit",
+                    "directory_daily_limit",
+                    "contact_form_daily_limit",
+                    "github_pr_daily_limit",
+                    "listicle_daily_limit",
+                    "funnel_auto_discover_enabled",
+                    "funnel_auto_preview_enabled",
+                    "funnel_auto_execute_approved",
+                ):
+                    if cfg_key not in raw:
+                        raw[cfg_key] = getattr(self._settings, cfg_key)
         raw["version"] = version
         cfg = RuntimeConfig.model_validate(raw)
         self._store.set_cached(cfg)

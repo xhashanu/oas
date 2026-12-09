@@ -5,6 +5,22 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
 
+  oas-browser:
+    build:
+      context: .
+      dockerfile: deploy/browser/Dockerfile
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      OAS_BROWSER_RELAY_TOKEN: ${OAS_BROWSER_RELAY_TOKEN:-}
+      OAS_BROWSER_RELAY_REQUIRE_SYNC: "true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - oas_browser_profile:/data/browser_profile
+    networks:
+      - oas_internal
+
   oas-api:
     build: .
     restart: unless-stopped
@@ -13,13 +29,22 @@ services:
       OAS_REDIS_URL: redis://redis:6379/1
       OAS_API_HOST: 0.0.0.0
       OAS_API_PORT: 8766
+      OAS_SHARED_BROWSER_MODE: novnc_proxy
+      OAS_SHARED_BROWSER_CDP_URL: http://oas-browser:9222
+      OAS_SHARED_BROWSER_VNC_WS_URL: ws://oas-browser:6080/websockify
+      OAS_SHARED_BROWSER_VNC_READONLY_WS_URL: ws://oas-browser:6081/websockify
+      OAS_SHARED_BROWSER_RELAY_CONTROL_URL: http://oas-browser:8889
     command: ["sh", "-c", "oas db upgrade && oas api --host 0.0.0.0 --port 8766"]
     ports:
       - "8766:8766"
     volumes:
       - oas_data:/app/data
+    networks:
+      - default
+      - oas_internal
     depends_on:
       - redis
+      - oas-browser
 
   oas-mcp:
     build: .
@@ -43,11 +68,20 @@ services:
     env_file: .env
     environment:
       OAS_REDIS_URL: redis://redis:6379/1
+      OAS_SHARED_BROWSER_MODE: novnc_proxy
+      OAS_SHARED_BROWSER_CDP_URL: http://oas-browser:9222
+      OAS_SHARED_BROWSER_VNC_WS_URL: ws://oas-browser:6080/websockify
+      OAS_SHARED_BROWSER_VNC_READONLY_WS_URL: ws://oas-browser:6081/websockify
+      OAS_SHARED_BROWSER_RELAY_CONTROL_URL: http://oas-browser:8889
     command: ["oas", "worker", "--concurrency", "4"]
     volumes:
       - oas_data:/app/data
+    networks:
+      - default
+      - oas_internal
     depends_on:
       - oas-api
+      - oas-browser
 
   oas-telegram:
     build: .
@@ -61,5 +95,23 @@ services:
     depends_on:
       - oas-api
 
+  oas-scheduler:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OAS_REDIS_URL: redis://redis:6379/1
+    command: ["oas", "scheduler"]
+    volumes:
+      - oas_data:/app/data
+    depends_on:
+      - oas-api
+      - redis
+
+networks:
+  oas_internal:
+    driver: bridge
+
 volumes:
   oas_data:
+  oas_browser_profile:

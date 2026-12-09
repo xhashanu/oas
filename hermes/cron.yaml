@@ -4,6 +4,8 @@ mcp_server:
   http_url: http://127.0.0.1:8765/mcp
   auth_header: "Authorization: Bearer ${OAS_AGENT_KEY}"
   stdio_fallback:
+    # Linux/macOS with uv: command: uv, args: ["run", "oas", "mcp", "--transport", "stdio"]
+    # Windows .venv fallback: command: ".venv\\Scripts\\oas.exe", args: ["mcp", "--transport", "stdio"]
     command: uv
     args: ["run", "oas", "mcp", "--transport", "stdio"]
 
@@ -24,7 +26,7 @@ jobs:
     schedule: "*/15 9-18 * * 1-5"
     tool: outreach_send_approved
     arguments:
-      account_label: "outreach-primary"
+      account_label: "auto"
       limit: 5
       idempotency_key: "send-batch-${WINDOW_15M}"
 
@@ -36,21 +38,125 @@ jobs:
       idempotency_key: "discovery-${DATE_UTC}"
 
   - id: metrics_snapshot
-    schedule: "0 6 * * *"
+    # 07:05 IST (01:35 UTC) — daily 24h snapshot (also evaluates warmup graduation & purges expired cache)
+    schedule: "35 1 * * *"
     tool: metrics_snapshot_run
     arguments:
+      force: false
       idempotency_key: "snapshot-${DATE_UTC}"
+
+  - id: post_win_link_verify
+    # 08:45 IST (03:15 UTC) — safety sweep for overdue won prospect backlink checks
+    schedule: "15 3 * * *"
+    tool: jobs_enqueue
+    arguments:
+      job_type: "link_verify"
+      payload:
+        limit: 25
+      idempotency_key: "link-verify-${DATE_UTC}"
 
   - id: followup_candidates_check
     schedule: "0 9 * * 1-5"
-    tool: drafts_prepare_followup_candidates
+    tool: drafts_followup_batch
     arguments:
       limit: 25
+      template_variant: "auto"
     follow_up_prompt: >
-      Review candidates contacted 5+ days ago with no reply. Verify suppression_check
-      and create tailored step 2 drafts via drafts_create.
+      Auto-drafted Step 2/3 follow-ups for non-replied prospects past followup_wait_days.
+      Summarize newly created pending drafts for owner approval.
 
   - id: weekly_growth_brief
     schedule: "0 8 * * 1"
     tool: reporting_generate_weekly
     arguments: {}
+
+  # --- Growth OS Daily & Weekly Loops (IST schedules expressed in UTC) ---
+
+  - id: analytics_daily_sync
+    # 07:00 IST (01:30 UTC) — 24h server-side cooldown enforced via SyncGuard
+    schedule: "30 1 * * *"
+    tool: analytics_sync
+    arguments:
+      days_back: 5
+      inspect_limit: 20
+      force: false
+      idempotency_key: "analytics-${DATE_UTC}"
+    follow_up_prompt: >
+      Inspect any newly created 'gsc_anomaly' rows via bugs_list(source='gsc_anomaly', status='open').
+      If a high-traffic page dropped >30% WoW or failed URL inspection, investigate and draft a fix
+      via updater_dry_run before proposing deploy_pr_create.
+
+  - id: github_daily_sync
+    # 07:15 IST (01:45 UTC) — 24h cooldown + ETag If-None-Match (304 Not Modified)
+    schedule: "45 1 * * *"
+    tool: github_sync
+    arguments:
+      force: false
+      idempotency_key: "github-sync-${DATE_UTC}"
+
+  - id: goals_daily_evaluate_and_rollover
+    # 07:20 IST (01:50 UTC)
+    schedule: "50 1 * * *"
+    tool: goals_evaluate_and_rollover
+    arguments:
+      sync_workspace: false
+      idempotency_key: "goals-eval-${DATE_UTC}"
+
+  - id: workspace_ops_daily_mirror
+    # 07:30 IST (02:00 UTC) — SHA-256 dirty-hash check skips unchanged Calendar/Sheets writes
+    schedule: "0 2 * * *"
+    tool: workspace_sync_ops
+    arguments:
+      calendar: true
+      sheets: true
+      force: false
+      idempotency_key: "workspace-sync-${DATE_UTC}"
+
+  - id: workspace_token_health_daily
+    # 07:45 IST (02:15 UTC) — proactive Google OAuth refresh & revocation alerts
+    schedule: "15 2 * * *"
+    tool: workspace_token_health_check
+    arguments:
+      refresh_window_minutes: 30
+      idempotency_key: "token-health-${DATE_UTC}"
+
+  - id: weekly_seo_opportunities_scan
+    # Monday 09:00 IST (03:30 UTC)
+    schedule: "30 3 * * 1"
+    tool: seo_opportunities
+    arguments:
+      min_impressions: 300
+      max_ctr: 0.025
+      pos_min: 4.0
+      pos_max: 18.0
+      limit: 50
+    follow_up_prompt: >
+      Review top striking-distance (pos 4-18) and low-CTR (<2.5%) pages on toolbox24.org.
+      Preview title/meta/content improvements with updater_dry_run and open PRs via deploy_pr_create
+      or log execution tasks via goals_create / bugs_create.
+
+  - id: weekly_seo_audit_batch
+    # Monday 09:30 IST (04:00 UTC) — respects 24h per-URL SyncGuard cooldown (force=false)
+    schedule: "0 4 * * 1"
+    tool: seo_audit_run
+    arguments:
+      limit: 5
+      check_internal_links: true
+      force: false
+    follow_up_prompt: >
+      Inspect critical/high findings from seo_audit_run following hermes/skills/seo/*.md.
+      Dry-run safe root robots.txt / llms.txt or shared PHP fixes with seo_audit_propose_pr(dry_run=true)
+      and review non-top-500 intentional noindex boundaries cleanly.
+
+  - id: backlinks_funnel_automation
+    # Every 6h (00:30, 06:30, 12:30, 18:30 UTC) — multi-funnel discovery, free Playwright dry-run previews & tier-gated execution
+    schedule: "30 */6 * * *"
+    tool: backlinks_run_automation
+    arguments:
+      seed_topic: "online converter utilities"
+      limit_per_funnel: 4
+      discovery_source: "auto"
+      retry_failed: false
+    follow_up_prompt: >
+      Review newly discovered brand_profile, directory_launchpad, github_awesome, and contact_form candidates.
+      Keep Tier 1 human-approval gates strict; surface pending_approval and needs_human_action items cleanly.

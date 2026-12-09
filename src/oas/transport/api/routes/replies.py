@@ -17,6 +17,9 @@ router = APIRouter(prefix="/replies", tags=["replies"])
 class HandleReplyRequest(BaseModel):
     action: ReplyAction
     notes: str | None = None
+    operations: list[dict[str, Any]] | None = None
+    branch_name: str | None = None
+    dry_run: bool = True
 
 
 @router.get("")
@@ -46,6 +49,9 @@ async def handle_reply(
         reply_id,
         action=body.action,
         notes=body.notes,
+        operations=body.operations,
+        branch_name=body.branch_name,
+        dry_run=body.dry_run,
         actor_id=principal.sub,
         actor_scope=",".join(sorted(principal.scopes)),
         correlation_id=corr_id,

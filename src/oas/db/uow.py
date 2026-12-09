@@ -8,20 +8,35 @@ from types import TracebackType
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from oas.db.repositories import (
+    AnalyticsRepository,
+    ApiCacheRepository,
     AuditRepository,
+    BacklinkActionRepository,
+    BacklinkBrowserSessionRepository,
+    BugReportRepository,
+    CodebasePrRepository,
     ConfigRepository,
+    DomainEmailIntelRepository,
     DraftRepository,
+    GoalRepository,
     JobRepository,
     MetricsRepository,
     OAuthStateRepository,
     OutboxRepository,
     OutreachRepository,
+    PortalCredentialRepository,
     ProspectRepository,
     QueryRepository,
     ReplyRepository,
+    SeoAuditRepository,
+    SeoPrLiftRepository,
+    SharedBrowserLeaseRepository,
     SuppressionRepository,
+    SyncStateRepository,
+    TargetDomainRepository,
     WorkerHeartbeatRepository,
     WorkspaceAccountRepository,
+    WorkspaceSyncBindingRepository,
 )
 
 
@@ -34,7 +49,11 @@ class AsyncUnitOfWork:
 
         self.workspaces: WorkspaceAccountRepository
         self.oauth_states: OAuthStateRepository
+        self.sync_bindings: WorkspaceSyncBindingRepository
+        self.backlinks: BacklinkActionRepository
+        self.backlink_sessions: BacklinkBrowserSessionRepository
         self.prospects: ProspectRepository
+        self.domain_intel: DomainEmailIntelRepository
         self.drafts: DraftRepository
         self.outreach: OutreachRepository
         self.replies: ReplyRepository
@@ -44,8 +63,19 @@ class AsyncUnitOfWork:
         self.workers: WorkerHeartbeatRepository
         self.config: ConfigRepository
         self.metrics: MetricsRepository
+        self.analytics: AnalyticsRepository
+        self.goals: GoalRepository
+        self.bugs: BugReportRepository
+        self.prs: CodebasePrRepository
         self.audit: AuditRepository
         self.outbox: OutboxRepository
+        self.sync_state: SyncStateRepository
+        self.api_cache: ApiCacheRepository
+        self.seo_audits: SeoAuditRepository
+        self.pr_lift: SeoPrLiftRepository
+        self.shared_browser: SharedBrowserLeaseRepository
+        self.target_domains: TargetDomainRepository
+        self.portal_credentials: PortalCredentialRepository
 
     @property
     def session(self) -> AsyncSession:
@@ -58,7 +88,11 @@ class AsyncUnitOfWork:
         s = self._session
         self.workspaces = WorkspaceAccountRepository(s)
         self.oauth_states = OAuthStateRepository(s)
+        self.sync_bindings = WorkspaceSyncBindingRepository(s)
+        self.backlinks = BacklinkActionRepository(s)
+        self.backlink_sessions = BacklinkBrowserSessionRepository(s)
         self.prospects = ProspectRepository(s)
+        self.domain_intel = DomainEmailIntelRepository(s)
         self.drafts = DraftRepository(s)
         self.outreach = OutreachRepository(s)
         self.replies = ReplyRepository(s)
@@ -68,8 +102,19 @@ class AsyncUnitOfWork:
         self.workers = WorkerHeartbeatRepository(s)
         self.config = ConfigRepository(s)
         self.metrics = MetricsRepository(s)
+        self.analytics = AnalyticsRepository(s)
+        self.goals = GoalRepository(s)
+        self.bugs = BugReportRepository(s)
+        self.prs = CodebasePrRepository(s)
         self.audit = AuditRepository(s)
         self.outbox = OutboxRepository(s)
+        self.sync_state = SyncStateRepository(s)
+        self.api_cache = ApiCacheRepository(s)
+        self.seo_audits = SeoAuditRepository(s)
+        self.pr_lift = SeoPrLiftRepository(s)
+        self.shared_browser = SharedBrowserLeaseRepository(s)
+        self.target_domains = TargetDomainRepository(s)
+        self.portal_credentials = PortalCredentialRepository(s)
         return self
 
     async def commit(self) -> None:

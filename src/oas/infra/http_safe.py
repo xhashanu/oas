@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from dataclasses import dataclass
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -89,6 +91,36 @@ class SafeHttpResponse:
     status_code: int
     headers: dict[str, str]
     text: str
+    redirect_chain: list[dict[str, Any]] = field(default_factory=list)
+
+
+class DomainPolitenessLimiter:
+    """Per-domain async crawl politeness limiter enforcing minimum delay between requests."""
+
+    def __init__(self, *, min_interval_seconds: float = 0.25) -> None:
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._next_allowed: dict[str, float] = {}
+
+    async def wait_turn(self, url_or_host: str) -> None:
+        if self._min_interval <= 0.0:
+            return
+        parsed = urlparse(url_or_host)
+        host = (parsed.hostname or url_or_host).strip().lower() or "default"
+        lock = self._locks[host]
+        async with lock:
+            now = time.monotonic()
+            target = self._next_allowed.get(host, 0.0)
+            if target > now:
+                await asyncio.sleep(target - now)
+            self._next_allowed[host] = time.monotonic() + self._min_interval
+
+    def note_backoff(self, url_or_host: str, seconds: float) -> None:
+        parsed = urlparse(url_or_host)
+        host = (parsed.hostname or url_or_host).strip().lower() or "default"
+        until = time.monotonic() + max(0.0, float(seconds))
+        if until > self._next_allowed.get(host, 0.0):
+            self._next_allowed[host] = until
 
 
 class SafeHttpClient:
@@ -117,18 +149,23 @@ class SafeHttpClient:
         url: str,
         *,
         max_read_bytes: int | None = None,
+        timeout: float | None = None,
+        respect_politeness: bool = True,
     ) -> SafeHttpResponse:
         """Perform SSRF-validated HTTP request with manual redirect validation."""
+        _ = respect_politeness
         current_url = url
         cap = max_read_bytes if max_read_bytes is not None else self._max_bytes
+        req_timeout = httpx.Timeout(timeout, connect=min(5.0, timeout)) if timeout is not None else self._timeout
         client = self._external_client or httpx.AsyncClient(
-            timeout=self._timeout,
+            timeout=req_timeout,
             follow_redirects=False,
         )
         close_after = self._external_client is None
 
         try:
-            for _hop in range(MAX_REDIRECTS + 1):
+            redirect_chain: list[dict[str, Any]] = []
+            for hop in range(MAX_REDIRECTS + 1):
                 validated_url, host, port = validate_http_url(current_url)
                 pinned_ip = await resolve_and_validate_host(host, port)
 
@@ -161,8 +198,18 @@ class SafeHttpClient:
                                 status_code=resp.status_code,
                                 headers=dict(resp.headers),
                                 text="",
+                                redirect_chain=redirect_chain,
                             )
-                        current_url = urljoin(validated_url, location)
+                        next_url = urljoin(validated_url, location)
+                        redirect_chain.append(
+                            {
+                                "hop": hop + 1,
+                                "status_code": resp.status_code,
+                                "from_url": validated_url,
+                                "to_url": next_url,
+                            }
+                        )
+                        current_url = next_url
                         continue
 
                     chunks: list[bytes] = []
@@ -185,6 +232,7 @@ class SafeHttpClient:
                         status_code=resp.status_code,
                         headers={k.lower(): v for k, v in resp.headers.items()},
                         text=raw.decode(charset, errors="replace"),
+                        redirect_chain=redirect_chain,
                     )
 
             raise SSRFBlockedError(f"Exceeded max redirects ({MAX_REDIRECTS}) for '{url}'")
@@ -192,8 +240,35 @@ class SafeHttpClient:
             if close_after:
                 await client.aclose()
 
-    async def get(self, url: str, *, max_read_bytes: int | None = None) -> SafeHttpResponse:
-        return await self.request("GET", url, max_read_bytes=max_read_bytes)
+    async def get(
+        self,
+        url: str,
+        *,
+        max_read_bytes: int | None = None,
+        max_bytes: int | None = None,
+        timeout: float | None = None,
+        respect_politeness: bool = True,
+    ) -> SafeHttpResponse:
+        effective_cap = max_read_bytes if max_read_bytes is not None else max_bytes
+        return await self.request(
+            "GET",
+            url,
+            max_read_bytes=effective_cap,
+            timeout=timeout,
+            respect_politeness=respect_politeness,
+        )
 
-    async def head(self, url: str) -> SafeHttpResponse:
-        return await self.request("HEAD", url, max_read_bytes=0)
+    async def head(
+        self,
+        url: str,
+        *,
+        timeout: float | None = None,
+        respect_politeness: bool = True,
+    ) -> SafeHttpResponse:
+        return await self.request(
+            "HEAD",
+            url,
+            max_read_bytes=0,
+            timeout=timeout,
+            respect_politeness=respect_politeness,
+        )

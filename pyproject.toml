@@ -34,11 +34,21 @@ dependencies = [
     "typer>=0.13.0",
     "tzdata>=2024.1",
     "pyyaml>=6.0.0",
+    "websockets>=13.0",
+    "socksio>=1.0.0",
+    "python-socks[asyncio]>=2.5",
 ]
 
 [project.optional-dependencies]
 postgres = ["asyncpg>=0.30.0"]
 mariadb = ["aiomysql>=0.2.0"]
+spa = ["playwright==1.65.3"]
+browser = [
+    "browser-use==1.0.12",
+    "browser-harness==0.1.16",
+    "cdp-use==1.4.5",
+    "playwright==1.65.3",
+]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
@@ -62,6 +72,7 @@ where = ["src"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+extend-exclude = ["vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "C4", "PTH", "T20"]
@@ -73,6 +84,7 @@ strict = true
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+exclude = ["^vendor/"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
@@ -81,6 +93,14 @@ module = [
     "google_auth_oauthlib.*",
     "bs4.*",
     "dns.*",
+    "yaml",
+    "yaml.*",
+    "browser_use",
+    "browser_use.*",
+    "playwright",
+    "playwright.*",
+    "python_socks",
+    "python_socks.*",
 ]
 ignore_missing_imports = true
 

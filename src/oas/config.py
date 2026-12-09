@@ -8,6 +8,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -76,6 +77,9 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr | None = None
     jwt_ttl_seconds: int = 3600
     vault_key: SecretStr | None = None
+    auth_login_rate_limit: int = Field(default=10, ge=1, le=1000)
+    auth_login_window_seconds: int = Field(default=60, ge=5, le=3600)
+    trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
 
     # Google Workspace Internal OAuth 2.0 Web App
     google_oauth_client_id: str | None = None
@@ -108,6 +112,110 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
 
+    # Growth OS: Analytics (GA4 + GSC), Workspace Sync, Goals & Optional DataForSEO
+    ga4_property_id: str | None = None
+    gsc_site_url: str | None = None
+    gsc_inspect_daily_limit: int = Field(default=100, ge=1, le=2000)
+    goal_timezone: str = "Asia/Kolkata"
+    google_calendar_id: str | None = None
+    google_sheet_id: str | None = None
+    dataforseo_login: str | None = None
+    dataforseo_password: SecretStr | None = None
+    dataforseo_daily_request_limit: int = Field(default=50, ge=1, le=1000)
+
+    # Sync Freshness Cooldowns & API Response Cache
+    sync_cooldown_analytics_hours: int = Field(default=24, ge=0, le=168)
+    sync_cooldown_snapshot_hours: int = Field(default=24, ge=0, le=168)
+    sync_cooldown_github_hours: int = Field(default=24, ge=0, le=168)
+    sync_cooldown_workspace_ops_hours: int = Field(default=24, ge=0, le=168)
+    search_cache_ttl_hours: int = Field(default=24, ge=0, le=168)
+    mailbox_list_cache_seconds: int = Field(default=45, ge=0, le=3600)
+    gmail_msg_cache_ttl_days: int = Field(default=7, ge=1, le=90)
+
+    # Lychee (Rust broken-link & outbound link verifier)
+    lychee_bin: str = "lychee"
+    lychee_cache_dir: Path = Path("./data/lychee-cache")
+    lychee_max_links_per_page: int = Field(default=200, ge=10, le=1000)
+
+    # Sellbird-style Anti-Bounce Email Verification
+    reoon_api_key: SecretStr | None = None
+    zerobounce_api_key: SecretStr | None = None
+    emailverify_api_key: SecretStr | None = None
+    verify_require_verified_to_send: bool = True
+    verify_allow_risky_catchall: bool = False
+    verify_allow_high_confidence_mailto_guess: bool = False
+    verify_min_guess_deliverability_score: float = Field(default=0.75, ge=0.0, le=1.0)
+    verify_api_min_pre_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    verify_smtp_control_probe: bool = False
+    verify_api_daily_limit: int = Field(default=100, ge=1, le=10000)
+    verify_cache_ttl_days: int = Field(default=30, ge=1, le=365)
+
+    # Discovery Brand Mention Filtering
+    brand_mention_exclude_domains: list[str] = Field(default_factory=list)
+
+    # Claude-SEO On-Page & 5-Pillar GEO Auditing
+    seo_audit_cooldown_hours: int = Field(default=24, ge=0, le=168)
+    seo_audit_max_batch: int = Field(default=25, ge=1, le=100)
+    site_public_dir: str = "."
+    site_migrations_dir: str = "app/includes/migrations"
+    pagespeed_api_key: SecretStr | None = None
+    pagespeed_enabled: bool = True
+    pagespeed_daily_limit: int = Field(default=100, ge=1, le=25000)
+    sitemap_probe_limit: int = Field(default=50, ge=1, le=500)
+
+    # Fallback Scheduler & Hermes Passive Coordination
+    scheduler_hermes_grace_minutes: int = Field(default=20, ge=0, le=1440)
+
+    # Multi-Funnel Backlinks & Sandboxed Browser-Use v1.0
+    browser_use_enabled: bool = True
+    browser_use_unlimited: bool = True
+    browser_use_mode: Literal["agent"] = "agent"
+    browser_use_llm_provider: Literal["gemini", "openai", "anthropic", "ollama", "browser_use"] = "gemini"
+    browser_use_llm_model: str = "gemini-2.5-flash"
+    browser_use_llm_api_key: SecretStr | None = None
+    browser_use_llm_base_url: str | None = None
+    browser_use_headless: bool = True
+    browser_use_vision_enabled: bool = True
+    browser_use_otp_enabled: bool = True
+    browser_use_otp_account_label: str | None = None
+    browser_use_allow_password_signup: bool = False
+    browser_use_otp_initial_delay_seconds: int = Field(default=8, ge=0, le=60)
+    browser_use_otp_poll_attempts: int = Field(default=6, ge=1, le=20)
+    browser_use_otp_poll_interval_seconds: int = Field(default=15, ge=5, le=60)
+    browser_use_non_captcha_max_retries: int = Field(default=2, ge=0, le=5)
+    browser_use_session_ttl_hours: int = Field(default=72, ge=1, le=720)
+    browser_use_allow_interactive_handoff: bool = True
+    browser_use_max_steps: int = Field(default=20, ge=3, le=60)
+    browser_use_timeout_seconds: int = Field(default=180, ge=30, le=600)
+    browser_use_daily_limit: int = Field(default=15, ge=0, le=100000)
+    brand_profile_daily_limit: int = Field(default=15, ge=0, le=10000)
+    directory_daily_limit: int = Field(default=8, ge=0, le=10000)
+    contact_form_daily_limit: int = Field(default=10, ge=0, le=10000)
+    github_pr_daily_limit: int = Field(default=3, ge=0, le=1000)
+    listicle_daily_limit: int = Field(default=10, ge=0, le=10000)
+    funnel_auto_discover_enabled: bool = True
+    funnel_auto_preview_enabled: bool = True
+    funnel_auto_execute_approved: bool = True
+    funnel_auto_approve_safe_directories: bool = False
+    brand_kit_seed_path: Path = Path("./data/brand_kit.json")
+    brand_kit_assets_dir: Path = Path("./data/brand_kit/assets")
+    backlink_screenshots_dir: Path = Path("./data/screenshots/backlink_actions")
+
+    # Shared Persistent Server-Hosted Browser & Fail-Closed Proxy Relay
+    shared_browser_enabled: bool = False
+    shared_browser_mode: Literal["novnc_proxy", "cdp_screencast"] = "cdp_screencast"
+    shared_browser_cdp_url: str = "http://127.0.0.1:9222"
+    shared_browser_vnc_ws_url: str = "ws://127.0.0.1:6080/websockify"
+    shared_browser_vnc_readonly_ws_url: str = "ws://127.0.0.1:6081/websockify"
+    shared_browser_profile_dir: Path = Path("./data/browser_profile")
+    shared_browser_human_idle_minutes: int = Field(default=15, ge=2, le=120)
+    shared_browser_auto_start_local: bool = True
+    shared_browser_proxy_relay_port: int = Field(default=8888, ge=1024, le=65535)
+    shared_browser_relay_control_url: str = "http://127.0.0.1:8889"
+    browser_relay_token: SecretStr | None = None
+    browser_relay_require_sync: bool = True
+    browser_proxy_allow_local_upstream: bool = True
+
     @field_validator(
         "unsubscribe_email",
         "redis_url",
@@ -131,12 +239,38 @@ class Settings(BaseSettings):
         "google_cse_api_key",
         "google_cse_cx",
         "llm_api_key",
+        "ga4_property_id",
+        "gsc_site_url",
+        "google_calendar_id",
+        "google_sheet_id",
+        "dataforseo_login",
+        "dataforseo_password",
+        "reoon_api_key",
+        "zerobounce_api_key",
+        "emailverify_api_key",
+        "pagespeed_api_key",
+        "browser_use_llm_api_key",
+        "browser_use_llm_base_url",
+        "browser_use_otp_account_label",
+        "browser_relay_token",
         mode="before",
     )
     @classmethod
     def _empty_str_to_none(cls, v: Any) -> Any:
         if isinstance(v, str) and not v.strip():
             return None
+        return v
+
+    @field_validator("browser_use_mode", mode="before")
+    @classmethod
+    def _normalize_browser_use_mode(cls, v: Any) -> str:
+        return "agent"
+
+    @field_validator("browser_use_llm_provider", mode="before")
+    @classmethod
+    def _normalize_browser_use_provider(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower() or "gemini"
         return v
 
     @field_validator("env", mode="before")
@@ -147,6 +281,57 @@ class Settings(BaseSettings):
             lowered = v.strip().lower()
             return mapping.get(lowered, lowered)
         return v
+
+    @field_validator("brand_mention_exclude_domains", mode="before")
+    @classmethod
+    def _parse_exclude_domains(cls, v: Any) -> list[str]:
+        if v is None or v == "":
+            return []
+        if isinstance(v, str):
+            raw_items = v.split(",")
+        elif isinstance(v, (list, tuple, set)):
+            raw_items = [str(item) for item in v]
+        else:
+            return []
+        cleaned: list[str] = []
+        for item in raw_items:
+            dom = item.strip().lower().removeprefix("http://").removeprefix("https://").split("/", 1)[0]
+            if dom and dom not in cleaned:
+                cleaned.append(dom)
+        return cleaned
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def _parse_trusted_proxies(cls, v: Any) -> list[str]:
+        if v is None or v == "":
+            return ["127.0.0.1", "::1"]
+        if isinstance(v, str):
+            raw_items = v.split(",")
+        elif isinstance(v, (list, tuple, set)):
+            raw_items = [str(item) for item in v]
+        else:
+            return ["127.0.0.1", "::1"]
+        return [item.strip() for item in raw_items if item.strip()]
+
+    @field_validator("ga4_property_id")
+    @classmethod
+    def _normalize_ga4_property_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned.startswith("properties/"):
+            cleaned = cleaned.removeprefix("properties/")
+        return cleaned or None
+
+    @field_validator("goal_timezone")
+    @classmethod
+    def _validate_goal_timezone(cls, v: str) -> str:
+        cleaned = v.strip()
+        try:
+            ZoneInfo(cleaned)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Invalid IANA timezone '{v}' for OAS_GOAL_TIMEZONE") from exc
+        return cleaned
 
     @field_validator("owner_name")
     @classmethod
@@ -178,10 +363,19 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "OAS_PUBLIC_BASE_URL must use https:// in prod for RFC 8058 unsubscribe"
                 )
+            if self.shared_browser_enabled and (
+                self.browser_relay_token is None
+                or len(self.browser_relay_token.get_secret_value()) < 24
+            ):
+                raise ValueError(
+                    "OAS_BROWSER_RELAY_TOKEN must be set (>= 24 chars) in prod when OAS_SHARED_BROWSER_ENABLED=true"
+                )
         else:
             for field_name in secret_fields:
                 if getattr(self, field_name) is None:
                     setattr(self, field_name, SecretStr(secrets.token_urlsafe(32)))
+            if self.browser_relay_token is None:
+                self.browser_relay_token = SecretStr(secrets.token_urlsafe(32))
             if self.vault_key is None or not self.vault_key.get_secret_value().strip():
                 self.vault_key = SecretStr(Fernet.generate_key().decode("ascii"))
             else:

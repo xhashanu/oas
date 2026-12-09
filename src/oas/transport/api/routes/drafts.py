@@ -17,8 +17,14 @@ class CreateDraftRequest(BaseModel):
     prospect_id: int
     step_number: int = 1
     sender_domain: str | None = None
+    template_variant: str | None = None
     custom_subject: str | None = None
     custom_body: str | None = None
+
+
+class FollowupBatchRequest(BaseModel):
+    limit: int = 25
+    template_variant: str = "auto"
 
 
 class EditDraftRequest(BaseModel):
@@ -36,7 +42,7 @@ class DirectSendRequest(BaseModel):
 
 
 class BatchSendRequest(BaseModel):
-    account_label: str
+    account_label: str = "auto"
     limit: int = 5
 
 
@@ -80,6 +86,23 @@ async def get_followup_candidates(
     return {"candidates": items}
 
 
+@router.post("/followup-batch")
+async def run_followup_batch(
+    request: Request,
+    body: FollowupBatchRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    opts = body or FollowupBatchRequest()
+    return await get_container(request).drafts.run_followup_draft_batch(
+        limit=max(1, min(opts.limit, 100)),
+        template_variant=opts.template_variant,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
 @router.patch("/{draft_id}")
 async def edit_draft(
     draft_id: int,
@@ -92,6 +115,21 @@ async def edit_draft(
         draft_id,
         subject=body.subject,
         body_text=body.body_text,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/{draft_id}/lint")
+async def lint_draft(
+    draft_id: int,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).drafts.run_draft_lint(
+        draft_id,
         actor_id=principal.sub,
         actor_scope=",".join(sorted(principal.scopes)),
         correlation_id=corr_id,

@@ -64,6 +64,13 @@ async def _create_approved_prospect_and_draft(
         actor_scope="agent:execute",
         correlation_id=f"p-{domain}",
     )
+    async with container.uow_factory() as uow:
+        await uow.prospects.update_fields(
+            int(prospect["id"]),
+            email_verification_status="verified",
+            email_verification_provider="test_fixture",
+            email_verified_at=utcnow(),
+        )
     draft = await container.drafts.create_draft(
         prospect_id=int(prospect["id"]),
         step_number=step_number,

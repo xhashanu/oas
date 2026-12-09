@@ -1,5 +1,22 @@
 import React, { useEffect, useState } from "react";
-import { Play, Search, Trash2 } from "lucide-react";
+import { Play, RefreshCw, Search, ShieldBan, Trash2 } from "lucide-react";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
+import { Link } from "@astryxdesign/core/Link";
+import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Section } from "@astryxdesign/core/Section";
+import { Selector } from "@astryxdesign/core/Selector";
+import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import {
   api,
   QueryItem,
@@ -7,16 +24,44 @@ import {
   SuppressionItem,
   TestSearchResultItem,
 } from "../api/client";
-import { Card, formatTime } from "../components/ui";
+import { formatTime } from "../components/ui";
+
+const QUERY_CATEGORY_OPTIONS = [
+  { value: "broken_link", label: "Broken Link (Anchor)" },
+  { value: "libguide", label: "LibGuide (Broken Link)" },
+  { value: "brand_mention", label: "Unlinked Brand Mention" },
+  { value: "competitor_resource", label: "Competitor Resource" },
+  { value: "topic_match", label: "Topic Context Match" },
+];
+
+const QUERY_CATEGORY_FILTER_OPTIONS = [
+  { value: "all", label: "All Modes" },
+  ...QUERY_CATEGORY_OPTIONS,
+];
+
+const QUERY_HINTS: Record<string, string> = {
+  broken_link: 'e.g. intitle:"resources" "unit conversion" site:.edu',
+  libguide: 'e.g. "libguides" "unit converter" site:.edu',
+  brand_mention: 'e.g. "Toolbox24" -site:toolbox24.org',
+  competitor_resource: "e.g. unitconverters.net or torque converter",
+  topic_match: 'e.g. intitle:"physics formulas" "calculators" site:.edu',
+};
 
 export function QueriesSuppressionView({
   onNotify,
+  mode = "all",
+  embedded = false,
 }: {
   onNotify: (msg: string, kind?: "info" | "error") => void;
+  mode?: "all" | "discovery" | "suppression";
+  embedded?: boolean;
 }) {
   const [queries, setQueries] = useState<QueryItem[]>([]);
   const [suppressions, setSuppressions] = useState<SuppressionItem[]>([]);
   const [queryText, setQueryText] = useState("");
+  const [queryCategory, setQueryCategory] = useState("broken_link");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [runningMode, setRunningMode] = useState(false);
   const [supValue, setSupValue] = useState("");
   const [checkResult, setCheckResult] = useState<string | null>(null);
   const [searchStatus, setSearchStatus] = useState<SearchStatusResponse | null>(null);
@@ -24,7 +69,13 @@ export function QueriesSuppressionView({
   const [testProvider, setTestProvider] = useState("");
   const [testResults, setTestResults] = useState<TestSearchResultItem[] | null>(null);
   const [usedProvider, setUsedProvider] = useState<string | null>(null);
+  const [testCached, setTestCached] = useState<boolean>(false);
+  const [bypassCache, setBypassCache] = useState<boolean>(false);
   const [searching, setSearching] = useState(false);
+
+  const [pendingDelete, setPendingDelete] = useState<
+    { kind: "query" | "suppression"; id: number; label: string } | null
+  >(null);
 
   const load = async () => {
     try {
@@ -50,9 +101,11 @@ export function QueriesSuppressionView({
         query: testQuery.trim(),
         limit: 10,
         provider_hint: testProvider || null,
+        bypass_cache: bypassCache,
       });
       setTestResults(res.results);
       setUsedProvider(res.provider_used);
+      setTestCached(Boolean(res.cached));
       setSearchStatus(res.status);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Search test failed", "error");
@@ -69,12 +122,31 @@ export function QueriesSuppressionView({
     e.preventDefault();
     if (!queryText.trim()) return;
     try {
-      await api.createQuery({ query_text: queryText.trim(), category: "broken_link" });
+      await api.createQuery({ query_text: queryText.trim(), category: queryCategory });
       setQueryText("");
-      onNotify("Query added");
+      onNotify(`Query added (${queryCategory})`);
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to add query", "error");
+    }
+  };
+
+  const handleRunModeNow = async () => {
+    setRunningMode(true);
+    try {
+      const res = await api.runDiscoveryMode({
+        mode: queryCategory === "libguide" ? "broken_link" : queryCategory,
+        target: queryText.trim() || null,
+        limit: 10,
+        persist: true,
+      });
+      const createdCount = Number(res.prospects_created ?? 0);
+      onNotify(`Discovery (${queryCategory}) completed: ${createdCount} new prospect(s)`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Discovery mode run failed", "error");
+    } finally {
+      setRunningMode(false);
     }
   };
 
@@ -114,186 +186,382 @@ export function QueriesSuppressionView({
     }
   };
 
+  const confirmRemove = async () => {
+    if (!pendingDelete) return;
+    try {
+      if (pendingDelete.kind === "query") {
+        await api.deleteQuery(pendingDelete.id);
+        onNotify("Query deleted");
+      } else {
+        await api.deleteSuppression(pendingDelete.id);
+        onNotify("Removed from suppression list");
+      }
+      setPendingDelete(null);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Removal failed", "error");
+    }
+  };
+
+  const providerOptions = [
+    { value: "", label: "Auto Router" },
+    ...(searchStatus?.providers ?? []).map((p) => ({ value: p, label: p })),
+  ];
+
   return (
-    <div className="space-y-6">
-      <Card
-        title="Search Providers & Google Custom Search Quota (100/day PT)"
-        subtitle={
-          searchStatus
-            ? `Active providers: ${searchStatus.providers.join(" -> ")} · Resets midnight America/Los_Angeles`
-            : "Loading search quota..."
-        }
-        actions={
-          searchStatus && (
-            <span
-              className={`px-2.5 py-1 rounded-lg border text-xs font-mono ${
-                searchStatus.google_cse.enabled
-                  ? searchStatus.google_cse.remaining > 0
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                    : "bg-amber-50 border-amber-200 text-amber-800"
-                  : "bg-slate-50 border-slate-200 text-slate-600"
-              }`}
-            >
-              Google CSE ({searchStatus.google_cse.date_pt} PT): {searchStatus.google_cse.used} /{" "}
-              {searchStatus.google_cse.daily_limit} used ({searchStatus.google_cse.remaining} left)
-            </span>
-          )
-        }
-      >
-        <form onSubmit={handleTestSearch} className="flex flex-wrap gap-2">
-          <input
-            value={testQuery}
-            onChange={(e) => setTestQuery(e.target.value)}
-            placeholder='Run live search test (e.g. "unit converter" site:.edu)'
-            className="flex-1 min-w-[240px] px-3 py-2 border border-slate-300 rounded-lg text-xs"
-          />
-          <select
-            value={testProvider}
-            onChange={(e) => setTestProvider(e.target.value)}
-            className="px-2.5 py-2 border border-slate-300 rounded-lg text-xs bg-white"
-          >
-            <option value="">Auto Router</option>
-            {(searchStatus?.providers ?? []).map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-          <button
-            type="submit"
-            disabled={searching}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium"
-          >
-            <Search className="w-3.5 h-3.5" /> {searching ? "Searching..." : "Test Search"}
-          </button>
-        </form>
-        {testResults && (
-          <div className="mt-4 space-y-2">
-            <p className="text-xs text-slate-600">
-              Provider used: <span className="font-mono font-semibold">{usedProvider ?? "none"}</span> ·{" "}
-              {testResults.length} results
-            </p>
-            <div className="space-y-1.5 max-h-60 overflow-y-auto">
-              {testResults.map((r) => (
-                <div key={r.url} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
-                  <a
-                    href={r.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-semibold text-indigo-700 hover:underline"
-                  >
-                    {r.rank}. {r.title || r.url}
-                  </a>
-                  <p className="text-[11px] font-mono text-slate-500 truncate">{r.url}</p>
-                  {r.snippet && <p className="text-slate-600 mt-0.5">{r.snippet}</p>}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </Card>
+    <Layout
+      height="auto"
+      padding={0}
+      header={
+        embedded ? undefined : (
+          <LayoutHeader hasDivider>
+            <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
+              <VStack gap={0.5}>
+                <Heading level={1}>Queries &amp; Suppression Control</Heading>
+                <Text type="supporting" color="secondary">
+                  Google CSE 100/day PT quota, live discovery tester, SSRF-safe query queue, and global blocklist
+                </Text>
+              </VStack>
+              <Button
+                variant="ghost"
+                size="sm"
+                isIconOnly
+                label="Refresh queries and suppression"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                onClick={() => void load()}
+              />
+            </HStack>
+          </LayoutHeader>
+        )
+      }
+      content={
+        <LayoutContent padding={0}>
+          <VStack gap={5}>
+            {/* Search Providers & Google CSE Quota */}
+            {(mode === "all" || mode === "discovery") && (
+            <Card padding={5} elevation="low">
+              <VStack gap={4}>
+                <HStack justify="between" align="center" gap={3} wrap="wrap">
+                  <VStack gap={0.5}>
+                    <Heading level={3}>
+                      Search Providers &amp; Google Custom Search Quota (100/day PT)
+                    </Heading>
+                    <Text type="supporting" color="secondary">
+                      {searchStatus
+                        ? `Active providers: ${searchStatus.providers.join(" -> ")} · Resets midnight America/Los_Angeles`
+                        : "Loading search quota..."}
+                    </Text>
+                  </VStack>
+                  {searchStatus && (
+                    <div style={{ minWidth: 260 }}>
+                      <ProgressBar
+                        label={`Google CSE (${searchStatus.google_cse.date_pt} PT)`}
+                        value={searchStatus.google_cse.used}
+                        max={Math.max(1, searchStatus.google_cse.daily_limit)}
+                        hasValueLabel
+                        formatValueLabel={(v, m) => `${v}/${m} used`}
+                        variant={
+                          searchStatus.google_cse.enabled
+                            ? searchStatus.google_cse.remaining > 0
+                              ? "success"
+                              : "warning"
+                            : "neutral"
+                        }
+                      />
+                    </div>
+                  )}
+                </HStack>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <Card title="Discovery Query Queue" subtitle="SSRF-safe search queries run by workers">
-        <form onSubmit={addQuery} className="flex gap-2 mb-4">
-          <input
-            value={queryText}
-            onChange={(e) => setQueryText(e.target.value)}
-            placeholder='e.g. intitle:"resources" "unit conversion" site:.edu'
-            className="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-xs"
-          />
-          <button type="submit" className="px-3 py-2 rounded-lg bg-indigo-600 text-white text-xs font-medium">
-            Add Query
-          </button>
-        </form>
-        <div className="space-y-2">
-          {queries.map((q) => (
-            <div
-              key={q.id}
-              className="flex items-center justify-between gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50"
-            >
-              <div className="min-w-0">
-                <p className="text-xs font-mono text-slate-900 truncate">{q.query_text}</p>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Runs: {q.total_runs} · Prospects: {q.prospects_found} · Last: {formatTime(q.last_run_at)}
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  onClick={() => runQuery(q.id)}
-                  title="Run Discovery Now"
-                  className="p-1.5 rounded bg-slate-900 hover:bg-slate-800 text-white"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={async () => {
-                    await api.deleteQuery(q.id);
-                    await load();
-                  }}
-                  title="Delete Query"
-                  className="p-1.5 rounded border border-slate-300 hover:bg-rose-50 text-rose-600"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
-          {queries.length === 0 && <p className="text-xs text-slate-500">No queries configured.</p>}
-        </div>
-      </Card>
+                <Divider />
 
-      <Card title="Suppression List" subtitle="Email & parent-domain opt-out / bounce protection">
-        <form onSubmit={addSup} className="flex gap-2 mb-2">
-          <input
-            value={supValue}
-            onChange={(e) => setSupValue(e.target.value)}
-            placeholder="email@domain.edu or domain.edu"
-            className="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-xs"
-          />
-          <button
-            type="button"
-            onClick={checkSup}
-            className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium"
-          >
-            Check Chain
-          </button>
-          <button type="submit" className="px-3 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium">
-            Suppress
-          </button>
-        </form>
-        {checkResult && (
-          <div className="mb-3 text-xs px-3 py-2 rounded bg-slate-100 border border-slate-200 font-mono">
-            {checkResult}
-          </div>
-        )}
-        <div className="space-y-2 max-h-96 overflow-y-auto">
-          {suppressions.map((s) => (
-            <div
-              key={s.id}
-              className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 text-xs"
-            >
-              <div>
-                <span className="font-mono font-medium text-slate-900">{s.value}</span>
-                <span className="ml-2 text-slate-500">
-                  ({s.entry_type} · {s.reason})
-                </span>
-              </div>
-              <button
-                onClick={async () => {
-                  await api.deleteSuppression(s.id);
-                  await load();
-                }}
-                className="text-rose-600 hover:underline"
-              >
-                Remove
-              </button>
+                <form onSubmit={(e) => void handleTestSearch(e)}>
+                  <HStack gap={2} align="center" wrap="wrap">
+                    <div style={{ flex: "1 1 260px" }}>
+                      <TextInput
+                        label="Live search test query"
+                        isLabelHidden
+                        placeholder='Run live search test (e.g. "unit converter" site:.edu)'
+                        value={testQuery}
+                        onChange={(val) => setTestQuery(val)}
+                      />
+                    </div>
+                    <Selector
+                      label="Search provider"
+                      isLabelHidden
+                      width={160}
+                      options={providerOptions}
+                      value={testProvider}
+                      onChange={(val) => setTestProvider(val)}
+                    />
+                    <CheckboxInput
+                      label="Bypass 24h cache (live)"
+                      value={bypassCache}
+                      onChange={(checked) => setBypassCache(checked)}
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      isLoading={searching}
+                      isDisabled={searching}
+                      icon={<Search className="w-3.5 h-3.5" />}
+                      label={searching ? "Searching..." : "Test Search"}
+                    />
+                  </HStack>
+                </form>
+
+                {testResults && (
+                  <VStack gap={3}>
+                    <HStack gap={2} align="center">
+                      <Text type="supporting" color="secondary">
+                        Provider used: <Text type="code">{usedProvider ?? "none"}</Text> ·{" "}
+                        {testResults.length} results
+                      </Text>
+                      <Badge
+                        variant={testCached ? "success" : "info"}
+                        label={testCached ? "Cached (0 quota)" : "Live API"}
+                      />
+                    </HStack>
+                    <VStack gap={2} style={{ maxHeight: 280, overflowY: "auto" }}>
+                      {testResults.map((r) => (
+                        <Section key={r.url} variant="muted" padding={3}>
+                          <VStack gap={0.5}>
+                            <Link href={r.url} isExternalLink>
+                              {r.rank}. {r.title || r.url}
+                            </Link>
+                            <Text type="code" color="secondary" maxLines={1}>
+                              {r.url}
+                            </Text>
+                            {r.snippet && (
+                              <Text type="supporting" color="secondary">
+                                {r.snippet}
+                              </Text>
+                            )}
+                          </VStack>
+                        </Section>
+                      ))}
+                    </VStack>
+                  </VStack>
+                )}
+              </VStack>
+            </Card>
+            )}
+
+            {/* Discovery Query Queue + Suppression List */}
+            <div className={mode === "all" ? "grid grid-cols-1 lg:grid-cols-2 gap-5" : "grid grid-cols-1 gap-5"}>
+              {(mode === "all" || mode === "discovery") && (
+              <Card padding={5} elevation="low">
+                <VStack gap={4}>
+                  <HStack justify="between" align="center" gap={2} wrap="wrap">
+                    <VStack gap={0.5}>
+                      <Heading level={3}>Discovery Query Queue</Heading>
+                      <Text type="supporting" color="secondary">
+                        SSRF-safe search queries across broken links, brand mentions, competitors, and topics
+                      </Text>
+                    </VStack>
+                    <Selector
+                      label="Filter query mode"
+                      isLabelHidden
+                      size="sm"
+                      width={185}
+                      options={QUERY_CATEGORY_FILTER_OPTIONS}
+                      value={categoryFilter}
+                      onChange={(val) => setCategoryFilter(val)}
+                    />
+                  </HStack>
+
+                  <form onSubmit={(e) => void addQuery(e)}>
+                    <VStack gap={2}>
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <Selector
+                          label="Discovery mode"
+                          isLabelHidden
+                          size="sm"
+                          width={200}
+                          options={QUERY_CATEGORY_OPTIONS}
+                          value={queryCategory}
+                          onChange={(val) => setQueryCategory(val)}
+                        />
+                        <div style={{ flex: "1 1 200px" }}>
+                          <TextInput
+                            label="Discovery query"
+                            isLabelHidden
+                            placeholder={QUERY_HINTS[queryCategory] ?? QUERY_HINTS.broken_link}
+                            value={queryText}
+                            onChange={(val) => setQueryText(val)}
+                          />
+                        </div>
+                        <Button type="submit" variant="primary" label="Add Query" />
+                        <Button
+                          variant="secondary"
+                          isLoading={runningMode}
+                          isDisabled={
+                            runningMode ||
+                            (queryCategory !== "brand_mention" && !queryText.trim())
+                          }
+                          label={runningMode ? "Running..." : "Run Mode Now"}
+                          onClick={() => void handleRunModeNow()}
+                        />
+                      </HStack>
+                    </VStack>
+                  </form>
+
+                  <Divider />
+
+                  <VStack gap={2}>
+                    {queries
+                      .filter((q) => categoryFilter === "all" || q.category === categoryFilter)
+                      .map((q) => (
+                      <Section key={q.id} variant="muted" padding={3}>
+                        <HStack justify="between" align="center" gap={3}>
+                          <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
+                            <HStack gap={1.5} align="center">
+                              <Badge variant="info" label={q.category} />
+                              <Text type="code" maxLines={1}>
+                                {q.query_text}
+                              </Text>
+                            </HStack>
+                            <Text type="supporting" color="secondary" hasTabularNumbers>
+                              Runs: {q.total_runs} · Prospects: {q.prospects_found} · Last:{" "}
+                              {formatTime(q.last_run_at)}
+                            </Text>
+                          </VStack>
+                          <HStack gap={1.5} align="center">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              isIconOnly
+                              icon={<Play className="w-3.5 h-3.5" />}
+                              label="Run Discovery Now"
+                              tooltip="Run Discovery Now"
+                              onClick={() => void runQuery(q.id)}
+                            />
+                            <Button
+                              variant="destructive"
+                              size="sm"
+                              isIconOnly
+                              icon={<Trash2 className="w-3.5 h-3.5" />}
+                              label="Delete Query"
+                              tooltip="Delete Query"
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: "query",
+                                  id: q.id,
+                                  label: q.query_text,
+                                })
+                              }
+                            />
+                          </HStack>
+                        </HStack>
+                      </Section>
+                    ))}
+                    {queries.length === 0 && (
+                      <EmptyState title="No queries configured" isCompact />
+                    )}
+                  </VStack>
+                </VStack>
+              </Card>
+              )}
+
+              {(mode === "all" || mode === "suppression") && (
+              <Card padding={5} elevation="low">
+                <VStack gap={4}>
+                  <VStack gap={0.5}>
+                    <Heading level={3}>Suppression List</Heading>
+                    <Text type="supporting" color="secondary">
+                      Email &amp; parent-domain opt-out / bounce protection
+                    </Text>
+                  </VStack>
+
+                  <form onSubmit={(e) => void addSup(e)}>
+                    <HStack gap={2} align="center" wrap="wrap">
+                      <div style={{ flex: "1 1 180px" }}>
+                        <TextInput
+                          label="Email or domain to suppress"
+                          isLabelHidden
+                          placeholder="email@domain.edu or domain.edu"
+                          value={supValue}
+                          onChange={(val) => setSupValue(val)}
+                        />
+                      </div>
+                      <Button
+                        variant="secondary"
+                        label="Check Chain"
+                        onClick={() => void checkSup()}
+                      />
+                      <Button
+                        type="submit"
+                        variant="destructive"
+                        icon={<ShieldBan className="w-3.5 h-3.5" />}
+                        label="Suppress"
+                      />
+                    </HStack>
+                  </form>
+
+                  {checkResult && (
+                    <Banner
+                      status={checkResult.startsWith("SUPPRESSED") ? "warning" : "info"}
+                      container="card"
+                      title={checkResult}
+                    />
+                  )}
+
+                  <Divider />
+
+                  <VStack gap={2} style={{ maxHeight: 380, overflowY: "auto" }}>
+                    {suppressions.map((s) => (
+                      <Section key={s.id} variant="muted" padding={3}>
+                        <HStack justify="between" align="center" gap={2}>
+                          <HStack gap={2} align="center" wrap="wrap">
+                            <Text type="code">{s.value}</Text>
+                            <Badge variant="neutral" label={`${s.entry_type} · ${s.reason}`} />
+                          </HStack>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            label="Remove"
+                            onClick={() =>
+                              setPendingDelete({
+                                kind: "suppression",
+                                id: s.id,
+                                label: s.value,
+                              })
+                            }
+                          />
+                        </HStack>
+                      </Section>
+                    ))}
+                    {suppressions.length === 0 && (
+                      <EmptyState title="Suppression list is empty" isCompact />
+                    )}
+                  </VStack>
+                </VStack>
+              </Card>
+              )}
             </div>
-          ))}
-          {suppressions.length === 0 && <p className="text-xs text-slate-500">Suppression list is empty.</p>}
-        </div>
-      </Card>
-    </div>
-    </div>
+          </VStack>
+
+          <AlertDialog
+            isOpen={pendingDelete !== null}
+            onOpenChange={(open) => {
+              if (!open) setPendingDelete(null);
+            }}
+            title={
+              pendingDelete?.kind === "query"
+                ? "Delete Discovery Query?"
+                : "Remove Suppression Entry?"
+            }
+            description={
+              pendingDelete
+                ? `Remove "${pendingDelete.label}" permanently?`
+                : "Confirm removal."
+            }
+            actionLabel="Remove"
+            cancelLabel="Cancel"
+            actionVariant="destructive"
+            onAction={() => void confirmRemove()}
+          />
+        </LayoutContent>
+      }
+    />
   );
 }

@@ -47,6 +47,52 @@ class ProspectStatus(StrEnum):
     DISQUALIFIED = "disqualified"
 
 
+class LinkStatus(StrEnum):
+    PENDING = "pending"
+    LIVE = "live"
+    NOFOLLOW = "nofollow"
+    MISSING = "missing"
+    UNREACHABLE = "unreachable"
+
+
+class BacklinkFunnel(StrEnum):
+    BROKEN_LINK = "broken_link"
+    BRAND_PROFILE = "brand_profile"
+    DIRECTORY_LAUNCHPAD = "directory_launchpad"
+    CONTACT_FORM = "contact_form"
+    GITHUB_AWESOME = "github_awesome"
+    DEV_MARKETPLACE = "dev_marketplace"
+    EMBED_WIDGET = "embed_widget"
+    LISTICLE_ROUNDUP = "listicle_roundup"
+    DIGITAL_PR = "digital_pr"
+    WIKI_CITATION = "wiki_citation"
+    DATASET_MAGNET = "dataset_magnet"
+    SYNDICATION_RECLAIM = "syndication_reclaim"
+
+
+class BacklinkActionType(StrEnum):
+    BROWSER_FORM = "browser_form"
+    DIRECTORY_SUBMIT = "directory_submit"
+    PROFILE_CREATE = "profile_create"
+    GITHUB_PR = "github_pr"
+    EMAIL_OUTREACH = "email_outreach"
+    API_SYNDICATE = "api_syndicate"
+    DATASET_PUBLISH = "dataset_publish"
+    WIDGET_EMBED = "widget_embed"
+    HUMAN_CHECKLIST = "human_checklist"
+
+
+class BacklinkActionStatus(StrEnum):
+    DISCOVERED = "discovered"
+    PENDING_APPROVAL = "pending_approval"
+    APPROVED = "approved"
+    NEEDS_HUMAN_ACTION = "needs_human_action"
+    SUBMITTED = "submitted"
+    VERIFIED_LIVE = "verified_live"
+    REJECTED = "rejected"
+    FAILED = "failed"
+
+
 class DraftStatus(StrEnum):
     PENDING = "pending"
     APPROVED = "approved"
@@ -94,6 +140,13 @@ class ReplyAction(StrEnum):
     IGNORE = "ignore"
 
 
+class EmailVerificationStatus(StrEnum):
+    VERIFIED = "verified"
+    RISKY = "risky"
+    GUESS = "guess"
+    INVALID = "invalid"
+
+
 class SuppressionEntryType(StrEnum):
     EMAIL = "email"
     DOMAIN = "domain"
@@ -102,6 +155,7 @@ class SuppressionEntryType(StrEnum):
 class SuppressionReason(StrEnum):
     OPT_OUT = "opt_out"
     HARD_BOUNCE = "hard_bounce"
+    INVALID_VERIFICATION = "invalid_verification"
     POLICY = "policy"
     MANUAL = "manual"
     COMPLAINT = "complaint"
@@ -122,6 +176,106 @@ class OutboxEventStatus(StrEnum):
     FAILED = "failed"
 
 
+class GoalCadence(StrEnum):
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    MILESTONE = "milestone"
+
+
+class GoalType(StrEnum):
+    AUTOMATED_METRIC = "automated_metric"
+    CODEBASE_PR = "codebase_pr"
+    BUG_FIX = "bug_fix"
+    OUTREACH = "outreach"
+    MANUAL = "manual"
+
+
+class GoalStatus(StrEnum):
+    ACTIVE = "active"
+    ACHIEVED = "achieved"
+    MISSED = "missed"
+    PAUSED = "paused"
+
+
+class BugSource(StrEnum):
+    MANUAL = "manual"
+    GITHUB = "github"
+    GSC_ANOMALY = "gsc_anomaly"
+    GA4_ANOMALY = "ga4_anomaly"
+    SEO_AUDIT = "seo_audit"
+    HERMES = "hermes"
+
+
+class BugSeverity(StrEnum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+class BugStatus(StrEnum):
+    OPEN = "open"
+    TRIAGED = "triaged"
+    IN_PROGRESS = "in_progress"
+    PR_OPENED = "pr_opened"
+    RESOLVED = "resolved"
+    WONTFIX = "wontfix"
+
+
+class CodebasePrStatus(StrEnum):
+    DRAFT = "draft"
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+class CodebasePrSource(StrEnum):
+    OAS_UPDATER = "oas_updater"
+    GITHUB = "github"
+    GITHUB_AWESOME = "github_awesome"
+    HERMES = "hermes"
+
+
+class WorkspaceBindingType(StrEnum):
+    CALENDAR_GOALS = "calendar_goals"
+    SHEET_MASTER = "sheet_master"
+    GA4_PROPERTY = "ga4_property"
+    GSC_SITE = "gsc_site"
+
+
+class TargetDomainSiteType(StrEnum):
+    DIRECTORY = "directory"
+    EDU = "edu"
+    BLOG = "blog"
+    GITHUB = "github"
+    MEDIA = "media"
+    SAAS = "saas"
+    WEBSITE = "website"
+
+
+class TargetDomainStatus(StrEnum):
+    DISCOVERED = "discovered"
+    ACTIVE = "active"
+    ENGAGED = "engaged"
+    WON = "won"
+    SUPPRESSED = "suppressed"
+
+
+class CredentialAuthMethod(StrEnum):
+    EMAIL_OTP = "email_otp"
+    PASSWORD = "password"
+    MAGIC_LINK = "magic_link"
+    OAUTH = "oauth"
+
+
+class CredentialVerificationStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    MANUAL_VERIFIED = "manual_verified"
+    LIVE_VERIFIED = "live_verified"
+    NEEDS_ATTENTION = "needs_attention"
+    SUSPENDED = "suspended"
+
+
 WARMUP_CAPS: dict[WarmupPhase, int] = {
     WarmupPhase.WEEK_1: 10,
     WarmupPhase.WEEK_2: 25,
@@ -139,7 +293,12 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 CALENDAR_READONLY_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
+CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar"
 SHEETS_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
+SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+ANALYTICS_READONLY_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
+WEBMASTERS_READONLY_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
 
 ROLE_SCOPE_PRESETS: dict[AccountRole, tuple[str, ...]] = {
     AccountRole.OUTREACH: (
@@ -150,15 +309,19 @@ ROLE_SCOPE_PRESETS: dict[AccountRole, tuple[str, ...]] = {
     AccountRole.WORKSPACE_OPS: (
         GMAIL_READONLY_SCOPE,
         DRIVE_READONLY_SCOPE,
-        CALENDAR_READONLY_SCOPE,
-        SHEETS_READONLY_SCOPE,
+        CALENDAR_SCOPE,
+        SHEETS_SCOPE,
+        ANALYTICS_READONLY_SCOPE,
+        WEBMASTERS_READONLY_SCOPE,
     ),
     AccountRole.BOTH: (
         GMAIL_SEND_SCOPE,
         GMAIL_READONLY_SCOPE,
         GMAIL_MODIFY_SCOPE,
         DRIVE_READONLY_SCOPE,
-        CALENDAR_READONLY_SCOPE,
-        SHEETS_READONLY_SCOPE,
+        CALENDAR_SCOPE,
+        SHEETS_SCOPE,
+        ANALYTICS_READONLY_SCOPE,
+        WEBMASTERS_READONLY_SCOPE,
     ),
 }

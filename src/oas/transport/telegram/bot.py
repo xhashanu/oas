@@ -132,10 +132,18 @@ class OASTelegramBot:
                     ]
                 ]
             )
+            warnings = d.get("quality_warnings") or []
+            warn_line = ""
+            if warnings:
+                errs = sum(1 for w in warnings if isinstance(w, dict) and w.get("severity") == "error")
+                codes = ", ".join(str(w.get("code") or "") for w in warnings[:3] if isinstance(w, dict))
+                prefix = f"🛑 {errs} error(s), " if errs else "⚠️ "
+                warn_line = f"\n{prefix}{len(warnings)} check(s): {html.escape(codes)}"
             msg = (
                 f"<b>Draft #{d['id']}</b> (v{d['version']}, step {d['step_number']})\n"
                 f"To: {html.escape(str(d.get('contact_email') or ''))}\n"
-                f"Subject: {html.escape(str(d['subject']))}\n\n"
+                f"Subject: {html.escape(str(d['subject']))}"
+                f"{warn_line}\n\n"
                 f"<pre>{html.escape(str(d['body_text'])[:600])}</pre>"
             )
             await update.message.reply_text(msg, parse_mode="HTML", reply_markup=kb)
@@ -240,24 +248,58 @@ class OASTelegramBot:
             return
         op, raw_id = data.split(":", 1)
         try:
-            draft_id = int(raw_id)
+            target_id = int(raw_id)
             actor = f"telegram:{update.effective_user.id if update.effective_user else 'owner'}"
             if op == "approve":
                 await self._c.drafts.approve_draft(
-                    draft_id,
+                    target_id,
                     actor_id=actor,
                     actor_scopes={"outreach:approve", "admin:*"},
-                    correlation_id=f"tg-cb-approve-{draft_id}",
+                    correlation_id=f"tg-cb-approve-{target_id}",
                 )
-                await query.edit_message_text(f"✅ Draft #{draft_id} approved by {html.escape(actor)}")
+                await query.edit_message_text(
+                    f"✅ Draft #{target_id} approved by {html.escape(actor)}",
+                    reply_markup=None,
+                )
             elif op == "reject":
                 await self._c.drafts.reject_draft(
-                    draft_id,
+                    target_id,
                     reason="Rejected via Telegram inline button",
                     actor_id=actor,
                     actor_scope="outreach:approve",
-                    correlation_id=f"tg-cb-reject-{draft_id}",
+                    correlation_id=f"tg-cb-reject-{target_id}",
                 )
-                await query.edit_message_text(f"❌ Draft #{draft_id} rejected by {html.escape(actor)}")
+                await query.edit_message_text(
+                    f"❌ Draft #{target_id} rejected by {html.escape(actor)}",
+                    reply_markup=None,
+                )
+            elif op == "approve_pr":
+                res = await self._c.updater.approve_pending_patch_job(
+                    target_id,
+                    actor_id=actor,
+                    actor_scopes={"dashboard:write", "admin:*"},
+                    correlation_id=f"tg-cb-approve-pr-{target_id}",
+                )
+                pr_url = html.escape(str(res.get("pr_url") or res.get("branch") or ""))
+                await query.edit_message_text(
+                    f"✅ PR approved &amp; pushed for Job #{target_id} by {html.escape(actor)}\n{pr_url}",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            elif op == "reject_pr":
+                await self._c.updater.reject_pending_patch_job(
+                    target_id,
+                    reason="Rejected via Telegram inline button",
+                    actor_id=actor,
+                    actor_scopes={"dashboard:write", "admin:*"},
+                    correlation_id=f"tg-cb-reject-pr-{target_id}",
+                )
+                await query.edit_message_text(
+                    f"❌ PR rejected for Job #{target_id} by {html.escape(actor)}",
+                    reply_markup=None,
+                )
         except (ValueError, OASError) as exc:
-            await query.edit_message_text(f"⚠️ Action failed: {html.escape(str(exc))}")
+            await query.edit_message_text(
+                f"⚠️ Action failed: {html.escape(str(exc))}",
+                reply_markup=None,
+            )

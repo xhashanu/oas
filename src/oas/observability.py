@@ -39,6 +39,26 @@ QUEUE_DEPTH_GAUGE = Gauge(
     "Current background job queue depth by status",
     labelnames=["status"],
 )
+AUTH_RATE_LIMIT_DENIALS_TOTAL = Counter(
+    "oas_auth_rate_limit_denials_total",
+    "Total login auth requests blocked by sliding-window rate limiting",
+    labelnames=["route"],
+)
+API_QUOTA_USED_GAUGE = Gauge(
+    "oas_api_quota_used",
+    "Current daily external API quota units consumed",
+    labelnames=["provider"],
+)
+API_QUOTA_LIMIT_GAUGE = Gauge(
+    "oas_api_quota_limit",
+    "Configured daily external API quota ceiling",
+    labelnames=["provider"],
+)
+SYNC_CALLS_SAVED_GAUGE = Gauge(
+    "oas_sync_calls_saved_total",
+    "Cumulative external sync calls saved by SyncGuard",
+    labelnames=["resource_key"],
+)
 
 
 def configure_logging(log_level: str = "INFO", json_output: bool = False) -> None:

@@ -15,7 +15,7 @@ from oas.container import ServiceContainer
 from oas.db.models import utcnow
 from oas.domain.enums import AccountRole, AccountStatus
 from oas.domain.errors import PolicyDeniedError, WorkspaceAuthError
-from oas.infra.gmail_client import GOOGLE_TOKEN_URL
+from oas.infra.gmail_client import GOOGLE_REVOKE_URL, GOOGLE_TOKEN_URL
 from oas.services.workspace_service import GOOGLE_USERINFO_URL
 
 
@@ -208,3 +208,86 @@ async def test_concurrent_token_refresh_single_flight_and_role_isolation(
             actor_scope="agent:execute",
             correlation_id="corr-ops-deny",
         )
+
+
+async def test_proactive_token_health_sweep_and_revoke_on_delete(
+    container: ServiceContainer,
+) -> None:
+    # Account A: expiring in 10 minutes -> sweep proactively refreshes
+    acct_exp = await container.workspaces.create_oauth_account(
+        label="expiring-soon",
+        email_address="soon@toolbox24.org",
+        from_name="Soon",
+        account_role=AccountRole.WORKSPACE_OPS,
+        actor_id="owner",
+        actor_scope="dashboard:write",
+        correlation_id="sweep-a",
+    )
+    # Account B: active but missing refresh_token -> sweep flags needs_reauth & emits Telegram alert
+    acct_broken = await container.workspaces.create_oauth_account(
+        label="broken-grant",
+        email_address="broken@toolbox24.org",
+        from_name="Broken",
+        account_role=AccountRole.WORKSPACE_OPS,
+        actor_id="owner",
+        actor_scope="dashboard:write",
+        correlation_id="sweep-b",
+    )
+    async with container.uow_factory() as uow:
+        await uow.workspaces.update_fields(
+            int(acct_exp["id"]),
+            encrypted_creds=container.vault.encrypt_json(
+                {
+                    "client_id": container.settings.google_oauth_client_id,
+                    "client_secret": container.settings.google_oauth_client_secret.get_secret_value(),
+                    "access_token": "old-tok",
+                    "refresh_token": "rtok-soon",
+                }
+            ),
+            token_expires_at=utcnow() + timedelta(minutes=10),
+            status=AccountStatus.ACTIVE.value,
+        )
+        await uow.workspaces.update_fields(
+            int(acct_broken["id"]),
+            encrypted_creds=container.vault.encrypt_json({"access_token": "only-access"}),
+            token_expires_at=utcnow() + timedelta(minutes=45),
+            status=AccountStatus.ACTIVE.value,
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(GOOGLE_TOKEN_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"access_token": "refreshed-tok", "expires_in": 3600},
+            )
+        )
+        sweep = await container.workspaces.sweep_token_health(refresh_window_minutes=30)
+
+    assert sweep["refreshed_count"] == 1
+    assert sweep["needs_reauth_count"] == 1
+    assert sweep["needs_reauth"][0]["label"] == "broken-grant"
+
+    broken_after = await container.workspaces.get_account(int(acct_broken["id"]))
+    assert broken_after["status"] == AccountStatus.NEEDS_REAUTH.value
+
+    async with container.uow_factory() as uow:
+        due = await uow.outbox.list_due(limit=20)
+    assert any(
+        e["event_type"] == "telegram.alert" and "broken-grant" in e["payload_json"]
+        for e in due
+    )
+
+    # Deleting acct_exp must best-effort revoke its refresh token via oauth2.googleapis.com/revoke
+    with respx.mock(assert_all_called=True) as router:
+        revoke_route = router.post(GOOGLE_REVOKE_URL).mock(
+            return_value=httpx.Response(200, json={})
+        )
+        del_res = await container.workspaces.delete_account(
+            int(acct_exp["id"]),
+            actor_id="owner",
+            actor_scope="dashboard:write",
+            correlation_id="del-revoke-1",
+        )
+    assert del_res["deleted"] is True
+    assert del_res["google_revoked"] is True
+    assert revoke_route.call_count == 1

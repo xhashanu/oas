@@ -1,5 +1,15 @@
 import React, { useState } from "react";
 import { ShieldCheck } from "lucide-react";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
+import { Section } from "@astryxdesign/core/Section";
+import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { api, ApiError } from "../api/client";
 
 export function LoginView({ onSuccess }: { onSuccess: () => void }) {
@@ -22,48 +32,66 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-xl p-8">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
-            <ShieldCheck className="w-6 h-6" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">OAS v2.0 Dashboard</h1>
-            <p className="text-xs text-slate-500">Execution Plane &amp; Google Workspace Host</p>
-          </div>
-        </div>
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
-              Dashboard or Master API Key
-            </label>
-            <input
-              type="password"
-              required
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="sk-oas-dash-..."
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
-            />
-          </div>
-          {error && (
-            <div className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-              {error}
-            </div>
-          )}
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium rounded-lg text-sm transition"
-          >
-            {loading ? "Signing in..." : "Exchange for Session JWT"}
-          </button>
-          <p className="text-xs text-slate-500">
-            Keys are exchanged via <code>/api/v1/auth/login</code> for a short-lived session JWT and are never persisted in localStorage.
-          </p>
-        </form>
-      </div>
-    </div>
+    <Layout height="fill" padding={6}>
+      <LayoutContent>
+        <VStack align="center" justify="center" minHeight="85dvh">
+          <Card width="100%" maxWidth={440} padding={6} elevation="high">
+            <VStack gap={5}>
+              <HStack gap={3} align="center">
+                <Section variant="muted" padding={2}>
+                  <ShieldCheck className="w-6 h-6" />
+                </Section>
+                <VStack gap={0.5}>
+                  <Heading level={1}>OAS v2.0 Dashboard</Heading>
+                  <Text type="supporting" color="secondary">
+                    Execution Plane &amp; Google Workspace Host
+                  </Text>
+                </VStack>
+              </HStack>
+
+              <Divider />
+
+              <form onSubmit={(e) => void handleSubmit(e)}>
+                <VStack gap={4}>
+                  <TextInput
+                    type="password"
+                    label="Dashboard or Master API Key"
+                    isRequired
+                    value={apiKey}
+                    onChange={(val) => setApiKey(val)}
+                    placeholder="sk-oas-dash-..."
+                    autoComplete="off"
+                    hasAutoFocus
+                  />
+
+                  {error && (
+                    <Banner
+                      status="error"
+                      container="card"
+                      title="Sign-in Failed"
+                      description={error}
+                    />
+                  )}
+
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    width="100%"
+                    isLoading={loading}
+                    isDisabled={loading || !apiKey.trim()}
+                    label={loading ? "Signing in..." : "Exchange for Session JWT"}
+                  />
+
+                  <Text type="supporting" color="secondary">
+                    Keys are exchanged via <Text type="code">/api/v1/auth/login</Text> for a
+                    short-lived session JWT and are never persisted in localStorage.
+                  </Text>
+                </VStack>
+              </form>
+            </VStack>
+          </Card>
+        </VStack>
+      </LayoutContent>
+    </Layout>
   );
 }

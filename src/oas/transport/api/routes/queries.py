@@ -34,6 +34,14 @@ class TestSearchRequest(BaseModel):
     query: str
     limit: int = 10
     provider_hint: str | None = None
+    bypass_cache: bool = False
+
+
+class DiscoverModeRequest(BaseModel):
+    mode: str
+    target: str | None = None
+    limit: int = 10
+    persist: bool = True
 
 
 @router.get("/search-status")
@@ -51,7 +59,49 @@ async def run_test_search(
     _principal: Principal = Depends(require_scope("dashboard:write")),
 ) -> dict[str, Any]:
     return await get_container(request).discovery.test_search(
-        query=body.query, limit=body.limit, provider_hint=body.provider_hint
+        query=body.query,
+        limit=body.limit,
+        provider_hint=body.provider_hint,
+        bypass_cache=body.bypass_cache,
+    )
+
+
+@router.post("/discover-mode")
+async def run_discovery_mode(
+    body: DiscoverModeRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    disc = get_container(request).discovery
+    mode = body.mode.strip().lower()
+    actor_scope = ",".join(sorted(principal.scopes))
+    if mode == "brand_mention":
+        return await disc.discover_unlinked_brand_mentions(
+            query=body.target,
+            limit=max(1, min(body.limit, 25)),
+            persist=body.persist,
+            actor_id=principal.sub,
+            actor_scope=actor_scope,
+            correlation_id=corr_id,
+        )
+    if mode == "competitor_resource":
+        return await disc.discover_competitor_resources(
+            keyword_or_domain=str(body.target or "unit converter"),
+            limit=max(1, min(body.limit, 25)),
+            persist=body.persist,
+            actor_id=principal.sub,
+            actor_scope=actor_scope,
+            correlation_id=corr_id,
+        )
+    return await disc.scan_url_lychee(
+        str(body.target or ""),
+        persist=body.persist,
+        require_converter_anchor=mode == "broken_link",
+        discovery_mode=mode,
+        actor_id=principal.sub,
+        actor_scope=actor_scope,
+        correlation_id=corr_id,
     )
 
 

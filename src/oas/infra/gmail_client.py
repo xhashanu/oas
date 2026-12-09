@@ -6,6 +6,7 @@ import asyncio
 import base64
 import email.parser
 import email.policy
+import hashlib
 import json
 import re
 import time
@@ -23,11 +24,14 @@ from oas.config import Settings, validate_display_name
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
 from oas.domain.enums import (
+    CALENDAR_EVENTS_SCOPE,
     CALENDAR_READONLY_SCOPE,
+    CALENDAR_SCOPE,
     DRIVE_READONLY_SCOPE,
     GMAIL_MODIFY_SCOPE,
     GMAIL_READONLY_SCOPE,
     SHEETS_READONLY_SCOPE,
+    SHEETS_SCOPE,
     AccountAuthType,
     AccountStatus,
 )
@@ -47,6 +51,7 @@ from oas.observability import get_logger
 logger = get_logger(__name__)
 
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
@@ -291,17 +296,37 @@ class WorkspaceApiClient:
         vault: VaultCrypto,
         bus: EventBusClient,
         http_client: httpx.AsyncClient | None = None,
+        list_cache_seconds: int | None = None,
+        msg_cache_ttl_days: int | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
         self._vault = vault
         self._bus = bus
         self._external_http = http_client
+        self._list_cache_seconds = (
+            settings.mailbox_list_cache_seconds
+            if list_cache_seconds is None
+            else list_cache_seconds
+        )
+        days = settings.gmail_msg_cache_ttl_days if msg_cache_ttl_days is None else msg_cache_ttl_days
+        self._msg_cache_ttl_seconds = max(1, days) * 86400
+
+    async def invalidate_mailbox_list_cache(self, account_id: int) -> None:
+        """Clear short-lived thread list cache entries for account_id."""
+        async with self._uow_factory() as uow:
+            await uow.api_cache.delete_by_prefix(f"gmail_list:{account_id}:")
 
     def _client(self) -> httpx.AsyncClient:
         if self._external_http is not None:
             return self._external_http
         return httpx.AsyncClient(timeout=20.0)
+
+    async def get_access_token(
+        self, account_id: int, *, force_refresh: bool = False
+    ) -> tuple[str, dict[str, Any]]:
+        """Public wrapper returning (access_token, account_dict) via single-flight refresh lock."""
+        return await self._ensure_access_token(account_id, force_refresh=force_refresh)
 
     async def _ensure_access_token(
         self, account_id: int, *, force_refresh: bool = False
@@ -453,6 +478,7 @@ class WorkspaceApiClient:
         *,
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        pause_on_rate_limit: bool = True,
     ) -> httpx.Response:
         token, acct = await self._ensure_access_token(account_id)
         client = self._client()
@@ -485,27 +511,52 @@ class WorkspaceApiClient:
                 for k in ("rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded")
             )
         ):
-            async with self._uow_factory() as uow:
-                await uow.workspaces.update_fields(account_id, status=AccountStatus.PAUSED.value)
-                await uow.outbox.emit(
-                    "telegram.alert",
-                    {
-                        "severity": "critical",
-                        "title": f"Workspace '{acct['label']}' Rate-Limited",
-                        "details": resp.text[:300],
-                    },
-                )
+            if pause_on_rate_limit:
+                async with self._uow_factory() as uow:
+                    await uow.workspaces.update_fields(account_id, status=AccountStatus.PAUSED.value)
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "critical",
+                            "title": f"Workspace '{acct['label']}' Rate-Limited",
+                            "details": resp.text[:300],
+                        },
+                    )
             retry_after = int(resp.headers.get("Retry-After", "300"))
             raise ExternalRateLimitError(
-                f"Gmail API limit exceeded ({resp.status_code}): {resp.text[:200]}",
+                f"Google API limit exceeded ({resp.status_code}): {resp.text[:200]}",
                 retry_after_seconds=retry_after,
             )
 
         if resp.status_code == 401:
             await self._mark_needs_reauth(account_id, acct["label"], resp.text[:300])
-            raise WorkspaceAuthError("Gmail API returned 401 after token refresh")
+            raise WorkspaceAuthError("Google API returned 401 after token refresh")
 
         return resp
+
+    async def request_google_api(
+        self,
+        account_id: int,
+        method: str,
+        url: str,
+        *,
+        required_scope: str | None = None,
+        accepted_scopes: set[str] | None = None,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        pause_on_rate_limit: bool = False,
+    ) -> httpx.Response:
+        """Execute a scope-gated Google Workspace/Analytics/GSC request with single-flight token refresh."""
+        _, acct = await self.get_access_token(account_id)
+        self._check_scope(acct, required_scope, accepted_scopes=accepted_scopes)
+        return await self._request(
+            account_id,
+            method,
+            url,
+            json_body=json_body,
+            params=params,
+            pause_on_rate_limit=pause_on_rate_limit,
+        )
 
     async def send_message(
         self,
@@ -652,7 +703,13 @@ class WorkspaceApiClient:
 
     # --- Role/Scope-gated Read-Only Workspace Tools for Hermes ---
 
-    def _check_scope(self, acct: dict[str, Any], required_scope: str) -> None:
+    def _check_scope(
+        self,
+        acct: dict[str, Any],
+        required_scope: str | None = None,
+        *,
+        accepted_scopes: set[str] | None = None,
+    ) -> None:
         scopes = set(json.loads(acct["scopes_json"]))
         decision = GuardrailPolicyEngine.evaluate(
             "workspace.tool_call",
@@ -660,6 +717,7 @@ class WorkspaceApiClient:
                 account_status=AccountStatus(acct["status"]),
                 account_scopes=scopes,
                 required_google_scope=required_scope,
+                accepted_google_scopes=accepted_scopes or set(),
             ),
             RuntimeConfig(),
         )
@@ -762,18 +820,36 @@ class WorkspaceApiClient:
         query: str | None = None,
         max_results: int = 25,
         page_token: str | None = None,
+        bypass_cache: bool = False,
+        include_spam_trash: bool = False,
     ) -> dict[str, Any]:
-        """List Gmail conversations (threads) with bounded concurrent metadata hydration."""
+        """List Gmail conversations (threads) with 45s DB cache and bounded metadata hydration."""
         _, acct = await self._ensure_access_token(account_id)
         self._check_scope(acct, GMAIL_READONLY_SCOPE)
 
+        norm_query = (query or "").strip()
+        sig = (
+            f"{folder}|{norm_query}|{max(1, min(max_results, 50))}|"
+            f"{page_token or ''}|{int(include_spam_trash)}"
+        )
+        cache_key = f"gmail_list:{account_id}:{hashlib.sha256(sig.encode('utf-8')).hexdigest()}"
+        if bypass_cache:
+            await self.invalidate_mailbox_list_cache(account_id)
+        elif self._list_cache_seconds > 0:
+            async with self._uow_factory() as uow:
+                cached = await uow.api_cache.get(cache_key)
+            if isinstance(cached, dict):
+                return {**cached, "cached": True}
+
         params: dict[str, Any] = {"maxResults": max(1, min(max_results, 50))}
+        if include_spam_trash:
+            params["includeSpamTrash"] = "true"
         if folder == "inbox":
             params["labelIds"] = "INBOX"
         elif folder == "sent":
             params["labelIds"] = "SENT"
-        if query and query.strip():
-            params["q"] = query.strip()
+        if norm_query:
+            params["q"] = norm_query
         if page_token:
             params["pageToken"] = page_token
 
@@ -838,60 +914,146 @@ class WorkspaceApiClient:
                 if t.get("id")
             )
         )
-        return {
+        result: dict[str, Any] = {
             "threads": [t for t in hydrated if t is not None],
             "next_page_token": list_data.get("nextPageToken"),
             "result_size_estimate": int(list_data.get("resultSizeEstimate") or len(raw_threads)),
         }
+        if self._list_cache_seconds > 0:
+            async with self._uow_factory() as uow:
+                await uow.api_cache.set(
+                    cache_key,
+                    namespace="gmail_list",
+                    payload=result,
+                    ttl_seconds=self._list_cache_seconds,
+                )
+        return {**result, "cached": False}
+
+    @classmethod
+    def _decode_immutable_message(
+        cls, msg: dict[str, Any], *, thread_id: str, fallback_subject: str
+    ) -> dict[str, Any]:
+        payload = msg.get("payload") or {}
+        headers = cls._headers_map(payload)
+        plain_chunks: list[str] = []
+        html_chunks: list[str] = []
+        attachments: list[dict[str, Any]] = []
+        truncated_flag = [False]
+        cls._extract_payload_parts(
+            payload, plain_chunks, html_chunks, attachments, truncated_flag
+        )
+        plain_text = "\n\n".join(c for c in plain_chunks if c).encode("utf-8")[
+            :MAX_DECODED_BODY_BYTES
+        ].decode("utf-8", errors="replace")
+        html_text = "\n".join(c for c in html_chunks if c).encode("utf-8")[
+            :MAX_DECODED_BODY_BYTES
+        ].decode("utf-8", errors="replace")
+
+        raw_internal_date = str(msg.get("internalDate") or "").strip()
+        internal_date_ms = int(raw_internal_date) if raw_internal_date.isdigit() else None
+
+        return {
+            "id": str(msg.get("id") or ""),
+            "thread_id": str(msg.get("threadId") or thread_id),
+            "from": headers.get("from", ""),
+            "to": headers.get("to", ""),
+            "delivered_to": headers.get("delivered-to", ""),
+            "cc": headers.get("cc", ""),
+            "subject": headers.get("subject", fallback_subject),
+            "date": headers.get("date", ""),
+            "internal_date_ms": internal_date_ms,
+            "message_id": headers.get("message-id", ""),
+            "in_reply_to": headers.get("in-reply-to", ""),
+            "references": headers.get("references", ""),
+            "snippet": str(msg.get("snippet") or ""),
+            "body_text": plain_text,
+            "body_html": html_text or None,
+            "body_truncated": truncated_flag[0],
+            "attachments": attachments,
+        }
 
     async def gmail_get_thread_formatted(self, account_id: int, thread_id: str) -> dict[str, Any]:
-        """Return full decoded Gmail thread messages with 256 KiB cap and attachment metadata."""
-        raw_thread = await self.gmail_read_thread(account_id, thread_id)
+        """Return decoded Gmail thread messages, caching immutable payloads by gmail_message_id."""
+        _, acct = await self._ensure_access_token(account_id)
+        self._check_scope(acct, GMAIL_READONLY_SCOPE)
+        resp = await self._request(
+            account_id,
+            "GET",
+            f"{GMAIL_API_BASE}/threads/{thread_id}",
+            params={"format": "minimal"},
+        )
+        if resp.status_code == 404:
+            raise NotFoundError(f"Gmail thread '{thread_id}' not found")
+        resp.raise_for_status()
+        raw_thread = dict(resp.json())
+
         messages: list[dict[str, Any]] = []
         is_unread = False
         thread_subject = "(no subject)"
 
-        for idx, msg in enumerate(raw_thread.get("messages", [])):
-            payload = msg.get("payload") or {}
-            headers = self._headers_map(payload)
-            if idx == 0 and headers.get("subject"):
-                thread_subject = headers["subject"]
-            labels = [str(lb) for lb in msg.get("labelIds", [])]
+        for idx, msg_stub in enumerate(raw_thread.get("messages", [])):
+            msg_id = str(msg_stub.get("id") or "")
+            labels = [str(lb) for lb in msg_stub.get("labelIds", [])]
             if "UNREAD" in labels:
                 is_unread = True
 
-            plain_chunks: list[str] = []
-            html_chunks: list[str] = []
-            attachments: list[dict[str, Any]] = []
-            truncated_flag = [False]
-            self._extract_payload_parts(
-                payload, plain_chunks, html_chunks, attachments, truncated_flag
-            )
+            cache_key = f"gmail_msg:{account_id}:{msg_id}"
+            decoded: dict[str, Any] | None = None
+            if "payload" in msg_stub:
+                decoded = self._decode_immutable_message(
+                    msg_stub, thread_id=thread_id, fallback_subject=thread_subject
+                )
+                if msg_id:
+                    async with self._uow_factory() as uow:
+                        await uow.api_cache.set(
+                            cache_key,
+                            namespace="gmail_msg",
+                            payload=decoded,
+                            ttl_seconds=self._msg_cache_ttl_seconds,
+                        )
+            else:
+                if msg_id:
+                    async with self._uow_factory() as uow:
+                        cached_msg = await uow.api_cache.get(cache_key)
+                    if isinstance(cached_msg, dict):
+                        decoded = dict(cached_msg)
+                if decoded is None:
+                    msg_resp = await self._request(
+                        account_id,
+                        "GET",
+                        f"{GMAIL_API_BASE}/messages/{msg_id}",
+                        params={"format": "full"},
+                    )
+                    if msg_resp.status_code == 404:
+                        continue
+                    msg_resp.raise_for_status()
+                    full_msg = dict(msg_resp.json())
+                    if not labels:
+                        labels = [str(lb) for lb in full_msg.get("labelIds", [])]
+                        if "UNREAD" in labels:
+                            is_unread = True
+                    decoded = self._decode_immutable_message(
+                        full_msg, thread_id=thread_id, fallback_subject=thread_subject
+                    )
+                    if msg_id:
+                        async with self._uow_factory() as uow:
+                            await uow.api_cache.set(
+                                cache_key,
+                                namespace="gmail_msg",
+                                payload=decoded,
+                                ttl_seconds=self._msg_cache_ttl_seconds,
+                            )
 
-            plain_text = "\n\n".join(c for c in plain_chunks if c).encode("utf-8")[:MAX_DECODED_BODY_BYTES].decode(
-                "utf-8", errors="replace"
-            )
-            html_text = "\n".join(c for c in html_chunks if c).encode("utf-8")[:MAX_DECODED_BODY_BYTES].decode(
-                "utf-8", errors="replace"
-            )
+            if idx == 0 and decoded.get("subject"):
+                thread_subject = str(decoded["subject"])
+
+            stub_internal = str(msg_stub.get("internalDate") or "").strip()
+            if decoded.get("internal_date_ms") is None and stub_internal.isdigit():
+                decoded["internal_date_ms"] = int(stub_internal)
 
             messages.append(
                 {
-                    "id": str(msg.get("id") or ""),
-                    "thread_id": str(msg.get("threadId") or thread_id),
-                    "from": headers.get("from", ""),
-                    "to": headers.get("to", ""),
-                    "cc": headers.get("cc", ""),
-                    "subject": headers.get("subject", thread_subject),
-                    "date": headers.get("date", ""),
-                    "message_id": headers.get("message-id", ""),
-                    "in_reply_to": headers.get("in-reply-to", ""),
-                    "references": headers.get("references", ""),
-                    "snippet": str(msg.get("snippet") or ""),
-                    "body_text": plain_text,
-                    "body_html": html_text or None,
-                    "body_truncated": truncated_flag[0],
-                    "attachments": attachments,
+                    **decoded,
                     "labels": labels,
                     "is_unread": "UNREAD" in labels,
                 }
@@ -903,6 +1065,38 @@ class WorkspaceApiClient:
             "is_unread": is_unread,
             "messages": messages,
         }
+
+    async def revoke_google_token(self, token: str) -> dict[str, Any]:
+        """Best-effort revoke an OAuth access/refresh token via Google's revocation endpoint."""
+        clean = token.strip()
+        if not clean:
+            return {"revoked": False, "status_code": None, "error": "empty_token"}
+        client = self._external_http or httpx.AsyncClient(timeout=10.0)
+        close_after = self._external_http is None
+        try:
+            resp = await client.post(
+                GOOGLE_REVOKE_URL,
+                data={"token": clean},
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            ok = resp.status_code == 200
+            if not ok:
+                logger.warning(
+                    "google_token_revoke_non_200",
+                    status_code=resp.status_code,
+                    detail=resp.text[:200],
+                )
+            return {
+                "revoked": ok,
+                "status_code": resp.status_code,
+                "error": None if ok else resp.text[:200],
+            }
+        except Exception as exc:
+            logger.warning("google_token_revoke_failed", error=str(exc))
+            return {"revoked": False, "status_code": None, "error": str(exc)[:200]}
+        finally:
+            if close_after:
+                await client.aclose()
 
     async def gmail_mark_thread_read(
         self, account_id: int, thread_id: str, *, unread: bool = False
@@ -924,6 +1118,7 @@ class WorkspaceApiClient:
         if resp.status_code == 404:
             raise NotFoundError(f"Gmail thread '{thread_id}' not found")
         resp.raise_for_status()
+        await self.invalidate_mailbox_list_cache(account_id)
         return {"id": thread_id, "unread": unread}
 
     async def drive_search(self, account_id: int, query: str, page_size: int = 10) -> list[dict[str, Any]]:
@@ -952,7 +1147,10 @@ class WorkspaceApiClient:
         max_results: int = 20,
     ) -> list[dict[str, Any]]:
         _, acct = await self._ensure_access_token(account_id)
-        self._check_scope(acct, CALENDAR_READONLY_SCOPE)
+        self._check_scope(
+            acct,
+            accepted_scopes={CALENDAR_READONLY_SCOPE, CALENDAR_EVENTS_SCOPE, CALENDAR_SCOPE},
+        )
         params: dict[str, Any] = {
             "singleEvents": "true",
             "orderBy": "startTime",
@@ -972,7 +1170,10 @@ class WorkspaceApiClient:
         self, account_id: int, spreadsheet_id: str, range_a1: str
     ) -> dict[str, Any]:
         _, acct = await self._ensure_access_token(account_id)
-        self._check_scope(acct, SHEETS_READONLY_SCOPE)
+        self._check_scope(
+            acct,
+            accepted_scopes={SHEETS_READONLY_SCOPE, SHEETS_SCOPE},
+        )
         resp = await self._request(
             account_id,
             "GET",

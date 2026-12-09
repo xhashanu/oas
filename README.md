@@ -11,6 +11,8 @@ OAS v2.0 separates reasoning/orchestration from guarded execution:
 - **Hermes Agent (Control Plane):** Owns cron schedules ([hermes/cron.yaml](hermes/cron.yaml)), campaign strategy, personalization, and ambiguous reply reasoning via authenticated **MCP** (`oas-mcp` on port `8765` or `stdio`).
 - **OAS v2.0 (Execution Plane & Workspace Host):** Owns persistent state (SQLite WAL / PostgreSQL + Alembic), unbypassable **rolling 24h guardrails**, Fernet-encrypted **Google Workspace OAuth 2.0 / DwD credentials**, native **Gmail REST API** sending & `users.history.list` delta sync, **RFC 8058** one-click unsubscribe (`/u/{token}`), background workers, React Dashboard (`:8766`), and Telegram owner approvals.
 
+See [OAS_ACHIEVEMENTS_AND_ROADMAP.md](OAS_ACHIEVEMENTS_AND_ROADMAP.md) for the complete architecture dossier, external API/repository inventory, observed system gaps, and 20-point autonomous improvement roadmap.
+
 ### Process Topology (`oas` CLI)
 
 | Process | Command | Responsibility |

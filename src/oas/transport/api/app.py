@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,19 +25,30 @@ from oas.domain.errors import (
     WorkspaceAuthError,
 )
 from oas.observability import configure_logging
+from oas.runtime.scheduler import SchedulerRuntime
 from oas.runtime.worker import WorkerRuntime
 from oas.transport.api.middleware import CorrelationAndMetricsMiddleware
 from oas.transport.api.routes import (
+    analytics,
     auth,
+    backlinks,
+    browser,
+    catalog,
     config,
+    credentials,
+    domains,
     drafts,
+    engineering,
+    goals,
     health,
     jobs,
     overview,
     prospects,
     queries,
     replies,
+    seo_audits,
     suppression,
+    system,
     unsubscribe,
     workspaces,
 )
@@ -49,6 +61,7 @@ def create_app(
     container: ServiceContainer | None = None,
     embedded_worker: bool = False,
     worker_concurrency: int = 2,
+    embedded_scheduler: bool = False,
 ) -> FastAPI:
     """Create configured FastAPI app with single /api/v1 prefix and clean lifespan."""
     cfg = settings or (container.settings if container is not None else get_settings())
@@ -64,14 +77,31 @@ def create_app(
         app.state.ws_manager = ws_manager
 
         worker_runtime: WorkerRuntime | None = None
+        scheduler_runtime: SchedulerRuntime | None = None
+        unsub_browser_lease = app_container.shared_browser.register_lease_listener(
+            ws_manager.on_browser_lease_changed
+        )
+        if cfg.shared_browser_enabled:
+            with contextlib.suppress(Exception):
+                await app_container.shared_browser.ensure_relay_synced(only_if_unconfigured=False)
         await ws_manager.start_relay(app_container)
         if embedded_worker:
             worker_runtime = WorkerRuntime(app_container, concurrency=worker_concurrency)
             await worker_runtime.start()
+        if embedded_scheduler:
+            repo_root = Path(__file__).resolve().parents[4]
+            scheduler_runtime = SchedulerRuntime(
+                app_container,
+                cron_file=repo_root / "hermes" / "cron.yaml",
+            )
+            await scheduler_runtime.start()
 
         try:
             yield
         finally:
+            unsub_browser_lease()
+            if scheduler_runtime is not None:
+                await scheduler_runtime.stop()
             if worker_runtime is not None:
                 await worker_runtime.stop()
             await ws_manager.stop_relay()
@@ -120,16 +150,29 @@ def create_app(
     app.include_router(health.router)
     app.include_router(unsubscribe.router)
 
-    # Authenticated WebSocket endpoint
+    # Authenticated WebSocket endpoints
     @app.websocket("/ws/dashboard")
     async def websocket_dashboard(websocket: WebSocket) -> None:
         await ws_manager.handle_connection(websocket, app.state.container)
+
+    @app.websocket("/ws/browser/live")
+    async def websocket_browser_live(websocket: WebSocket) -> None:
+        await ws_manager.handle_browser_live(websocket, app.state.container)
 
     # Mount all REST routers ONCE under /api/v1
     for sub_router in (
         auth.router,
         workspaces.router,
+        backlinks.router,
+        browser.router,
+        catalog.router,
         overview.router,
+        analytics.router,
+        seo_audits.router,
+        goals.router,
+        engineering.router,
+        domains.router,
+        credentials.router,
         prospects.router,
         drafts.router,
         replies.router,
@@ -137,6 +180,7 @@ def create_app(
         suppression.router,
         jobs.router,
         config.router,
+        system.router,
     ):
         app.include_router(sub_router, prefix="/api/v1")
 
@@ -150,7 +194,10 @@ def create_app(
     async def spa_index() -> Any:
         index_file = static_dir / "index.html"
         if index_file.exists():
-            return FileResponse(index_file)
+            return FileResponse(
+                index_file,
+                headers={"Cache-Control": "no-store, max-age=0"},
+            )
         return HTMLResponse(
             "<html><body style='font-family:system-ui;padding:2rem;'>"
             "<h1>OAS v2.0 API Running</h1>"
