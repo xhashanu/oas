@@ -4,6 +4,7 @@ from oas.db.repositories.audit import AuditRepository
 from oas.db.repositories.config import ConfigRepository
 from oas.db.repositories.drafts import DraftRepository
 from oas.db.repositories.jobs import JobRepository, WorkerHeartbeatRepository
+from oas.db.repositories.keyword_ideas import KeywordIdeasRepository
 from oas.db.repositories.metrics import MetricsRepository
 from oas.db.repositories.outbox import OutboxRepository
 from oas.db.repositories.outreach import OutreachRepository
@@ -18,6 +19,7 @@ __all__ = [
     "ConfigRepository",
     "DraftRepository",
     "JobRepository",
+    "KeywordIdeasRepository",
     "MetricsRepository",
     "OAuthStateRepository",
     "OutboxRepository",
