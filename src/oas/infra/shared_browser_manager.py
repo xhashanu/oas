@@ -329,11 +329,14 @@ class SharedBrowserManager:
         target_url: str,
         reuse_url: str | None = None,
         preferred_tab_id: str | None = None,
+        excluded_tab_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         """Reuse a bound/paused tab or open a dedicated new tab so other owner tabs stay untouched."""
         safe_url = await self.validate_navigation_url(target_url)
         tabs = await self.list_tabs()
         target_dom = canonical_domain(reuse_url or safe_url)
+        excluded = excluded_tab_ids or set()
+        blank_urls = {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}
 
         if preferred_tab_id:
             for t in tabs:
@@ -343,12 +346,24 @@ class SharedBrowserManager:
 
         if reuse_url:
             for t in tabs:
+                if t["id"] in excluded:
+                    continue
                 if t["url"] == reuse_url or (target_dom and canonical_domain(t["url"]) == target_dom):
                     await self.activate_tab(t["id"])
                     return t
 
+        if target_dom:
+            for t in tabs:
+                if t["id"] in excluded or t["url"] in blank_urls:
+                    continue
+                if canonical_domain(t["url"]) == target_dom:
+                    await self.activate_tab(t["id"])
+                    return t
+
         for t in tabs:
-            if t["url"] in {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}:
+            if t["id"] in excluded:
+                continue
+            if t["url"] in blank_urls:
                 await self.activate_tab(t["id"])
                 return t
 

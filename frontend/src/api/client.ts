@@ -1748,7 +1748,7 @@ export const api = {
     const q = params.toString() ? `?${params.toString()}` : "";
     return request<SharedBrowserContext>(`/browser/context${q}`);
   },
-  takeBrowserControl: (body?: { url?: string; action_id?: number }) =>
+  takeBrowserControl: (body?: { url?: string; action_id?: number; tab_id?: string }) =>
     request<SharedBrowserStatus>("/browser/take-control", {
       method: "POST",
       body: JSON.stringify(body ?? {}),

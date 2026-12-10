@@ -13,7 +13,11 @@ from pydantic import SecretStr
 
 from oas.config import Settings
 from oas.domain.errors import SSRFBlockedError
-from oas.infra._browser_use_runner import BrowserUseStructuredOutput, _extract_structured_fallback
+from oas.infra._browser_use_runner import (
+    BrowserUseStructuredOutput,
+    _build_strict_browser_guide,
+    _extract_structured_fallback,
+)
 from oas.infra.browser_use_adapter import (
     BrowserUseAdapter,
     build_scrubbed_subprocess_env,
@@ -656,5 +660,25 @@ def test_browser_harness_spawnlock_works_with_unwritable_home_in_subprocess(tmp_
     assert bu_cfg_dir.resolve() == Path(scrubbed["BROWSER_USE_CONFIG_DIR"]).resolve()
     assert blocked_home not in lock_path.parents
     assert blocked_home not in bu_cfg_dir.parents
+
+
+def test_build_strict_browser_guide_persistent_tab_rule_for_shared_browser() -> None:
+    guide_shared = _build_strict_browser_guide(
+        otp_enabled=False,
+        otp_email="",
+        has_portal_password=False,
+        dry_run=False,
+        shared_browser=True,
+    )
+    guide_isolated = _build_strict_browser_guide(
+        otp_enabled=False,
+        otp_email="",
+        has_portal_password=False,
+        dry_run=False,
+        shared_browser=False,
+    )
+    assert "PERSISTENT JOB TAB RULE" in guide_shared
+    assert "NEVER call new_tab()" in guide_shared
+    assert "PERSISTENT JOB TAB RULE" not in guide_isolated
 
 

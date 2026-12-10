@@ -189,6 +189,7 @@ def _build_strict_browser_guide(
     otp_email: str,
     has_portal_password: bool,
     dry_run: bool,
+    shared_browser: bool = False,
 ) -> str:
     """Build strict operational guidance so the LLM handles OTP, registration & forms without spurious handoffs."""
     auth_block = (
@@ -219,9 +220,18 @@ def _build_strict_browser_guide(
         else "3. LIVE SUBMISSION MODE: Complete all required steps, submit the form/profile, wait for confirmation, and record the resulting live/confirmation URL in extracted_url with submitted=true."
     )
 
+    tab_rule = (
+        "   - PERSISTENT JOB TAB RULE: You are already attached to this job's dedicated persistent tab. "
+        "NEVER call new_tab() — perform all steps inside the currently attached tab (`page_info()` / `current_tab()`). "
+        "Do NOT reload or re-navigate to the start URL if the page already holds filled form fields, cookies, or completed human verification.\n"
+        if shared_browser
+        else ""
+    )
+
     return (
         "STRICT BROWSER AUTOMATION OPERATING GUIDE:\n"
         "1. AUTONOMOUS NAVIGATION & ZERO SPURIOUS HANDOFFS:\n"
+        f"{tab_rule}"
         "   - Dismiss cookie banners, close promotional modals, expand multi-step wizards, select categories/tags, and scroll to locate forms autonomously.\n"
         "   - NEVER trigger needs_human_action=true merely because a page has multiple steps, a signup/OTP gate, a dropdown, or an unfamiliar layout.\n"
         f"{auth_block}"
@@ -483,11 +493,15 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             "Poll Google Workspace Gmail for an email OTP code or verification link for the current portal"
         )(fetch_workspace_verification_otp)
 
+    cdp_url = str(spec.get("cdp_url") or "").strip() or None
+    shared_browser = bool(spec.get("shared_browser", False)) and bool(cdp_url)
+    preferred_tab_id = str(spec.get("tab_id") or "").strip() or None
     guide = _build_strict_browser_guide(
         otp_enabled=bool(otp_broker_url and otp_bearer_token),
         otp_email=otp_email,
         has_portal_password=sensitive_data is not None,
         dry_run=dry_run,
+        shared_browser=shared_browser,
     )
 
     llm = _build_llm(
@@ -495,9 +509,6 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         str(spec.get("model") or "gemini-2.5-flash"),
         str(spec.get("base_url")) if spec.get("base_url") else None,
     )
-    cdp_url = str(spec.get("cdp_url") or "").strip() or None
-    shared_browser = bool(spec.get("shared_browser", False)) and bool(cdp_url)
-    preferred_tab_id = str(spec.get("tab_id") or "").strip() or None
     user_data_dir = str(spec.get("user_data_dir") or "").strip() or None
     resolved_exe = resolve_chromium_executable(prefer_full_chrome=not headless)
     if cdp_url:
@@ -509,6 +520,12 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         )
         if shared_browser:
             browser._attached = lambda: True  # type: ignore[method-assign]
+            if preferred_tab_id:
+                # Attach directly to the job's persistent tab during start() so Browser._attach_open_page
+                # closes any temporary daemon blank tab immediately without switching to another job's tab.
+                browser._agent_tab = preferred_tab_id
+                browser._agent_tabs.add(preferred_tab_id)
+                browser._attach_open_page = browser._attach_agent_tab  # type: ignore[method-assign]
     else:
         browser = Browser(
             "chromium",
@@ -586,8 +603,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                     orig_reset(target, url, why, silent=silent)
 
                 guard._reset = _scoped_guard_reset  # type: ignore[method-assign]
-            cur_url = await current_url_cdp(browser)
-            if not cur_url or cur_url == "about:blank" or (
+            cur_url = (await current_url_cdp(browser) or "").strip()
+            if cur_url in {"", "about:blank", "chrome://newtab/", "chrome://new-tab-page/"} or (
                 not preferred_tab_id and urlparse(cur_url).netloc != urlparse(initial_url).netloc
             ):
                 with contextlib.suppress(Exception):

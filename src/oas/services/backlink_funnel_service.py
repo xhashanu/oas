@@ -1546,13 +1546,15 @@ class BacklinkFunnelService:
             await self._shared_browser.acquire_bot_lease(
                 worker_id=bot_lease_worker_id, action_id=action_id
             )
-            bot_tab = await self._shared_browser.manager.prepare_bot_tab(
-                target_url=str(action["target_url"]),
-                reuse_url=str(action.get("last_paused_url") or "") or None,
+            bot_tab = await self._shared_browser.prepare_bot_tab_for_action(
+                action=action,
                 preferred_tab_id=preferred_tab_id,
+                actor_id="worker:backlinks",
             )
-            if isinstance(bot_tab, dict) and bot_tab.get("id"):
-                bot_tab_id = str(bot_tab["id"])
+            if isinstance(bot_tab, dict) and (bot_tab.get("id") or bot_tab.get("tab_id")):
+                bot_tab_id = str(bot_tab.get("id") or bot_tab.get("tab_id"))
+                if capture_info is not None:
+                    capture_info["bot_tab_id"] = bot_tab_id
             effective_cdp = self._settings.shared_browser_cdp_url
 
             async def _cancel_check() -> bool:
@@ -1649,6 +1651,62 @@ class BacklinkFunnelService:
         merged_events = [*broker_events, *res.auth_events]
         return res, merged_events, otp_polls
 
+    async def _resolve_tab_and_prompt(
+        self,
+        *,
+        action: dict[str, Any],
+        form_data: dict[str, Any],
+        active_cdp: str | None,
+        preferred_tab_id: str | None,
+        action_verb: str,
+        dry_run: bool,
+    ) -> tuple[str | None, str]:
+        """Resolve any existing bound persistent tab and build a non-destructive task prompt."""
+        action_id = int(action["id"])
+        bound_tab: dict[str, Any] | None = None
+        effective_preferred_tab_id = preferred_tab_id
+        if (
+            self._settings.shared_browser_enabled
+            and self._shared_browser is not None
+            and not active_cdp
+        ):
+            bound_tab = await self._shared_browser.get_bound_tab_for_action(action_id)
+            if effective_preferred_tab_id is None and bound_tab and bound_tab.get("id"):
+                effective_preferred_tab_id = str(bound_tab["id"])
+        bound_url = str((bound_tab or {}).get("url") or "")
+        non_blank_bound = bool(
+            bound_url and bound_url not in {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}
+        )
+        resuming_open_tab = bool(
+            active_cdp or effective_preferred_tab_id or action.get("last_paused_url") or non_blank_bound
+        )
+        if resuming_open_tab:
+            resume_at = (
+                (bound_url if non_blank_bound else None)
+                or action.get("last_paused_url")
+                or action["target_url"]
+            )
+            mode_note = "preview/inspect without clicking final submit" if dry_run else action_verb
+            task = (
+                f"Continue in the ALREADY-OPEN persistent live browser tab at {resume_at} "
+                f"(human verification/session state is already open in this tab—DO NOT call new_tab() "
+                f"and DO NOT reload or navigate back to the start URL unless the tab is blank; keep "
+                f"all existing form inputs, cookies, and verification state intact) and {mode_note} "
+                f"using these details: {json.dumps(form_data)[:1800]}"
+            )
+            return effective_preferred_tab_id, task
+        if dry_run:
+            task = (
+                f"Navigate to {action['target_url']}. Inspect the profile/submission/contact form and fill "
+                f"appropriate fields using JSON data: {json.dumps(form_data)[:1800]}"
+            )
+        else:
+            task = (
+                f"Navigate to {action['target_url']} and {action_verb} using these details: "
+                f"{json.dumps(form_data)[:1800]}"
+            )
+        return effective_preferred_tab_id, task
+
     async def prepare_browser_preview(
         self,
         action_id: int,
@@ -1724,9 +1782,13 @@ class BacklinkFunnelService:
         kit = await self.get_brand_kit()
         payload = dict(action.get("payload") or {})
         form_data = self._build_browser_form_data(payload, kit)
-        task = (
-            f"Navigate to {action['target_url']}. Inspect the profile/submission/contact form and fill "
-            f"appropriate fields using JSON data: {json.dumps(form_data)[:1800]}"
+        preview_tab_id, task = await self._resolve_tab_and_prompt(
+            action=action,
+            form_data=form_data,
+            active_cdp=None,
+            preferred_tab_id=None,
+            action_verb="inspect and fill form fields",
+            dry_run=True,
         )
         res, auth_events, otp_polls = await self._run_browser_with_session(
             action=action,
@@ -1734,6 +1796,7 @@ class BacklinkFunnelService:
             task_prompt=task,
             form_data=form_data,
             dry_run=True,
+            preferred_tab_id=preview_tab_id,
         )
         if res.requires_reciprocal_link:
             payload["requires_reciprocal_link"] = True
@@ -1752,7 +1815,11 @@ class BacklinkFunnelService:
                 screenshot_path=res.screenshot_path or action.get("screenshot_path"),
                 judgement_json=json.dumps(res.judgement) if res.judgement else action.get("judgement_json"),
                 needs_human_reason=res.human_reason,
-                last_paused_url=res.last_paused_url if res.needs_human_action else None,
+                last_paused_url=(
+                    res.last_paused_url or action.get("last_paused_url")
+                    if res.needs_human_action
+                    else action.get("last_paused_url")
+                ),
                 otp_attempts_used=int(action.get("otp_attempts_used") or 0) + otp_polls,
                 retry_count=int(action.get("retry_count") or 0) + res.retry_count,
                 steps_taken=int(action.get("steps_taken") or 0) + res.steps_taken,
@@ -1813,6 +1880,12 @@ class BacklinkFunnelService:
         if not decision.allowed:
             raise PolicyDeniedError(decision.code, decision.reason)
 
+        bound_tab = (
+            await self._shared_browser.get_bound_tab_for_action(action_id)
+            if self._settings.shared_browser_enabled and self._shared_browser is not None
+            else None
+        )
+        bound_tab_id = str(bound_tab["id"]) if bound_tab and bound_tab.get("id") else None
         now = utcnow()
         async with self._uow_factory() as uow:
             updated = await uow.backlinks.update_fields(
@@ -1839,9 +1912,12 @@ class BacklinkFunnelService:
             )
             job: dict[str, Any] | None = None
             if enqueue_execution:
+                job_payload: dict[str, Any] = {"action_id": action_id}
+                if bound_tab_id:
+                    job_payload["tab_id"] = bound_tab_id
                 job, _ = await uow.jobs.enqueue(
                     job_type="backlink_execute_action",
-                    payload_json=json.dumps({"action_id": action_id}),
+                    payload_json=json.dumps(job_payload),
                     priority=40,
                     idempotency_key=f"backlink_exec:{action_id}:{now.strftime('%Y%m%d%H%M%S')}",
                 )
@@ -1887,6 +1963,8 @@ class BacklinkFunnelService:
                 "ws.broadcast",
                 {"type": "backlink_action.updated", "payload": updated},
             )
+        if self._shared_browser is not None:
+            await self._shared_browser.clear_tab_binding(action_id=action_id, actor_id=actor_id)
         return updated or action
 
     async def execute_action(
@@ -2043,19 +2121,14 @@ class BacklinkFunnelService:
                 if action["action_type"] == BacklinkActionType.PROFILE_CREATE.value
                 else "submit the form"
             )
-            if active_cdp:
-                resume_at = action.get("last_paused_url") or action["target_url"]
-                task = (
-                    f"Continue in the ALREADY-OPEN live browser session at {resume_at} "
-                    f"(the user already completed the previous CAPTCHA/login check—do NOT reload "
-                    f"from scratch unless needed) and {action_verb} using these details: "
-                    f"{json.dumps(form_data)[:1800]}"
-                )
-            else:
-                task = (
-                    f"Navigate to {action['target_url']} and {action_verb} using these details: "
-                    f"{json.dumps(form_data)[:1800]}"
-                )
+            effective_preferred_tab_id, task = await self._resolve_tab_and_prompt(
+                action=action,
+                form_data=form_data,
+                active_cdp=active_cdp,
+                preferred_tab_id=preferred_tab_id,
+                action_verb=action_verb,
+                dry_run=False,
+            )
             capture_info: dict[str, Any] = {}
             res, auth_events, otp_polls = await self._run_browser_with_session(
                 action=action,
@@ -2064,7 +2137,7 @@ class BacklinkFunnelService:
                 form_data=form_data,
                 dry_run=False,
                 cdp_url=active_cdp,
-                preferred_tab_id=preferred_tab_id,
+                preferred_tab_id=effective_preferred_tab_id,
                 capture_info=capture_info,
             )
             if res.requires_reciprocal_link:
@@ -2090,7 +2163,15 @@ class BacklinkFunnelService:
                     judgement_json=json.dumps(res.judgement) if res.judgement else action.get("judgement_json"),
                     result_url=res.extracted_url or action.get("result_url") or action["target_url"],
                     needs_human_reason=reason_val,
-                    last_paused_url=res.last_paused_url if new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value else None,
+                    last_paused_url=(
+                        res.last_paused_url or action.get("last_paused_url")
+                        if new_status
+                        in {
+                            BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                            BacklinkActionStatus.FAILED.value,
+                        }
+                        else None
+                    ),
                     otp_attempts_used=int(action.get("otp_attempts_used") or 0) + otp_polls,
                     retry_count=int(action.get("retry_count") or 0) + res.retry_count,
                     submitted_at=now if new_status == BacklinkActionStatus.SUBMITTED.value else None,
@@ -2151,17 +2232,25 @@ class BacklinkFunnelService:
                     profile_url=res.extracted_url,
                     workspace_account_id=capture_info.get("workspace_account_id"),
                 )
+            resolved_tab_id = str(capture_info.get("bot_tab_id") or "") or effective_preferred_tab_id
             if self._shared_browser is not None:
                 if new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
                     await self._shared_browser.clear_tab_binding(
-                        tab_id=preferred_tab_id,
+                        tab_id=resolved_tab_id,
                         action_id=action_id,
                         new_queue_state="awaiting_human",
                         actor_id=actor_id,
                     )
+                elif new_status == BacklinkActionStatus.FAILED.value:
+                    await self._shared_browser.clear_tab_binding(
+                        tab_id=resolved_tab_id,
+                        action_id=action_id,
+                        new_queue_state="failed",
+                        actor_id=actor_id,
+                    )
                 else:
                     await self._shared_browser.clear_tab_binding(
-                        tab_id=preferred_tab_id,
+                        tab_id=resolved_tab_id,
                         action_id=action_id,
                         actor_id=actor_id,
                     )
@@ -2190,6 +2279,8 @@ class BacklinkFunnelService:
                 "ws.broadcast",
                 {"type": "backlink_action.updated", "payload": updated},
             )
+        if self._shared_browser is not None:
+            await self._shared_browser.clear_tab_binding(action_id=action_id, actor_id=actor_id)
         return updated or action
 
     async def complete_manual_submission(
@@ -2274,6 +2365,8 @@ class BacklinkFunnelService:
                 auth_method="password" if sess_pw else "email_otp",
                 profile_url=final_result_url,
             )
+        if self._shared_browser is not None:
+            await self._shared_browser.clear_tab_binding(action_id=action_id, actor_id=actor_id)
         return {"action": updated, "scheduled_verify_jobs": len(jobs)}
 
     async def start_interactive_handoff(
@@ -2438,6 +2531,12 @@ class BacklinkFunnelService:
             raise ConflictError(f"Action status '{action['status']}' cannot be resumed")
 
         active_cdp = cdp_url or self._browser_use.get_active_handoff_cdp_url(action_id)
+        bound_tab = (
+            await self._shared_browser.get_bound_tab_for_action(action_id)
+            if self._settings.shared_browser_enabled and self._shared_browser is not None and not active_cdp
+            else None
+        )
+        bound_tab_id = str(bound_tab["id"]) if bound_tab and bound_tab.get("id") else None
 
         async with self._uow_factory() as uow:
             updated = await uow.backlinks.update_fields(
@@ -2451,13 +2550,17 @@ class BacklinkFunnelService:
                     "event": "resumed_after_handoff",
                     "actor": actor_id,
                     "live_cdp_attached": bool(active_cdp),
+                    "tab_id": bound_tab_id,
                 },
             )
             if enqueue_execution and not active_cdp:
                 now = utcnow()
+                resume_payload: dict[str, Any] = {"action_id": action_id}
+                if bound_tab_id:
+                    resume_payload["tab_id"] = bound_tab_id
                 job, _ = await uow.jobs.enqueue(
                     job_type="backlink_execute_action",
-                    payload_json=json.dumps({"action_id": action_id}),
+                    payload_json=json.dumps(resume_payload),
                     priority=35,
                     idempotency_key=f"backlink_resume:{action_id}:{now.strftime('%Y%m%d%H%M%S')}",
                 )
@@ -2474,6 +2577,7 @@ class BacklinkFunnelService:
                 actor_scopes=actor_scopes,
                 correlation_id=correlation_id,
                 cdp_url=active_cdp,
+                preferred_tab_id=bound_tab_id,
             )
             return {"action": executed, "job": None}
         finally:

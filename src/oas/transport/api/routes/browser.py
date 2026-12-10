@@ -30,6 +30,7 @@ async def require_owner_browser_principal(
 class TakeControlRequest(BaseModel):
     url: str | None = Field(default=None, max_length=2048)
     action_id: int | None = None
+    tab_id: str | None = Field(default=None, max_length=128)
 
 
 class ReleaseControlRequest(BaseModel):
@@ -122,6 +123,7 @@ async def take_browser_control(
         principal.sub,
         target_url=body.url if body else None,
         action_id=body.action_id if body else None,
+        tab_id=body.tab_id if body else None,
         correlation_id=corr_id,
     )
 

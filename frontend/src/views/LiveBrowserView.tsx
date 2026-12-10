@@ -215,13 +215,19 @@ export function LiveBrowserView({
     if (intent.autoTakeControl !== false) {
       setBusy(true);
       api
-        .takeBrowserControl({ url: intent.url, action_id: intent.actionId })
+        .takeBrowserControl({
+          url: intent.url || undefined,
+          action_id: intent.actionId,
+        })
         .then((next) => {
           setStatus(next);
           if (next.active_tab?.id) {
             lastActiveTabIdRef.current = next.active_tab.id;
           }
-          if (intent.url) setAddressInput(intent.url);
+          const resolvedUrl = next.active_tab?.url || next.lease.current_url || intent.url;
+          if (resolvedUrl && resolvedUrl !== "about:blank") {
+            setAddressInput(resolvedUrl);
+          }
           onNotify("Live Browser control claimed");
           void loadStatus();
         })
@@ -343,10 +349,24 @@ export function LiveBrowserView({
   const handleTakeControl = async () => {
     setBusy(true);
     try {
+      const activeBinding = activeTabId ? tabBindings[activeTabId] : undefined;
+      const parsedActionId =
+        activeBinding?.action_id ?? (handoffActionId ? Number(handoffActionId) : undefined);
       const next = await api.takeBrowserControl({
-        url: addressInput.trim() || undefined,
+        tab_id: activeTabId ?? undefined,
+        action_id:
+          parsedActionId !== undefined && Number.isFinite(parsedActionId)
+            ? parsedActionId
+            : undefined,
       });
       setStatus(next);
+      if (next.active_tab?.id) {
+        lastActiveTabIdRef.current = next.active_tab.id;
+      }
+      const resolvedUrl = next.active_tab?.url || next.lease.current_url || "";
+      if (resolvedUrl && resolvedUrl !== "about:blank") {
+        setAddressInput(resolvedUrl);
+      }
       onNotify(
         isBotControl
           ? "Paused bot and took over Live Browser"
