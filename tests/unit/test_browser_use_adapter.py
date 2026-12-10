@@ -542,3 +542,119 @@ async def test_browser_use_adapter_includes_tab_id_in_subprocess_spec(
     assert captured_specs[0]["tab_id"] == "TAB_PINNED_99"
 
 
+def test_resolve_browser_harness_env_overrides_unwritable_paths(tmp_path: Path) -> None:
+    import os
+
+    from oas.infra.browser_runtime import _socket_path_fits, resolve_browser_harness_env
+
+    # A regular file blocking /.config simulates an unwritable/read-only home or parent dir cross-platform.
+    blocked_home = tmp_path / "blocked_home"
+    blocked_home.write_text("not-a-directory", encoding="utf-8")
+    blocked_runtime = blocked_home / ".config" / "browser-harness" / "runtime"
+
+    app_root = tmp_path / "app"
+    app_root.mkdir()
+
+    resolved = resolve_browser_harness_env(
+        root=app_root,
+        env={
+            "HOME": str(blocked_home),
+            "BH_HOME": str(blocked_home / ".config" / "browser-harness"),
+            "BH_RUNTIME_DIR": str(blocked_runtime),
+            "XDG_CONFIG_HOME": str(blocked_home / ".config"),
+        },
+    )
+
+    for key in (
+        "BH_HOME",
+        "BH_CONFIG_DIR",
+        "BH_RUNTIME_DIR",
+        "BH_TMP_DIR",
+        "BH_AGENT_WORKSPACE",
+        "BROWSER_USE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+    ):
+        p = Path(resolved[key])
+        assert p.is_dir(), f"{key} directory was not created: {p}"
+        assert blocked_home not in p.parents and p != blocked_home
+
+    custom_rt = tmp_path / "rt"
+    custom_home = tmp_path / "custom-bh"
+    preserved = resolve_browser_harness_env(
+        root=app_root,
+        env={
+            "BH_HOME": str(custom_home),
+            "BH_RUNTIME_DIR": str(custom_rt),
+        },
+    )
+    assert Path(preserved["BH_HOME"]) == custom_home.resolve()
+    assert Path(preserved["BH_RUNTIME_DIR"]) == custom_rt.resolve()
+
+    short_dir = Path("/tmp/oas-bh-u1000/rt")
+    long_dir = Path("/" + ("very_long_segment/" * 6) + "rt")
+    with patch.object(os, "name", "posix"):
+        assert _socket_path_fits(short_dir) is True
+        assert _socket_path_fits(long_dir) is False
+
+
+def test_browser_harness_spawnlock_works_with_unwritable_home_in_subprocess(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    blocked_home = tmp_path / "ro_home"
+    blocked_home.write_text("readonly-sentinel", encoding="utf-8")
+
+    scrubbed = build_scrubbed_subprocess_env(
+        provider="gemini",
+        llm_api_key="test-key",
+        source_env={
+            "PATH": os.environ.get("PATH", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            "TMP": os.environ.get("TMP", str(tmp_path)),
+            "TEMP": os.environ.get("TEMP", str(tmp_path)),
+            "TMPDIR": os.environ.get("TMPDIR", ""),
+            "HOME": str(blocked_home),
+            "USERPROFILE": str(blocked_home),
+            "OAS_API_KEY": "secret-should-not-leak",
+            "OAS_PLAYWRIGHT_EXECUTABLE_PATH": "/opt/chromium/chrome",
+        },
+    )
+    assert "OAS_API_KEY" not in scrubbed
+    assert scrubbed["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"] == "/opt/chromium/chrome"
+
+    script = (
+        "import oas.infra._browser_use_runner; "
+        "from browser_harness import _ipc as ipc, admin; "
+        "from browser_use.browser.browser import _check_socket_path; "
+        "from browser_use.config import CONFIG; "
+        "_check_socket_path('bu99571362'); "
+        "lock = admin._spawn_lock('bu99571362'); "
+        "lock.__enter__(); "
+        "lock.__exit__(None, None, None); "
+        "print(str(lock.path)); "
+        "print(str(CONFIG.BROWSER_USE_CONFIG_DIR))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        env=scrubbed,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    lock_path = Path(lines[0])
+    bu_cfg_dir = Path(lines[1])
+    assert lock_path.name == "bu-bu99571362.spawnlock"
+    assert lock_path.is_file()
+    assert lock_path.parent.resolve() == Path(scrubbed["BH_RUNTIME_DIR"]).resolve()
+    assert bu_cfg_dir.resolve() == Path(scrubbed["BROWSER_USE_CONFIG_DIR"]).resolve()
+    assert blocked_home not in lock_path.parents
+    assert blocked_home not in bu_cfg_dir.parents
+
+

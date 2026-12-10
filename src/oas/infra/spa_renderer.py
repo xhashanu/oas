@@ -59,7 +59,12 @@ class SpaRenderer:
 
         from playwright.async_api import async_playwright
 
-        from oas.infra.browser_runtime import resolve_chromium_executable
+        from oas.infra.browser_runtime import (
+            ensure_browser_harness_env,
+            resolve_chromium_executable,
+        )
+
+        ensure_browser_harness_env()
 
         async with self._semaphore:
             console_errors: list[str] = []

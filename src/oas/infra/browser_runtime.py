@@ -8,11 +8,194 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 _REV_RE = re.compile(r"(\d+)$")
+
+
+def _current_uid() -> int | None:
+    getter = getattr(os, "getuid", None)
+    return int(getter()) if callable(getter) else None
+
+
+def _uid_tag() -> str:
+    uid = _current_uid()
+    return f"u{uid}" if uid is not None else "local"
+
+
+def _probe_writable_dir(path: Path, *, private: bool = False) -> bool:
+    """Create directory if needed, enforce owner-only perms when private, and verify write access."""
+    try:
+        target = path.expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        resolved = target.resolve()
+        if private and os.name != "nt":
+            uid = _current_uid()
+            st = resolved.stat()
+            if uid is not None and st.st_uid != uid:
+                return False
+            if (st.st_mode & 0o022) != 0:
+                resolved.chmod(0o700)
+                if (resolved.stat().st_mode & 0o022) != 0:
+                    return False
+        fd, probe_name = tempfile.mkstemp(prefix=".oas_probe_", dir=str(resolved))
+        os.close(fd)
+        Path(probe_name).unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _socket_path_fits(runtime_dir: Path) -> bool:
+    """Return True when AF_UNIX socket paths under runtime_dir fit OS sun_path limits."""
+    if os.name == "nt":
+        return True
+    try:
+        resolved = runtime_dir.expanduser().resolve()
+    except OSError:
+        resolved = runtime_dir.expanduser()
+    limit = 103 if sys.platform == "darwin" else 107
+    sample_sock = resolved / "bu-bu12345678.sock"
+    return len(str(sample_sock).encode("utf-8")) <= (limit - 10)
+
+
+def _first_usable_dir(
+    candidates: list[Path],
+    *,
+    private: bool = False,
+    check_socket_len: bool = False,
+    mkdtemp_prefix: str | None = None,
+) -> Path:
+    for cand in candidates:
+        if check_socket_len and not _socket_path_fits(cand):
+            continue
+        if _probe_writable_dir(cand, private=private):
+            return cand.expanduser().resolve()
+    if mkdtemp_prefix:
+        temp_roots: list[Path] = [Path(tempfile.gettempdir())]
+        if os.name != "nt":
+            temp_roots.append(Path("/tmp"))
+        for troot in temp_roots:
+            try:
+                created = Path(tempfile.mkdtemp(prefix=mkdtemp_prefix, dir=str(troot))).resolve()
+            except OSError:
+                continue
+            if (not check_socket_len or _socket_path_fits(created)) and _probe_writable_dir(
+                created, private=private
+            ):
+                return created
+    return candidates[-1].expanduser()
+
+
+def _existing_usable_dir(
+    env: Mapping[str, str],
+    keys: tuple[str, ...],
+    *,
+    private: bool = False,
+    check_socket_len: bool = False,
+) -> Path | None:
+    for key in keys:
+        raw = (env.get(key) or "").strip()
+        if not raw:
+            continue
+        cand = Path(raw).expanduser()
+        if check_socket_len and not _socket_path_fits(cand):
+            continue
+        if _probe_writable_dir(cand, private=private):
+            return cand.resolve()
+    return None
+
+
+def resolve_browser_harness_env(
+    *,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve writable browser-harness, browser-use, and XDG directories (safe under read-only HOME)."""
+    src_env = env if env is not None else os.environ
+    base = root or repo_root()
+    uid_tag = _uid_tag()
+    temp_base = Path(tempfile.gettempdir()) / f"oas-bh-{uid_tag}"
+
+    base_candidates: list[Path] = []
+    if root is not None or not os.environ.get("PYTEST_CURRENT_TEST"):
+        base_candidates.append(base / "data" / "browser-harness" / uid_tag)
+    base_candidates.append(temp_base)
+    if os.name != "nt":
+        base_candidates.append(Path("/tmp") / f"oas-bh-{uid_tag}")
+    bh_base = _first_usable_dir(
+        base_candidates,
+        private=True,
+        mkdtemp_prefix=f"oas-bh-{uid_tag}-",
+    )
+
+    explicit_bh_home = _existing_usable_dir(
+        src_env, ("BH_HOME", "BROWSER_HARNESS_HOME"), private=True
+    )
+    bh_home = explicit_bh_home or bh_base
+
+    bh_config = _existing_usable_dir(src_env, ("BH_CONFIG_DIR",), private=True) or (
+        bh_home if explicit_bh_home is not None else _first_usable_dir([bh_base / "config", bh_home], private=True)
+    )
+    bh_tmp = _existing_usable_dir(src_env, ("BH_TMP_DIR",), private=True) or _first_usable_dir(
+        [bh_home / "tmp", temp_base / "tmp"],
+        private=True,
+        mkdtemp_prefix=f"oas-bhtmp-{uid_tag}-",
+    )
+    bh_workspace = _existing_usable_dir(src_env, ("BH_AGENT_WORKSPACE",), private=True) or _first_usable_dir(
+        [bh_home / "agent-workspace", temp_base / "agent-workspace"],
+        private=True,
+        mkdtemp_prefix=f"oas-bhws-{uid_tag}-",
+    )
+
+    rt_candidates = [temp_base / "rt"]
+    if os.name != "nt":
+        rt_candidates.append(Path("/tmp") / f"oas-bh-{uid_tag}" / "rt")
+    rt_candidates.append(bh_home / "rt")
+    bh_runtime = _existing_usable_dir(
+        src_env, ("BH_RUNTIME_DIR",), private=True, check_socket_len=True
+    ) or _first_usable_dir(
+        rt_candidates,
+        private=True,
+        check_socket_len=True,
+        mkdtemp_prefix=f"oas-bhrt-{uid_tag}-",
+    )
+
+    xdg_config = _existing_usable_dir(src_env, ("XDG_CONFIG_HOME",)) or _first_usable_dir(
+        [bh_base / "xdg-config", temp_base / "xdg-config"]
+    )
+    xdg_cache = _existing_usable_dir(src_env, ("XDG_CACHE_HOME",)) or _first_usable_dir(
+        [bh_base / "xdg-cache", temp_base / "xdg-cache"]
+    )
+    xdg_data = _existing_usable_dir(src_env, ("XDG_DATA_HOME",)) or _first_usable_dir(
+        [bh_base / "xdg-data", temp_base / "xdg-data"]
+    )
+    bu_config = _existing_usable_dir(src_env, ("BROWSER_USE_CONFIG_DIR",)) or _first_usable_dir(
+        [xdg_config / "browseruse", bh_base / "browseruse", temp_base / "browseruse"]
+    )
+
+    return {
+        "BH_HOME": str(bh_home),
+        "BH_CONFIG_DIR": str(bh_config),
+        "BH_RUNTIME_DIR": str(bh_runtime),
+        "BH_TMP_DIR": str(bh_tmp),
+        "BH_AGENT_WORKSPACE": str(bh_workspace),
+        "BROWSER_USE_CONFIG_DIR": str(bu_config),
+        "XDG_CONFIG_HOME": str(xdg_config),
+        "XDG_CACHE_HOME": str(xdg_cache),
+        "XDG_DATA_HOME": str(xdg_data),
+    }
+
+
+def ensure_browser_harness_env(*, root: Path | None = None) -> dict[str, str]:
+    """Ensure os.environ points browser-harness, browser-use, and XDG dirs at writable locations."""
+    resolved = resolve_browser_harness_env(root=root, env=os.environ)
+    for key, val in resolved.items():
+        os.environ[key] = val
+    return resolved
 
 
 def repo_root() -> Path:
@@ -41,7 +224,8 @@ def vendor_python_paths(root: Path | None = None) -> list[Path]:
 
 
 def ensure_vendor_sys_path(root: Path | None = None) -> list[str]:
-    """Prepend vendored packages to sys.path so browser-use resolves cleanly without external setup."""
+    """Prepend vendored packages to sys.path and ensure writable harness/config dirs."""
+    ensure_browser_harness_env(root=root)
     added: list[str] = []
     for path in reversed(vendor_python_paths(root)):
         s_path = str(path)
@@ -89,6 +273,7 @@ def candidate_playwright_roots(
     else:
         xdg_cache = src_env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
         _add(Path(xdg_cache) / "ms-playwright")
+        _add(Path.home() / ".cache" / "ms-playwright")
         _add(Path.home() / "Library" / "Caches" / "ms-playwright")
 
     return out

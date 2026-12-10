@@ -10,6 +10,10 @@ Group=hermes
 WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
 EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
 Environment=PLAYWRIGHT_BROWSERS_PATH=/home/hermes/toolbox24-ops/outreach-agent-os/vendor/ms-playwright
+Environment=BH_HOME=/home/hermes/toolbox24-ops/outreach-agent-os/data/browser-harness/service
+Environment=BROWSER_USE_CONFIG_DIR=/home/hermes/toolbox24-ops/outreach-agent-os/data/browseruse
+Environment=XDG_CONFIG_HOME=/home/hermes/toolbox24-ops/outreach-agent-os/data/xdg/config
+Environment=XDG_CACHE_HOME=/home/hermes/toolbox24-ops/outreach-agent-os/data/xdg/cache
 ExecStart=/home/hermes/toolbox24-ops/outreach-agent-os/.venv/bin/oas mcp --transport http --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5

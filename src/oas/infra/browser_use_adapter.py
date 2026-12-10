@@ -24,6 +24,7 @@ from oas.infra.browser_runtime import (
     ensure_vendor_sys_path,
     export_cdp_session_state,
     repo_root,
+    resolve_browser_harness_env,
     resolve_chromium_executable,
     restore_cdp_local_storage,
     restore_cdp_session_state,
@@ -45,6 +46,7 @@ _SAFE_OS_ENV_KEYS = (
     "USERPROFILE",
     "TMP",
     "TEMP",
+    "TMPDIR",
     "LANG",
     "LC_ALL",
     "LOCALAPPDATA",
@@ -52,6 +54,22 @@ _SAFE_OS_ENV_KEYS = (
     "PROGRAMFILES",
     "PROGRAMFILES(X86)",
     "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+    "BH_HOME",
+    "BROWSER_HARNESS_HOME",
+    "BH_CONFIG_DIR",
+    "BH_RUNTIME_DIR",
+    "BH_TMP_DIR",
+    "BH_AGENT_WORKSPACE",
+    "BH_CHROME_PATH",
+    "CHROME_PATH",
+    "BROWSER_USE_CONFIG_DIR",
 )
 
 
@@ -299,7 +317,18 @@ def build_scrubbed_subprocess_env(
 
     scrubbed["BROWSER_USE_AUTO_LOGIN"] = "false"
     scrubbed["ANONYMIZED_TELEMETRY"] = "false"
+    scrubbed["BH_TELEMETRY"] = "0"
+    scrubbed["BH_UPDATE_CHECK"] = "0"
+    scrubbed["BROWSER_USE_NO_UPDATE_CHECK"] = "1"
     scrubbed["PYTHONUTF8"] = "1"
+
+    if "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH" not in scrubbed:
+        oas_exe = (env_src.get("OAS_PLAYWRIGHT_EXECUTABLE_PATH") or "").strip()
+        if oas_exe:
+            scrubbed["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"] = oas_exe
+
+    for key, val in resolve_browser_harness_env(env=scrubbed).items():
+        scrubbed[key] = val
 
     src_root = repo_root() / "src"
     py_paths = [str(p) for p in [src_root, *vendor_python_paths()] if p.is_dir()]

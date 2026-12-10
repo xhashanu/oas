@@ -20,7 +20,11 @@ from oas.config import Settings
 from oas.domain.errors import ConflictError
 from oas.domain.urls import canonical_domain
 from oas.infra.browser_proxy_relay import BrowserProxyRelay, ProxyRelayControlServer
-from oas.infra.browser_runtime import resolve_chromium_executable, sanitize_cdp_cookies
+from oas.infra.browser_runtime import (
+    ensure_browser_harness_env,
+    resolve_chromium_executable,
+    sanitize_cdp_cookies,
+)
 from oas.infra.http_safe import resolve_and_validate_host, validate_http_url
 from oas.observability import get_logger
 
@@ -163,6 +167,7 @@ class SharedBrowserManager:
         if self._proc is not None and self._proc.poll() is None:
             return
 
+        ensure_browser_harness_env()
         exe = resolve_chromium_executable(prefer_full_chrome=True)
         if not exe:
             raise ConflictError("No Chromium/Chrome executable found for shared browser")
