@@ -13,6 +13,23 @@ from oas.config import DynamicConfigStore
 from oas.db.models import SystemConfigEntry, utcnow
 from oas.db.repositories.base import BaseRepository
 
+_DEPRECATED_CONFIG_KEYS = frozenset(
+    {
+        "browser_use_mode",
+        "browser_use_llm_provider",
+        "browser_use_llm_model",
+        "browser_use_unlimited",
+        "browser_use_vision_enabled",
+        "browser_use_non_captcha_max_retries",
+        "browser_use_session_ttl_hours",
+        "brand_profile_daily_limit",
+        "directory_daily_limit",
+        "contact_form_daily_limit",
+        "github_pr_daily_limit",
+        "listicle_daily_limit",
+    }
+)
+
 
 class ConfigRepository(BaseRepository):
     """Persist and version mutable operational configuration and quota counters in system_config."""
@@ -24,7 +41,7 @@ class ConfigRepository(BaseRepository):
         merged = DynamicConfigStore.defaults_dict()
         max_version = 1
         for row in rows:
-            if row.key.startswith(
+            if row.key in _DEPRECATED_CONFIG_KEYS or row.key.startswith(
                 (
                     "cse_quota:",
                     "gsc_inspect_quota:",
@@ -32,10 +49,12 @@ class ConfigRepository(BaseRepository):
                     "email_verify_api_quota:",
                     "pagespeed_v5_quota:",
                     "browser_use_quota:",
+                    "backlink_funnel:",
                     "backlink_funnel_quota:",
                     "backlinks:",
                     "hermes:",
                     "browser_proxy:",
+                    "shared_browser:",
                 )
             ):
                 continue

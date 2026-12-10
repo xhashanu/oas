@@ -105,6 +105,11 @@ class HealthService:
         browser_use_available = (
             self._browser_use.is_available() if self._browser_use is not None else False
         )
+        browser_llm_info = (
+            self._browser_use.describe_llm_config()
+            if self._browser_use is not None
+            else {"configured": False, "provider": "unconfigured", "model": "", "source": "unconfigured"}
+        )
         lychee_bin = (
             self._lychee.resolve_binary()
             if self._lychee is not None
@@ -143,9 +148,13 @@ class HealthService:
                 "browser_use": {
                     "available": browser_use_available,
                     "enabled": runtime_cfg.browser_use_enabled,
-                    "unlimited": runtime_cfg.browser_use_unlimited,
-                    "mode": runtime_cfg.browser_use_mode,
-                    "provider": runtime_cfg.browser_use_llm_provider,
+                    "driver": runtime_cfg.browser_use_driver,
+                    "daily_limit": runtime_cfg.browser_use_daily_limit,
+                    "provider": browser_llm_info.get("provider"),
+                    "model": browser_llm_info.get("model"),
+                    "llm_configured": bool(browser_llm_info.get("configured")),
+                    "llm_source": browser_llm_info.get("source"),
+                    "shared_browser_enabled": self._settings.shared_browser_enabled,
                 },
                 "pagespeed_v5": psi_status,
                 "lychee": lychee_status,

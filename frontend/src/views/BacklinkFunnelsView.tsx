@@ -101,7 +101,11 @@ export function BacklinkFunnelsView({
   onNotify: (msg: string, kind?: "info" | "error") => void;
   initialIntent?: { preset?: string; openDiscoverFunnel?: string; openBrandKit?: boolean } | null;
   onClearInitialIntent?: () => void;
-  onOpenLiveBrowser?: (url: string, actionId?: number) => void;
+  onOpenLiveBrowser?: (
+    url: string,
+    actionId?: number,
+    opts?: { mode?: "load_human_queue"; includeFailed?: boolean }
+  ) => void;
   onNavigate?: (tab: string) => void;
   embedded?: boolean;
 }) {
@@ -318,14 +322,32 @@ export function BacklinkFunnelsView({
         if (res.errors.length > 0) {
           throw new Error(res.errors[0].error);
         }
-        onNotify(`Retried & executed action #${action.id}`);
       } else {
         await api.executeBacklinkAction(action.id);
-        onNotify(`Executed action #${action.id}`);
       }
-      const updated = await api.listBacklinkActions({ limit: 200 });
-      const fresh = updated.actions.find((a) => a.id === action.id);
-      if (fresh) setSelectedAction(fresh);
+      const fresh = await api.getBacklinkAction(action.id).catch(() => null);
+      if (fresh) {
+        setSelectedAction((prev) => (prev?.id === fresh.id ? fresh : prev));
+      }
+      if (fresh?.status === "needs_human_action") {
+        onNotify(
+          `Action #${action.id} needs human verification: ${fresh.needs_human_reason || "CAPTCHA or login required"}`
+        );
+        if (selectedAction?.id === action.id) {
+          setDrawerTab("handoff");
+        }
+      } else if (fresh?.status === "failed") {
+        onNotify(
+          `Action #${action.id} failed: ${fresh.judgement?.failure_reason || fresh.judgement?.reasoning || fresh.needs_human_reason || "See logs for details"}`,
+          "error"
+        );
+      } else {
+        onNotify(
+          action.status === "failed"
+            ? `Retried & executed action #${action.id}`
+            : `Executed action #${action.id}`
+        );
+      }
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Execution failed", "error");
@@ -334,15 +356,14 @@ export function BacklinkFunnelsView({
     }
   };
 
-  const handleEnableFreeUnlimitedBrowser = async () => {
+  const handleEnableBrowserAutomation = async () => {
     try {
       await api.updateConfig({
         browser_use_enabled: true,
-        browser_use_unlimited: true,
-        browser_use_mode: "agent",
+        browser_use_driver: "auto",
         browser_use_daily_limit: 0,
       });
-      onNotify("Enabled browser-use LLM automation (strict .env key)");
+      onNotify("Enabled 3-driver browser automation (.env LLM, Hermes MCP & Owner)");
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to enable browser-use", "error");
@@ -531,9 +552,11 @@ export function BacklinkFunnelsView({
       onNotify(
         `Verified #${action.id}: ${String(res.rel_attribute ?? res.status ?? "checked")}`
       );
-      const refreshed = actions.find((a) => a.id === action.id);
-      if (refreshed) setSelectedAction(refreshed);
       await load();
+      const fresh = await api.getBacklinkAction(action.id).catch(() => null);
+      if (fresh) {
+        setSelectedAction((prev) => (prev?.id === fresh.id ? fresh : prev));
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Verification failed", "error");
     } finally {
@@ -693,6 +716,15 @@ export function BacklinkFunnelsView({
           onClick={() => onNavigate("settings?tile=brand-kit")}
         />
       )}
+      {onOpenLiveBrowser && (totals?.needs_human_action ?? 0) > 0 && (
+        <Button
+          variant="primary"
+          size="sm"
+          icon={<Monitor className="w-3.5 h-3.5" />}
+          label={`Load Needs-Human Tabs (${totals?.needs_human_action})`}
+          onClick={() => onOpenLiveBrowser("", undefined, { mode: "load_human_queue" })}
+        />
+      )}
       {onOpenLiveBrowser && (
         <Button
           variant="secondary"
@@ -824,12 +856,12 @@ export function BacklinkFunnelsView({
               <Card padding={4} elevation="low">
                 <VStack gap={1}>
                   <Text type="supporting" color="secondary">
-                    Browser Quota ({bQuota?.mode ?? "agent"} · {bQuota?.provider ?? "gemini"})
+                    Browser Quota ({bQuota?.driver ?? "auto"} · {bQuota?.provider ?? "auto"})
                   </Text>
                   <Text type="display-2" weight="bold" color="primary" hasTabularNumbers>
                     {bQuota?.unlimited
                       ? `Unlimited (${bQuota.used ?? 0} today)`
-                      : `${bQuota?.used ?? 0} / ${bQuota?.daily_limit ?? 15}`}
+                      : `${bQuota?.used ?? 0} / ${bQuota?.daily_limit ?? 0}`}
                   </Text>
                   <HStack gap={1} align="center" wrap="wrap">
                     <Badge
@@ -843,20 +875,23 @@ export function BacklinkFunnelsView({
                       }
                     />
                     <Badge
-                      variant={bQuota?.llm_configured ? "success" : "error"}
-                      label={bQuota?.llm_configured ? ".env LLM Key OK" : "Missing .env Key"}
+                      variant={bQuota?.llm_configured ? "success" : "warning"}
+                      label={bQuota?.llm_configured ? ".env LLM Key OK" : "Hermes / Manual Only"}
                     />
+                    {bQuota?.hermes_mcp_ready && <Badge variant="info" label="Hermes MCP" />}
+                    {bQuota?.owner_live_browser_enabled && (
+                      <Badge variant="info" label="Live Browser" />
+                    )}
                     {bQuota?.otp_enabled && <Badge variant="info" label="Workspace OTP" />}
-                    {bQuota?.vision_enabled && <Badge variant="info" label="Vision" />}
                     <Text type="supporting" color="secondary" hasTabularNumbers>
                       Cost: ${(totals?.cost_usd ?? 0).toFixed(4)}
                     </Text>
-                    {(!bQuota?.enabled || !bQuota?.unlimited) && (
+                    {!bQuota?.enabled && (
                       <Button
                         variant="secondary"
                         size="sm"
-                        label="Enable Unlimited"
-                        onClick={() => void handleEnableFreeUnlimitedBrowser()}
+                        label="Enable Browser"
+                        onClick={() => void handleEnableBrowserAutomation()}
                       />
                     )}
                   </HStack>
@@ -896,13 +931,7 @@ export function BacklinkFunnelsView({
                               variant={fn.implemented ? "success" : "neutral"}
                               label={`Phase ${fn.phase}`}
                             />
-                            {fn.daily_limit !== null ? (
-                              <Text type="supporting" color="secondary" hasTabularNumbers>
-                                {fn.used_today}/{fn.daily_limit} today
-                              </Text>
-                            ) : (
-                              <Badge variant="neutral" label={`${fn.used_today} · Unlimited`} />
-                            )}
+                            <Badge variant="neutral" label={`${fn.used_today} today`} />
                           </HStack>
                           <Text type="label">{fn.label}</Text>
                           <HStack gap={1} wrap="wrap">

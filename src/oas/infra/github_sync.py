@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import base64
+import re
 from datetime import datetime
 from typing import Any
 
 import httpx
 
 from oas.domain.errors import ExternalRateLimitError, ValidationError
+
+_ISSUE_REF_RE = re.compile(
+    r"\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+#(\d+)\b",
+    re.IGNORECASE,
+)
+_OAS_BUG_ID_RE = re.compile(r"OAS Bug ID:\s*#(\d+)\b", re.IGNORECASE)
 
 
 def _parse_github_dt(raw: str | None) -> datetime | None:
@@ -196,14 +203,25 @@ class GitHubSyncClient:
             else:
                 status = "open"
             head = item.get("head") or {}
+            body = str(item.get("body") or "")
+            referenced_issue_numbers = sorted(
+                {int(m.group(1)) for m in _ISSUE_REF_RE.finditer(body)}
+            )
+            referenced_oas_bug_ids = sorted(
+                {int(m.group(1)) for m in _OAS_BUG_ID_RE.finditer(body)}
+            )
             pulls.append(
                 {
                     "pr_number": int(item["number"]),
                     "title": str(item.get("title") or ""),
                     "branch_name": str(head.get("ref") or ""),
+                    "head_sha": str(head.get("sha") or ""),
+                    "body": body,
                     "status": status,
                     "github_url": str(item["html_url"]),
                     "merged_at": merged_dt,
+                    "referenced_issue_numbers": referenced_issue_numbers,
+                    "referenced_oas_bug_ids": referenced_oas_bug_ids,
                 }
             )
         return pulls, new_etag, False
@@ -212,6 +230,39 @@ class GitHubSyncClient:
         """List open, draft, closed, and merged GitHub Pull Requests ordered by recent update."""
         pulls, _, _ = await self.list_pulls_conditional(per_page=per_page)
         return pulls
+
+    async def trigger_workflow_dispatch(
+        self,
+        workflow_id: str,
+        *,
+        ref: str = "main",
+        inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Trigger a GitHub Actions workflow_dispatch event (returns HTTP 204)."""
+        clean_wf = workflow_id.strip()
+        if not clean_wf or "/" in clean_wf or "\\" in clean_wf or ".." in clean_wf:
+            raise ValidationError("Invalid workflow filename or ID")
+        clean_ref = ref.strip() or "main"
+        payload: dict[str, Any] = {"ref": clean_ref}
+        if inputs:
+            payload["inputs"] = {str(k): str(v) for k, v in inputs.items()}
+        try:
+            await self._request(
+                "POST",
+                f"/actions/workflows/{clean_wf}/dispatches",
+                json_body=payload,
+            )
+        except httpx.HTTPStatusError as exc:
+            raise ValidationError(
+                f"GitHub workflow_dispatch failed ({exc.response.status_code}): "
+                f"{exc.response.text[:300]}"
+            ) from exc
+        return {
+            "dispatched": True,
+            "workflow": clean_wf,
+            "ref": clean_ref,
+            "inputs": payload.get("inputs", {}),
+        }
 
     async def _request_absolute_repo(
         self,

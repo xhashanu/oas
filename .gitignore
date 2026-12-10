@@ -29,6 +29,8 @@ venv/
 env/
 ENV/
 .env
+.deploy.env
+.deploy.lock
 
 # IDE
 .vscode/

@@ -213,3 +213,33 @@ async def test_browser_navigate_blocks_ssrf_targets(
                     json={"action": "goto", "url": bad_url},
                 )
                 assert resp.status_code == 400
+
+
+async def test_shared_browser_get_status_probes_lazily_without_spawning_chromium(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+) -> None:
+    migrated_settings.shared_browser_enabled = True
+    ensure_spy = AsyncMock()
+    probe_mock = AsyncMock(side_effect=[None, {"Browser": "Chrome/131.0.0.0"}])
+    with (
+        patch.object(container.shared_browser.manager, "ensure_running", new=ensure_spy),
+        patch.object(container.shared_browser.manager, "probe_cdp_version", new=probe_mock),
+        patch.object(
+            container.shared_browser.manager,
+            "probe_relay_health",
+            new=AsyncMock(return_value={"ok": True, "configured": True, "mode": "direct"}),
+        ),
+        patch.object(
+            container.shared_browser.manager,
+            "list_tabs",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        status_cold = await container.shared_browser.get_status()
+        status_warm = await container.shared_browser.get_status()
+
+    assert ensure_spy.await_count == 0
+    assert status_cold["running"] is False
+    assert status_warm["running"] is True
+    assert status_warm["browser_version"] == "Chrome/131.0.0.0"

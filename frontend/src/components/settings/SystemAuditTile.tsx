@@ -132,9 +132,9 @@ export function SystemAuditTile({
                 </Text>
                 <Badge
                   variant={browserComp?.available && browserComp?.enabled ? "success" : "neutral"}
-                  label={`${browserComp?.available ? "Installed" : "Not Installed"} · ${
-                    browserComp?.enabled ? "Enabled" : "Off"
-                  }`}
+                  label={`${browserComp?.driver ? String(browserComp.driver) : "auto"} · ${
+                    browserComp?.llm_configured ? ".env LLM OK" : "Hermes/Manual"
+                  } · ${browserComp?.enabled ? "Enabled" : "Off"}`}
                 />
               </VStack>
             </Section>

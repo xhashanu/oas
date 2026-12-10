@@ -24,7 +24,6 @@ def test_canonical_url_key_deduplicates_scheme_www_and_tracking() -> None:
 def test_backlink_guardrails_enforce_scope_spam_and_caps() -> None:
     cfg = RuntimeConfig(
         autonomy_tier=AutonomyTier.TIER1,
-        directory_daily_limit=8,
         browser_use_daily_limit=15,
     )
 
@@ -96,11 +95,19 @@ def test_backlink_guardrails_enforce_scope_spam_and_caps() -> None:
         backlink_funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
         backlink_action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
         backlink_action_status=BacklinkActionStatus.APPROVED.value,
-        backlink_funnel_used_today=8,
+        backlink_browser_used_today=15,
     )
     dec_cap = GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx_exec_cap, cfg)
     assert not dec_cap.allowed
-    assert dec_cap.code == "FUNNEL_DAILY_CAP_REACHED"
+    assert dec_cap.code == "BROWSER_USE_DAILY_CAP_REACHED"
+
+    # daily_limit=0 means unlimited browser executions
+    dec_unlim = GuardrailPolicyEngine.evaluate(
+        "backlink_action.execute",
+        ctx_exec_cap,
+        cfg.model_copy(update={"browser_use_daily_limit": 0}),
+    )
+    assert dec_unlim.allowed
 
 
 async def test_config_repository_excludes_backlink_quotas_and_brand_kit(
@@ -118,6 +125,7 @@ async def test_config_repository_excludes_backlink_quotas_and_brand_kit(
         assert ok2 and used2 == 1
         await uow.config.set_json("backlinks:brand_kit", {"site_name": "Toolbox24"}, actor_id="test")
 
-    # RuntimeConfig loading must ignore quota & backlinks:* keys without ValidationError
+    # RuntimeConfig loading must ignore quota, deprecated keys, & backlinks:* keys without ValidationError
     runtime_cfg = await container.config.get_runtime_config()
-    assert runtime_cfg.browser_use_daily_limit == 15
+    assert runtime_cfg.browser_use_daily_limit == 0
+    assert runtime_cfg.browser_use_driver == "auto"

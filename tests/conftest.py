@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,30 @@ from cryptography.fernet import Fernet
 
 from oas.config import Settings, reset_settings_cache
 from oas.container import ServiceContainer, build_container
+
+_BASELINE_OAS_ENV: dict[str, str] = {
+    k: v for k, v in os.environ.items() if k.startswith("OAS_")
+}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_oas_env() -> Iterator[None]:
+    """Prevent third-party vendor imports (e.g. browser_use.load_env) from leaking host .env across tests."""
+    for key in [k for k in os.environ if k.startswith("OAS_")]:
+        if key not in _BASELINE_OAS_ENV:
+            os.environ.pop(key, None)
+    for key, val in _BASELINE_OAS_ENV.items():
+        os.environ[key] = val
+    reset_settings_cache()
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k.startswith("OAS_")]:
+            if key not in _BASELINE_OAS_ENV:
+                os.environ.pop(key, None)
+        for key, val in _BASELINE_OAS_ENV.items():
+            os.environ[key] = val
+        reset_settings_cache()
 
 
 @pytest.fixture

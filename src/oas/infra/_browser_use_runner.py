@@ -50,6 +50,55 @@ class BrowserDiscoveryOutput(BaseModel):
     summary: str = ""
 
 
+def _extract_structured_fallback(final_text: str, schema_cls: type[BaseModel]) -> dict[str, Any]:
+    """Extract JSON payload from plain model text if an OpenAI-compatible server skipped tool output."""
+    text = (final_text or "").strip()
+    if not text:
+        return {}
+    candidates: list[str] = [text]
+    if "```" in text:
+        for part in text.split("```"):
+            cleaned = part.strip()
+            if cleaned.lower().startswith("json"):
+                cleaned = cleaned[4:].strip()
+            if cleaned.startswith("{") and cleaned.endswith("}"):
+                candidates.insert(0, cleaned)
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1])
+    for cand in candidates:
+        try:
+            validated = schema_cls.model_validate_json(cand)
+            return validated.model_dump(mode="json")
+        except Exception:
+            continue
+    return {}
+
+
+def _classify_llm_error_reason(error_text: str | None) -> str | None:
+    if not error_text:
+        return None
+    low = error_text.lower()
+    if any(tok in low for tok in ("429", "ratelimit", "rate_limit", "quota")):
+        return "llm_rate_limited"
+    if any(
+        tok in low
+        for tok in (
+            "modelconnectionerror",
+            "connectionrefusederror",
+            "connection error",
+            "authenticationerror",
+            "invalid_api_key",
+            "401",
+            "403",
+            "api_key_invalid",
+        )
+    ):
+        return "llm_unavailable"
+    return None
+
+
 def _normalize_ollama_v1_url(base_url: str | None) -> str:
     raw = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
     if not raw.endswith("/v1"):
@@ -277,13 +326,18 @@ async def _run_agent_discover(spec: dict[str, Any]) -> dict[str, Any]:
             result = await agent.run(max_steps=max_steps, timeout=timeout_s)
 
         raw_structured = getattr(result, "structured_output", None)
+        data: dict[str, Any] = {}
         if raw_structured is not None:
             data = (
                 raw_structured.model_dump(mode="json")
                 if hasattr(raw_structured, "model_dump")
                 else (dict(raw_structured) if isinstance(raw_structured, dict) else {})
             )
-            for item in list(data.get("items") or [])[:limit]:
+        else:
+            data = _extract_structured_fallback(
+                str(getattr(result, "text", "") or ""), BrowserDiscoveryOutput
+            )
+        for item in list(data.get("items") or [])[:limit]:
                 if isinstance(item, dict) and item.get("url"):
                     discovered.append(
                         {
@@ -384,9 +438,6 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         _broker_url = otp_broker_url
         _broker_token = otp_bearer_token
 
-        @tools.action(
-            "Poll Google Workspace Gmail for an email OTP code or verification link for the current portal"
-        )
         async def fetch_workspace_verification_otp(hint: str = "") -> str:
             nonlocal otp_attempts_used, off_domain_flag, off_domain_url
             per_call_polls = min(3, otp_poll_attempts)
@@ -428,6 +479,10 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                     await asyncio.sleep(min(otp_poll_interval, 15))
             return "No new OTP or verification email arrived yet. If a Resend Code button exists, click it once and call fetch_workspace_verification_otp again."
 
+        tools.action(
+            "Poll Google Workspace Gmail for an email OTP code or verification link for the current portal"
+        )(fetch_workspace_verification_otp)
+
     guide = _build_strict_browser_guide(
         otp_enabled=bool(otp_broker_url and otp_bearer_token),
         otp_email=otp_email,
@@ -442,6 +497,7 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     )
     cdp_url = str(spec.get("cdp_url") or "").strip() or None
     shared_browser = bool(spec.get("shared_browser", False)) and bool(cdp_url)
+    preferred_tab_id = str(spec.get("tab_id") or "").strip() or None
     user_data_dir = str(spec.get("user_data_dir") or "").strip() or None
     resolved_exe = resolve_chromium_executable(prefer_full_chrome=not headless)
     if cdp_url:
@@ -451,6 +507,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             keep_alive=True,
             block_ip_addresses=True,
         )
+        if shared_browser:
+            browser._attached = lambda: True  # type: ignore[method-assign]
     else:
         browser = Browser(
             "chromium",
@@ -475,6 +533,32 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     try:
         await browser.start()
         if shared_browser:
+            if preferred_tab_id:
+                with contextlib.suppress(Exception):
+                    from browser_use.browser.browser import _daemon_request
+
+                    own = await asyncio.to_thread(
+                        _daemon_request, browser._daemon_name(), {"meta": "current_tab"}, 5.0
+                    )
+                    if own.get("targetId") != preferred_tab_id:
+                        sw_res = await asyncio.to_thread(
+                            _daemon_request,
+                            browser._daemon_name(),
+                            {"meta": "switch_tab", "target_id": preferred_tab_id},
+                            10.0,
+                        )
+                        if "error" not in sw_res:
+                            browser._agent_tab = preferred_tab_id
+                            browser._agent_tabs.add(preferred_tab_id)
+                            if own.get("url") == "about:blank" and own.get("targetId"):
+                                await asyncio.to_thread(
+                                    browser._cdp(),
+                                    "Target.closeTarget",
+                                    targetId=own["targetId"],
+                                )
+                    else:
+                        browser._agent_tab = preferred_tab_id
+                        browser._agent_tabs.add(preferred_tab_id)
             if hasattr(browser, "_user_tabs"):
                 with contextlib.suppress(Exception):
                     cdp_fn = browser._cdp()
@@ -484,12 +568,27 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                         if t.get("type") == "page":
                             tid = str(t.get("targetId") or "")
                             turl = str(t.get("url") or "about:blank")
-                            if tid and turl != "about:blank":
+                            if tid and tid != preferred_tab_id and turl != "about:blank":
                                 existing_map[tid] = turl
                     browser._user_tabs = existing_map
+            guard = browser._guard
+            if guard is not None:
+                orig_reset = guard._reset
+
+                def _scoped_guard_reset(
+                    target: str, url: str, why: str, silent: bool = False
+                ) -> None:
+                    touched = set(getattr(browser, "_agent_tabs", set()))
+                    if preferred_tab_id:
+                        touched.add(preferred_tab_id)
+                    if target not in touched:
+                        return
+                    orig_reset(target, url, why, silent=silent)
+
+                guard._reset = _scoped_guard_reset  # type: ignore[method-assign]
             cur_url = await current_url_cdp(browser)
             if not cur_url or cur_url == "about:blank" or (
-                urlparse(cur_url).netloc != urlparse(initial_url).netloc
+                not preferred_tab_id and urlparse(cur_url).netloc != urlparse(initial_url).netloc
             ):
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(browser._cdp(), "Page.navigate", url=initial_url)
@@ -531,6 +630,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             judgement = _serialize_judgement(getattr(result, "judgement", None))
             run_error = getattr(result, "error", None)
             final_text = str(getattr(result, "text", "") or "")
+            if not structured and final_text:
+                structured = _extract_structured_fallback(final_text, BrowserUseStructuredOutput)
 
             if hasattr(result, "number_of_steps"):
                 steps_taken += int(result.number_of_steps() or 0)
@@ -580,15 +681,19 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
 
     captcha_flag = bool((judgement or {}).get("captcha")) or bool(structured.get("captcha_detected"))
     injection_flag = bool((judgement or {}).get("prompt_injection"))
+    llm_error_reason = _classify_llm_error_reason(run_error)
     needs_human = (
         bool(structured.get("needs_human_action"))
         or captcha_flag
         or injection_flag
         or off_domain_flag
+        or llm_error_reason is not None
     )
     human_reason = structured.get("human_reason")
     if off_domain_flag:
         human_reason = "off_domain_verify_url"
+    elif llm_error_reason is not None and not human_reason:
+        human_reason = llm_error_reason
     elif captcha_flag and not human_reason:
         human_reason = "captcha"
     elif injection_flag and not human_reason:

@@ -200,23 +200,12 @@ export interface RuntimeConfig {
   auto_approve_verified_followups?: boolean;
   auto_approve_root_seo_prs?: boolean;
   browser_use_enabled?: boolean;
-  browser_use_unlimited?: boolean;
-  browser_use_mode?: "agent";
-  browser_use_llm_provider?: "gemini" | "openai" | "anthropic" | "ollama" | "browser_use";
-  browser_use_llm_model?: string;
+  browser_use_driver?: "auto" | "env_llm" | "hermes" | "human";
   browser_use_headless?: boolean;
-  browser_use_vision_enabled?: boolean;
   browser_use_otp_enabled?: boolean;
   browser_use_otp_account_label?: string | null;
   browser_use_allow_password_signup?: boolean;
-  browser_use_non_captcha_max_retries?: number;
-  browser_use_session_ttl_hours?: number;
   browser_use_daily_limit?: number;
-  brand_profile_daily_limit?: number;
-  directory_daily_limit?: number;
-  contact_form_daily_limit?: number;
-  github_pr_daily_limit?: number;
-  listicle_daily_limit?: number;
   auto_execute_awesome_draft_prs?: boolean;
   auto_execute_canonical_syndication_drafts?: boolean;
   funnel_auto_discover_enabled?: boolean;
@@ -723,19 +712,23 @@ export interface BacklinkStatsResponse {
   };
   browser_quota?: {
     enabled: boolean;
+    driver?: "auto" | "env_llm" | "hermes" | "human";
     unlimited?: boolean;
-    mode?: string;
     available: boolean;
     agent_available?: boolean;
     llm_configured?: boolean;
     provider: string;
     model?: string;
+    base_url?: string | null;
+    llm_source?: string;
+    llm_error?: string | null;
+    hermes_mcp_ready?: boolean;
+    owner_live_browser_enabled?: boolean;
     used: number;
     daily_limit: number;
     remaining: number | null;
     date_pt: string;
     interactive_handoff_available?: boolean;
-    vision_enabled?: boolean;
     otp_enabled?: boolean;
   };
 }
@@ -854,13 +847,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const text = await resp.text();
-  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let parsed: unknown = {};
+  let jsonValid = true;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      jsonValid = false;
+    }
+  }
+  const data =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   if (!resp.ok) {
-    const detail = typeof data.detail === "string" ? data.detail : resp.statusText;
+    const snippet = !jsonValid ? text.trim().slice(0, 180) : "";
+    const detail =
+      typeof data.detail === "string"
+        ? data.detail
+        : snippet || resp.statusText || `Request failed (${resp.status})`;
     const code = typeof data.code === "string" ? data.code : undefined;
     throw new ApiError(detail, resp.status, code);
   }
-  return data as T;
+  if (!jsonValid) {
+    throw new ApiError(
+      `Invalid server response (${resp.status}): ${text.trim().slice(0, 120)}`,
+      resp.status
+    );
+  }
+  return parsed as T;
 }
 
 export const api = {
@@ -1285,8 +1300,40 @@ export const api = {
     id: number,
     body: Partial<Pick<BugReport, "status" | "severity" | "title" | "description" | "linked_pr_id">>
   ) => request<BugReport>(`/bugs/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
-  pushBugToGithub: (id: number) =>
-    request<BugReport>(`/bugs/${id}/push-github`, { method: "POST" }),
+  pushBugToGithub: (
+    id: number,
+    body?: { autofix_label?: boolean; labels?: string[] }
+  ) =>
+    request<BugReport>(`/bugs/${id}/push-github`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  pushOpenBugsToGithub: (body?: {
+    bug_ids?: number[];
+    autofix_label?: boolean;
+    limit?: number;
+  }) =>
+    request<{ pushed: BugReport[]; count: number; skipped_ids: number[] }>(
+      "/bugs/push-github-batch",
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+  triggerBugAutofix: (
+    id: number,
+    body?: { workflow_id?: string; ref?: string }
+  ) =>
+    request<{
+      mode: "issue_labeled" | "workflow_dispatch";
+      workflow: string;
+      ref: string;
+      issue_number: number;
+      bug: BugReport;
+    }>(`/bugs/${id}/trigger-autofix`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
   linkBugToGoal: (id: number, cadence: GoalCadence = "weekly") =>
     request<GrowthGoal>(`/bugs/${id}/link-goal`, {
       method: "POST",
@@ -1694,12 +1741,48 @@ export const api = {
 
   // Shared Persistent Live Browser & Residential/Mobile Proxy Relay
   getBrowserStatus: () => request<SharedBrowserStatus>("/browser/status"),
-  getBrowserContext: (url?: string) => {
-    const q = url ? `?url=${encodeURIComponent(url)}` : "";
+  getBrowserContext: (url?: string, tabId?: string) => {
+    const params = new URLSearchParams();
+    if (url) params.set("url", url);
+    if (tabId) params.set("tab_id", tabId);
+    const q = params.toString() ? `?${params.toString()}` : "";
     return request<SharedBrowserContext>(`/browser/context${q}`);
   },
   takeBrowserControl: (body?: { url?: string; action_id?: number }) =>
     request<SharedBrowserStatus>("/browser/take-control", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  loadHumanBrowserQueue: (body?: {
+    statuses?: string[];
+    action_ids?: number[];
+    limit?: number;
+  }) =>
+    request<{
+      loaded_count: number;
+      tabs: SharedBrowserTabBinding[];
+      status: SharedBrowserStatus;
+    }>("/browser/load-human-queue", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  completeBrowserTabHandoff: (
+    tabId: string,
+    body?: {
+      action_id?: number;
+      save_domain_session?: boolean;
+      enqueue_execution?: boolean;
+      auto_advance?: boolean;
+      release_if_queue_empty?: boolean;
+    }
+  ) =>
+    request<{
+      action: BacklinkActionItem;
+      job: Record<string, unknown> | null;
+      next_tab_id: string | null;
+      remaining_count: number;
+      status: SharedBrowserStatus;
+    }>(`/browser/tabs/${encodeURIComponent(tabId)}/complete-handoff`, {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),
@@ -2152,6 +2235,19 @@ export interface BrowserProxyTestResult {
   mode: string;
 }
 
+export interface SharedBrowserTabBinding {
+  tab_id: string;
+  action_id: number;
+  target_domain: string;
+  target_url: string;
+  launch_url: string;
+  funnel: string;
+  action_type: string;
+  needs_human_reason: string | null;
+  status: string;
+  queue_state: "awaiting_human" | "enqueued" | "verified";
+}
+
 export interface SharedBrowserStatus {
   enabled: boolean;
   mode: "novnc_proxy" | "cdp_screencast";
@@ -2160,6 +2256,7 @@ export interface SharedBrowserStatus {
   lease: SharedBrowserLease;
   tabs: SharedBrowserTab[];
   active_tab: SharedBrowserTab | null;
+  tab_bindings?: Record<string, SharedBrowserTabBinding>;
   logged_in_domains: Array<BacklinkBrowserSessionInfo & {
     platform_name?: string | null;
     profile_url?: string | null;
@@ -2178,6 +2275,7 @@ export interface SharedBrowserContext {
     logged_in_confirmed?: boolean;
     profile_synced_at?: string | null;
   }) | null;
+  bound_action?: BacklinkActionItem | null;
   actions: BacklinkActionItem[];
 }
 

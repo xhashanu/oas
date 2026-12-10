@@ -37,6 +37,8 @@ if (-not $SkipFrontend -and (Get-Command npm.cmd -ErrorAction SilentlyContinue))
     }
 }
 
+New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "data"), (Join-Path $RepoRoot "logs"), (Join-Path $RepoRoot "backups") | Out-Null
+
 $EnvFile = Join-Path $RepoRoot ".env"
 if (-not (Test-Path $EnvFile)) {
     Copy-Item (Join-Path $RepoRoot ".env.example") $EnvFile

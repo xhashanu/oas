@@ -41,6 +41,22 @@ class SyncGitHubRequest(BaseModel):
     force: bool = False
 
 
+class PushBugGithubRequest(BaseModel):
+    autofix_label: bool = True
+    labels: list[str] | None = None
+
+
+class PushBugsBatchRequest(BaseModel):
+    bug_ids: list[int] | None = None
+    autofix_label: bool = True
+    limit: int = 20
+
+
+class TriggerBugAutofixRequest(BaseModel):
+    workflow_id: str = "antigravity-autofix.yml"
+    ref: str = "main"
+
+
 @router.get("/bugs")
 async def list_bugs(
     request: Request,
@@ -94,15 +110,53 @@ async def update_bug(
     )
 
 
+@router.post("/bugs/push-github-batch")
+async def push_open_bugs_to_github(
+    request: Request,
+    body: PushBugsBatchRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).engineering.push_open_bugs_to_github(
+        bug_ids=body.bug_ids if body else None,
+        autofix_label=body.autofix_label if body else True,
+        limit=min(max(1, body.limit), 50) if body else 20,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
 @router.post("/bugs/{bug_id}/push-github")
 async def push_bug_to_github(
     bug_id: int,
     request: Request,
+    body: PushBugGithubRequest | None = None,
     principal: Principal = Depends(require_scope("dashboard:write")),
     corr_id: str = Depends(get_correlation_id),
 ) -> dict[str, Any]:
     return await get_container(request).engineering.push_bug_to_github(
         bug_id,
+        autofix_label=body.autofix_label if body else True,
+        labels=body.labels if body else None,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/bugs/{bug_id}/trigger-autofix")
+async def trigger_bug_autofix(
+    bug_id: int,
+    request: Request,
+    body: TriggerBugAutofixRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).engineering.trigger_bug_autofix(
+        bug_id,
+        workflow_id=body.workflow_id if body else "antigravity-autofix.yml",
+        ref=body.ref if body else "main",
         actor_id=principal.sub,
         actor_scope=",".join(sorted(principal.scopes)),
         correlation_id=corr_id,

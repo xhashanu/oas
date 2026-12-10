@@ -1,0 +1,18 @@
+[Unit]
+Description=OAS v2.0 Optional HMAC GitHub Release Webhook Listener
+After=network.target
+
+[Service]
+Type=simple
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
+EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.deploy.env
+ExecStart=/usr/bin/python3 /home/hermes/toolbox24-ops/outreach-agent-os/deploy/webhook-listener.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/hermes/toolbox24-ops/logs/deploy-webhook.log
+StandardError=append:/home/hermes/toolbox24-ops/logs/deploy-webhook.log
+
+[Install]
+WantedBy=multi-user.target

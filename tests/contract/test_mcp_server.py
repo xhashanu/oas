@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -87,7 +87,15 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         "backlinks_discover_funnel",
         "backlinks_actions_list",
         "backlinks_action_prepare",
+        "backlinks_action_preview",
+        "backlinks_action_execute",
         "backlinks_funnel_stats",
+        "browser_use_browse",
+        "browser_session_open",
+        "browser_session_inspect",
+        "browser_session_act",
+        "browser_session_fetch_otp",
+        "browser_session_close",
         "domains_list",
         "domain_360",
         "credentials_list",
@@ -349,3 +357,176 @@ def test_mcp_http_auth_middleware_enforces_agent_key(migrated_settings: Settings
         )
         assert ok_auth.status_code == 200
         assert "serverInfo" in ok_auth.text or "protocolVersion" in ok_auth.text
+
+
+async def test_mcp_hermes_browser_tools_and_tier1_rbac(
+    container: ServiceContainer,
+) -> None:
+    mcp = build_mcp_server(container)
+
+    with patch(
+        "oas.services.backlink_funnel_service.resolve_and_validate_host",
+        new=AsyncMock(return_value="93.184.216.34"),
+    ):
+        prepared_res = await mcp.call_tool(
+            "backlinks_action_prepare",
+            {
+                "funnel": "directory_launchpad",
+                "action_type": "directory_submit",
+                "target_url": "https://example.org/submit-directory",
+                "payload_json": json.dumps({"tool_name": "Toolbox24"}),
+            },
+        )
+    prepared = _extract_tool_json(prepared_res)
+    action_data = prepared["action"]
+    assert isinstance(action_data, dict)
+    action_id = int(action_data["id"])
+    assert action_data["status"] == "pending_approval"
+
+    # Unapproved action cannot be executed via MCP
+    with pytest.raises(ToolError, match="BACKLINK_APPROVAL_REQUIRED"):
+        await mcp.call_tool("backlinks_action_execute", {"action_id": action_id})
+
+    with (
+        patch.object(
+            container.hermes_browser,
+            "open_session",
+            new=AsyncMock(
+                side_effect=[
+                    {
+                        "session_id": "hsess-1",
+                        "mode": "isolated",
+                        "action_id": action_id,
+                        "target_domain": "example.org",
+                        "url": "https://example.org/submit-directory",
+                        "title": "Submit Directory",
+                        "captcha_detected": False,
+                        "fields": [],
+                    },
+                    {
+                        "session_id": "hsess-2",
+                        "mode": "isolated",
+                        "action_id": action_id,
+                        "target_domain": "example.org",
+                        "url": "https://example.org/submit-directory",
+                        "title": "Submit Directory",
+                        "captcha_detected": False,
+                        "fields": [],
+                    },
+                ]
+            ),
+        ),
+        patch.object(
+            container.hermes_browser,
+            "inspect_session",
+            new=AsyncMock(
+                return_value={
+                    "ok": True,
+                    "session_id": "hsess-1",
+                    "url": "https://example.org/submit-directory",
+                    "captcha_detected": False,
+                    "fields": [{"selector": "#name", "type": "text"}],
+                }
+            ),
+        ),
+        patch.object(
+            container.hermes_browser,
+            "act",
+            new=AsyncMock(
+                return_value={
+                    "ok": True,
+                    "session_id": "hsess-1",
+                    "action": "fill",
+                    "captcha_detected": False,
+                }
+            ),
+        ),
+        patch.object(
+            container.hermes_browser,
+            "close_session",
+            new=AsyncMock(
+                side_effect=[
+                    {
+                        "session_id": "hsess-1",
+                        "mode": "isolated",
+                        "action_id": action_id,
+                        "target_domain": "example.org",
+                        "last_url": "https://example.org/submit-directory",
+                        "steps_taken": 1,
+                        "screenshot_path": None,
+                        "storage_state_json": None,
+                        "workspace_account_id": None,
+                        "captcha_detected": False,
+                    },
+                    {
+                        "session_id": "hsess-2",
+                        "mode": "isolated",
+                        "action_id": action_id,
+                        "target_domain": "example.org",
+                        "last_url": "https://example.org/listing/toolbox24",
+                        "steps_taken": 2,
+                        "screenshot_path": None,
+                        "storage_state_json": None,
+                        "workspace_account_id": None,
+                        "captcha_detected": False,
+                    },
+                ]
+            ),
+        ),
+    ):
+        opened = _extract_tool_json(
+            await mcp.call_tool("browser_session_open", {"action_id": action_id})
+        )
+        assert opened["session_id"] == "hsess-1"
+
+        inspected = _extract_tool_json(
+            await mcp.call_tool("browser_session_inspect", {"session_id": "hsess-1"})
+        )
+        assert inspected["ok"] is True
+
+        acted = _extract_tool_json(
+            await mcp.call_tool(
+                "browser_session_act",
+                {
+                    "session_id": "hsess-1",
+                    "action": "fill",
+                    "selector": "#name",
+                    "value": "Toolbox24",
+                },
+            )
+        )
+        assert acted["ok"] is True
+
+        # Hermes cannot close as 'submitted' while action is unapproved
+        with pytest.raises(ToolError, match="BACKLINK_APPROVAL_REQUIRED"):
+            await mcp.call_tool(
+                "browser_session_close",
+                {"session_id": "hsess-1", "outcome": "submitted"},
+            )
+
+        # Owner approves -> Hermes can now submit cleanly
+        await container.backlinks.approve_action(
+            action_id,
+            enqueue_execution=False,
+            actor_id="dashboard:owner",
+            actor_scopes={"admin:*"},
+            correlation_id="test-mcp-approve",
+        )
+        opened2 = _extract_tool_json(
+            await mcp.call_tool("browser_session_open", {"action_id": action_id})
+        )
+        assert opened2["session_id"] == "hsess-2"
+        done = _extract_tool_json(
+            await mcp.call_tool(
+                "browser_session_close",
+                {
+                    "session_id": "hsess-2",
+                    "outcome": "submitted",
+                    "result_url": "https://example.org/listing/toolbox24",
+                },
+            )
+        )
+        assert done["outcome"] == "submitted"
+        action_obj = done["action"]
+        assert isinstance(action_obj, dict)
+        assert action_obj["status"] == "submitted"

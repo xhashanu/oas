@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -54,7 +55,7 @@ class SharedBrowserManager:
 
     async def probe_cdp_version(self, timeout: float = 2.5) -> dict[str, Any] | None:
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                 resp = await client.get(f"{self.cdp_base_url}/json/version")
                 if resp.status_code == 200:
                     data = resp.json()
@@ -66,7 +67,7 @@ class SharedBrowserManager:
 
     async def probe_relay_health(self, timeout: float = 2.0) -> dict[str, Any] | None:
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                 resp = await client.get(f"{self.relay_control_url}/health")
                 if resp.status_code == 200:
                     data = resp.json()
@@ -78,7 +79,7 @@ class SharedBrowserManager:
 
     async def list_tabs(self, timeout: float = 3.0) -> list[dict[str, Any]]:
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                 resp = await client.get(f"{self.cdp_base_url}/json/list")
                 if resp.status_code != 200:
                     return []
@@ -252,21 +253,25 @@ class SharedBrowserManager:
         target = "about:blank"
         if url and url.strip() and url.strip() != "about:blank":
             target = await self.validate_navigation_url(url)
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.put(f"{self.cdp_base_url}/json/new?{target}")
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            resp = await client.put(f"{self.cdp_base_url}/json/new?about:blank")
             if resp.status_code >= 400:
-                resp = await client.get(f"{self.cdp_base_url}/json/new?{target}")
+                resp = await client.get(f"{self.cdp_base_url}/json/new?about:blank")
             resp.raise_for_status()
             data = resp.json()
-        return {
+        tab = {
             "id": str(data.get("id") or ""),
             "title": str(data.get("title") or "New Tab"),
-            "url": str(data.get("url") or target),
+            "url": str(data.get("url") or "about:blank"),
             "ws_url": str(data.get("webSocketDebuggerUrl") or ""),
         }
+        if target != "about:blank" and tab["ws_url"]:
+            await self._send_cdp(tab["ws_url"], "Page.navigate", url=target)
+            tab["url"] = target
+        return tab
 
     async def activate_tab(self, tab_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
             resp = await client.get(f"{self.cdp_base_url}/json/activate/{tab_id}")
             resp.raise_for_status()
         return {"tab_id": tab_id, "activated": True}
@@ -275,7 +280,7 @@ class SharedBrowserManager:
         tabs = await self.list_tabs()
         if len(tabs) <= 1:
             raise ConflictError("Cannot close the last remaining browser tab")
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
             resp = await client.get(f"{self.cdp_base_url}/json/close/{tab_id}")
             resp.raise_for_status()
         return {"tab_id": tab_id, "closed": True}
@@ -318,11 +323,18 @@ class SharedBrowserManager:
         *,
         target_url: str,
         reuse_url: str | None = None,
+        preferred_tab_id: str | None = None,
     ) -> dict[str, Any]:
-        """Reuse a matching paused tab or open a dedicated new tab so owner tabs stay untouched."""
+        """Reuse a bound/paused tab or open a dedicated new tab so other owner tabs stay untouched."""
         safe_url = await self.validate_navigation_url(target_url)
         tabs = await self.list_tabs()
         target_dom = canonical_domain(reuse_url or safe_url)
+
+        if preferred_tab_id:
+            for t in tabs:
+                if t["id"] == preferred_tab_id:
+                    await self.activate_tab(t["id"])
+                    return t
 
         if reuse_url:
             for t in tabs:
@@ -390,6 +402,169 @@ class SharedBrowserManager:
         except Exception as exc:
             logger.debug("export_domain_cookies_failed", domain=clean_dom, error=str(exc))
             return None
+
+    async def eval_js(
+        self,
+        expression: str,
+        *,
+        tab_id: str | None = None,
+        await_promise: bool = False,
+    ) -> Any:
+        """Evaluate JS expression on the selected tab via CDP Runtime.evaluate."""
+        tab = await self._resolve_tab(tab_id)
+        ws_url = tab.get("ws_url")
+        if not ws_url:
+            raise ConflictError("Target tab exposes no CDP WebSocket URL")
+        res = await self._send_cdp(
+            ws_url,
+            "Runtime.evaluate",
+            expression=expression,
+            returnByValue=True,
+            awaitPromise=await_promise,
+        )
+        exc_details = res.get("exceptionDetails")
+        if isinstance(exc_details, dict):
+            desc = (
+                ((exc_details.get("exception") or {}).get("description"))
+                or exc_details.get("text")
+                or "JS evaluation failed"
+            )
+            raise RuntimeError(str(desc))
+        return (res.get("result") or {}).get("value")
+
+    async def capture_screenshot_bytes(self, *, tab_id: str | None = None) -> bytes | None:
+        """Capture JPEG screenshot bytes of the selected tab via CDP."""
+        try:
+            tab = await self._resolve_tab(tab_id)
+            ws_url = tab.get("ws_url")
+            if not ws_url:
+                return None
+            res = await self._send_cdp(ws_url, "Page.captureScreenshot", format="jpeg", quality=75)
+            raw_b64 = res.get("data")
+            if isinstance(raw_b64, str) and raw_b64:
+                return base64.b64decode(raw_b64)
+        except Exception as exc:
+            logger.debug("shared_browser_screenshot_failed", error=str(exc))
+        return None
+
+    async def restore_tab_session(
+        self,
+        storage_state_json: str | None,
+        *,
+        tab_id: str | None = None,
+        restore_local_storage_only: bool = False,
+    ) -> None:
+        """Restore sanitized cookies (and matching-origin localStorage) into a shared browser tab."""
+        if not storage_state_json or not storage_state_json.strip():
+            return
+        try:
+            parsed = json.loads(storage_state_json)
+        except ValueError:
+            return
+        if not isinstance(parsed, dict):
+            return
+        tab = await self._resolve_tab(tab_id)
+        ws_url = tab.get("ws_url")
+        if not ws_url:
+            return
+
+        if not restore_local_storage_only:
+            raw_cookies = parsed.get("cookies")
+            if isinstance(raw_cookies, list) and raw_cookies:
+                sanitized = sanitize_cdp_cookies(raw_cookies)
+                if sanitized:
+                    try:
+                        await self._send_cdp(ws_url, "Storage.setCookies", cookies=sanitized)
+                    except Exception:
+                        for ck in sanitized:
+                            with contextlib.suppress(Exception):
+                                await self._send_cdp(ws_url, "Storage.setCookies", cookies=[ck])
+
+        ls_map = parsed.get("local_storage")
+        if isinstance(ls_map, dict) and ls_map:
+            with contextlib.suppress(Exception):
+                origin = await self.eval_js("window.location.origin", tab_id=tab["id"])
+                if isinstance(origin, str) and origin in ls_map and isinstance(ls_map[origin], dict):
+                    kv = ls_map[origin]
+                    if kv:
+                        script = (
+                            "(entries => { for (const [k, v] of Object.entries(entries)) "
+                            "{ try { localStorage.setItem(k, v); } catch {} } })("
+                            f"{json.dumps(kv)})"
+                        )
+                        await self.eval_js(script, tab_id=tab["id"])
+
+    async def dispatch_click_xy(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        clicks: int = 1,
+        tab_id: str | None = None,
+    ) -> None:
+        """Dispatch mousePressed + mouseReleased at viewport coordinates (x, y)."""
+        tab = await self._resolve_tab(tab_id)
+        ws_url = tab["ws_url"]
+        await self._send_cdp(
+            ws_url,
+            "Input.dispatchMouseEvent",
+            type="mouseMoved",
+            x=float(x),
+            y=float(y),
+        )
+        for _ in range(max(1, clicks)):
+            await self._send_cdp(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                type="mousePressed",
+                x=float(x),
+                y=float(y),
+                button=button,
+                clickCount=1,
+            )
+            await self._send_cdp(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                type="mouseReleased",
+                x=float(x),
+                y=float(y),
+                button=button,
+                clickCount=1,
+            )
+
+    async def dispatch_insert_text(self, text: str, *, tab_id: str | None = None) -> None:
+        """Insert text into currently focused element via CDP Input.insertText."""
+        tab = await self._resolve_tab(tab_id)
+        await self._send_cdp(tab["ws_url"], "Input.insertText", text=text[:4000])
+
+    async def dispatch_press_key(self, key: str, *, tab_id: str | None = None) -> None:
+        """Dispatch keyDown + keyUp for key name via CDP Input.dispatchKeyEvent."""
+        tab = await self._resolve_tab(tab_id)
+        ws_url = tab["ws_url"]
+        await self._send_cdp(ws_url, "Input.dispatchKeyEvent", type="keyDown", key=key)
+        await self._send_cdp(ws_url, "Input.dispatchKeyEvent", type="keyUp", key=key)
+
+    async def dispatch_scroll(
+        self,
+        x: float = 400.0,
+        y: float = 400.0,
+        *,
+        delta_x: float = 0.0,
+        delta_y: float = 400.0,
+        tab_id: str | None = None,
+    ) -> None:
+        """Dispatch mouseWheel scroll event at (x, y)."""
+        tab = await self._resolve_tab(tab_id)
+        await self._send_cdp(
+            tab["ws_url"],
+            "Input.dispatchMouseEvent",
+            type="mouseWheel",
+            x=float(x),
+            y=float(y),
+            deltaX=float(delta_x),
+            deltaY=float(delta_y),
+        )
 
 
 class CdpScreencastBridge:

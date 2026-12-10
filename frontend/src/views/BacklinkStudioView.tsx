@@ -455,8 +455,14 @@ export function BacklinkStudioView({
                 onNavigate={onNavigate}
                 initialIntent={backlinkIntent}
                 onClearInitialIntent={onClearBacklinkIntent}
-                onOpenLiveBrowser={(url, actionId) => {
-                  setBrowserIntent({ url, actionId, autoTakeControl: true });
+                onOpenLiveBrowser={(url, actionId, opts) => {
+                  setBrowserIntent({
+                    url,
+                    actionId,
+                    autoTakeControl: opts?.mode !== "load_human_queue",
+                    mode: opts?.mode,
+                    includeFailed: opts?.includeFailed,
+                  });
                   setSubtab("live_browser");
                 }}
               />

@@ -1,0 +1,18 @@
+[Unit]
+Description=OAS v2.0 Pull-Based GitHub Release Deployer (via gh CLI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
+EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.deploy.env
+ExecStart=/bin/bash /home/hermes/toolbox24-ops/outreach-agent-os/deploy/server-deploy.sh
+StandardOutput=append:/home/hermes/toolbox24-ops/logs/deploy.log
+StandardError=append:/home/hermes/toolbox24-ops/logs/deploy.log
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

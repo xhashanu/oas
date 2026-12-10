@@ -27,6 +27,7 @@ from oas.domain.urls import canonical_domain, canonical_url_key, clean_url
 from oas.infra.browser_use_adapter import BrowserActionResult, BrowserUseAdapter
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
+from oas.infra.hermes_browser_driver import HermesBrowserDriver
 from oas.infra.http_safe import SafeHttpClient, resolve_and_validate_host, validate_http_url
 from oas.infra.lychee_adapter import LycheeAdapter
 from oas.infra.politeness import DomainPolitenessLimiter
@@ -168,7 +169,7 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
         "phase": 1,
         "implemented": True,
         "execution_mode": "browser_use",
-        "cap_field": "brand_profile_daily_limit",
+        "cap_field": None,
         "description": "Create & claim brand, maker, and product profiles across Crunchbase, G2, Dev.to, SaaSHub & discovered portals.",
     },
     {
@@ -177,7 +178,7 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
         "phase": 1,
         "implemented": True,
         "execution_mode": "browser_use",
-        "cap_field": "directory_daily_limit",
+        "cap_field": None,
         "description": "Submit Toolbox24 or individual catalog tools to high-DR directories & launchpads via free browser-use.",
     },
     {
@@ -186,7 +187,7 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
         "phase": 1,
         "implemented": True,
         "execution_mode": "browser_use",
-        "cap_field": "contact_form_daily_limit",
+        "cap_field": None,
         "description": "Discover resource pages with browser-use and submit contextual suggestions through web forms.",
     },
     {
@@ -195,7 +196,7 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
         "phase": 1,
         "implemented": True,
         "execution_mode": "github_api",
-        "cap_field": "github_pr_daily_limit",
+        "cap_field": None,
         "description": "Inspect CONTRIBUTING rules and open fork PRs on curated awesome-* lists.",
     },
     {
@@ -204,7 +205,7 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
         "phase": 1,
         "implemented": True,
         "execution_mode": "hybrid",
-        "cap_field": "listicle_daily_limit",
+        "cap_field": None,
         "description": "Discover 'Best free' and 'Alternatives to' roundups missing toolbox24.org.",
     },
     {
@@ -293,6 +294,7 @@ class BacklinkFunnelService:
         catalog: SiteCatalogAdapter,
         browser_use: BrowserUseAdapter,
         github_sync: GitHubSyncClient,
+        hermes_browser: HermesBrowserDriver | None = None,
         politeness: DomainPolitenessLimiter | None = None,
         gmail_client: WorkspaceApiClient | None = None,
         vault: VaultCrypto | None = None,
@@ -307,6 +309,8 @@ class BacklinkFunnelService:
         self._lychee = lychee
         self._catalog = catalog
         self._browser_use = browser_use
+        self._hermes_browser = hermes_browser
+        self._hermes_session_meta: dict[str, dict[str, Any]] = {}
         self._github = github_sync
         self._politeness = politeness
         self._gmail = gmail_client
@@ -462,36 +466,24 @@ class BacklinkFunnelService:
                 for fn in tracked_funnels
             }
 
-        cap_map = {
-            BacklinkFunnel.BRAND_PROFILE.value: cfg.brand_profile_daily_limit,
-            BacklinkFunnel.DIRECTORY_LAUNCHPAD.value: cfg.directory_daily_limit,
-            BacklinkFunnel.CONTACT_FORM.value: cfg.contact_form_daily_limit,
-            BacklinkFunnel.GITHUB_AWESOME.value: cfg.github_pr_daily_limit,
-            BacklinkFunnel.LISTICLE_ROUNDUP.value: cfg.listicle_daily_limit,
-        }
         stats_by_funnel = {item["funnel"]: item for item in raw_stats["by_funnel"]}
         enriched_funnels: list[dict[str, Any]] = []
         for meta in FUNNEL_CATALOG:
             fn_key = str(meta["funnel"])
             bucket = dict(stats_by_funnel.get(fn_key) or {"funnel": fn_key, "total": 0})
-            daily_cap = cap_map.get(fn_key)
             used_today = funnel_used_map.get(fn_key, 0)
-            is_unlimited = cfg.browser_use_unlimited or daily_cap == 0
             bucket.update(
                 {
                     **meta,
-                    "daily_limit": None if is_unlimited else daily_cap,
+                    "daily_limit": None,
                     "used_today": used_today,
-                    "remaining_today": (
-                        None
-                        if (daily_cap is None or is_unlimited)
-                        else max(0, daily_cap - used_today)
-                    ),
+                    "remaining_today": None,
                 }
             )
             enriched_funnels.append(bucket)
 
-        is_browser_unlimited = cfg.browser_use_unlimited or cfg.browser_use_daily_limit == 0
+        is_browser_unlimited = cfg.browser_use_daily_limit == 0
+        llm_meta = self._browser_use.describe_llm_config()
         return {
             "totals": raw_stats["totals"],
             "attention_count": raw_stats["attention_count"],
@@ -505,15 +497,20 @@ class BacklinkFunnelService:
             },
             "browser_quota": {
                 "enabled": cfg.browser_use_enabled,
+                "driver": cfg.browser_use_driver,
                 "unlimited": is_browser_unlimited,
-                "mode": cfg.browser_use_mode,
                 "available": self._browser_use.is_available(),
                 "agent_available": self._browser_use.is_agent_available(),
-                "llm_configured": self._browser_use.has_llm_credentials(cfg.browser_use_llm_provider),
-                "provider": cfg.browser_use_llm_provider,
-                "model": cfg.browser_use_llm_model,
+                "llm_configured": bool(llm_meta["configured"]),
+                "provider": str(llm_meta["provider"]),
+                "model": str(llm_meta["model"]),
+                "base_url": llm_meta["base_url"],
+                "llm_source": str(llm_meta["source"]),
+                "llm_error": llm_meta["error"],
+                "hermes_mcp_ready": self._hermes_browser is not None,
+                "owner_live_browser_enabled": bool(self._settings.shared_browser_enabled),
                 "used": browser_used,
-                "daily_limit": 0 if is_browser_unlimited else cfg.browser_use_daily_limit,
+                "daily_limit": cfg.browser_use_daily_limit,
                 "remaining": (
                     None
                     if is_browser_unlimited
@@ -521,7 +518,6 @@ class BacklinkFunnelService:
                 ),
                 "date_pt": day_pt,
                 "interactive_handoff_available": self._browser_use.is_interactive_handoff_available(),
-                "vision_enabled": cfg.browser_use_vision_enabled,
                 "otp_enabled": cfg.browser_use_otp_enabled,
             },
         }
@@ -813,7 +809,7 @@ class BacklinkFunnelService:
             need_browser
             and browser_enabled
             and self._browser_use.is_available()
-            and self._browser_use.has_llm_credentials(cfg.browser_use_llm_provider)
+            and self._browser_use.has_llm_credentials()
         ):
             b_res = await self._browser_use.discover_with_browser(
                 queries=[query],
@@ -1369,9 +1365,6 @@ class BacklinkFunnelService:
         domain = str(action["target_domain"])
         async with self._uow_factory() as uow:
             suppressed = await uow.suppression.find_matching_values(domain)
-            funnel_used = await uow.config.get_counter(
-                f"backlink_funnel:{action['funnel']}_quota:{day_pt}"
-            )
             browser_used = await uow.config.get_counter(f"browser_use_quota:{day_pt}")
         embed_html = str(payload.get("embed_html") or "")
         return PolicyContext(
@@ -1390,7 +1383,6 @@ class BacklinkFunnelService:
             ),
             backlink_gsc_indexed_days=payload.get("gsc_indexed_days"),
             backlink_is_draft_pr=bool(payload.get("draft", True)),
-            backlink_funnel_used_today=funnel_used,
             backlink_browser_used_today=browser_used,
             now_local_hour=None,
         )
@@ -1497,6 +1489,7 @@ class BacklinkFunnelService:
         form_data: dict[str, Any],
         dry_run: bool,
         cdp_url: str | None = None,
+        preferred_tab_id: str | None = None,
         capture_info: dict[str, Any] | None = None,
     ) -> tuple[BrowserActionResult, list[dict[str, Any]], int]:
         """Run BrowserUseAdapter with encrypted domain session persistence and scoped Gmail OTP."""
@@ -1548,14 +1541,18 @@ class BacklinkFunnelService:
         )
         bot_lease_worker_id = f"bot:action:{action_id}"
         cancel_cb = None
+        bot_tab_id: str | None = preferred_tab_id
         if use_shared_browser and self._shared_browser is not None:
             await self._shared_browser.acquire_bot_lease(
                 worker_id=bot_lease_worker_id, action_id=action_id
             )
-            await self._shared_browser.manager.prepare_bot_tab(
+            bot_tab = await self._shared_browser.manager.prepare_bot_tab(
                 target_url=str(action["target_url"]),
                 reuse_url=str(action.get("last_paused_url") or "") or None,
+                preferred_tab_id=preferred_tab_id,
             )
+            if isinstance(bot_tab, dict) and bot_tab.get("id"):
+                bot_tab_id = str(bot_tab["id"])
             effective_cdp = self._settings.shared_browser_cdp_url
 
             async def _cancel_check() -> bool:
@@ -1581,9 +1578,6 @@ class BacklinkFunnelService:
                         task_prompt=task_prompt,
                         dry_run=dry_run,
                         enabled=cfg.browser_use_enabled,
-                        mode=cfg.browser_use_mode,
-                        llm_provider=cfg.browser_use_llm_provider,
-                        llm_model=cfg.browser_use_llm_model,
                         headless=cfg.browser_use_headless,
                         form_data=effective_form_data,
                         storage_state_json=storage_state_json,
@@ -1592,11 +1586,10 @@ class BacklinkFunnelService:
                         otp_email=otp_account.email_address,
                         otp_poll_attempts=self._settings.browser_use_otp_poll_attempts,
                         otp_poll_interval_seconds=self._settings.browser_use_otp_poll_interval_seconds,
-                        use_vision=cfg.browser_use_vision_enabled,
                         sensitive_data=sensitive_data,
-                        non_captcha_max_retries=cfg.browser_use_non_captcha_max_retries,
                         cdp_url=effective_cdp,
                         shared_browser=use_shared_browser,
+                        tab_id=bot_tab_id if use_shared_browser else None,
                         cancel_check=cancel_cb,
                     )
                     broker_events = list(otp_sess.events)
@@ -1609,17 +1602,13 @@ class BacklinkFunnelService:
                     task_prompt=task_prompt,
                     dry_run=dry_run,
                     enabled=cfg.browser_use_enabled,
-                    mode=cfg.browser_use_mode,
-                    llm_provider=cfg.browser_use_llm_provider,
-                    llm_model=cfg.browser_use_llm_model,
                     headless=cfg.browser_use_headless,
                     form_data=effective_form_data,
                     storage_state_json=storage_state_json,
-                    use_vision=cfg.browser_use_vision_enabled,
                     sensitive_data=sensitive_data,
-                    non_captcha_max_retries=cfg.browser_use_non_captcha_max_retries,
                     cdp_url=effective_cdp,
                     shared_browser=use_shared_browser,
+                    tab_id=bot_tab_id if use_shared_browser else None,
                     cancel_check=cancel_cb,
                 )
                 otp_polls = res.otp_attempts_used
@@ -1632,7 +1621,7 @@ class BacklinkFunnelService:
         await self._save_domain_session(
             target_domain=target_domain,
             workspace_account_id=acct_id,
-            ttl_hours=cfg.browser_use_session_ttl_hours,
+            ttl_hours=self._settings.browser_use_session_ttl_hours,
             storage_state_json=res.storage_state_json,
             portal_username=new_portal_user or portal_user,
             portal_password=new_portal_password,
@@ -1681,11 +1670,7 @@ class BacklinkFunnelService:
                 "BROWSER_USE_DISABLED",
                 "Enable browser_use in Backlink Funnels or Settings before running browser preview.",
             )
-        if not self._browser_use.is_available():
-            raise ValidationError("browser-use / playwright is not installed (`pip install 'oas[browser]'`)")
-
-        is_unlimited = cfg.browser_use_unlimited or cfg.browser_use_daily_limit == 0
-        if not is_unlimited:
+        if cfg.browser_use_daily_limit > 0:
             day_pt = current_pacific_date_str()
             async with self._uow_factory() as uow:
                 allowed_quota, used_quota = await uow.config.consume_daily_quota(
@@ -1696,6 +1681,45 @@ class BacklinkFunnelService:
                     "BROWSER_USE_DAILY_CAP_REACHED",
                     f"Daily browser-use quota ({used_quota}/{cfg.browser_use_daily_limit}) reached",
                 )
+
+        if cfg.browser_use_driver in {"human", "hermes"}:
+            reason_val = (
+                "owner_manual_browser"
+                if cfg.browser_use_driver == "human"
+                else "hermes_browser_handoff"
+            )
+            async with self._uow_factory() as uow:
+                updated = await uow.backlinks.update_fields(
+                    action_id,
+                    status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                    needs_human_reason=reason_val,
+                    last_paused_url=str(action["target_url"]),
+                )
+                await uow.backlinks.append_log(
+                    action_id,
+                    {
+                        "event": "browser_preview_delegated",
+                        "driver": cfg.browser_use_driver,
+                        "needs_human_reason": reason_val,
+                    },
+                )
+                await uow.audit.record(
+                    correlation_id=correlation_id,
+                    actor_id=actor_id,
+                    actor_scope=actor_scope,
+                    action="backlink_action.previewed",
+                    entity_type="backlink_action",
+                    entity_id=action_id,
+                    after={"status": BacklinkActionStatus.NEEDS_HUMAN_ACTION.value, "needs_human_reason": reason_val},
+                )
+                await uow.outbox.emit(
+                    "ws.broadcast",
+                    {"type": "backlink_action.updated", "payload": updated},
+                )
+            return (await self._enrich_actions([updated]))[0] if updated else action
+
+        if not self._browser_use.is_available():
+            raise ValidationError("browser-use is not installed (`pip install 'oas[browser]'`)")
 
         kit = await self.get_brand_kit()
         payload = dict(action.get("payload") or {})
@@ -1873,6 +1897,7 @@ class BacklinkFunnelService:
         actor_scopes: set[str] | None = None,
         correlation_id: str = "backlink-execute",
         cdp_url: str | None = None,
+        preferred_tab_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute an approved BacklinkAction via GitHub API, BrowserUseAdapter, or Funnel Handlers."""
         action = await self.get_action(action_id)
@@ -1884,42 +1909,14 @@ class BacklinkFunnelService:
             raise PolicyDeniedError(decision.code, decision.reason)
 
         is_browser_action = action["action_type"] in _BROWSER_ACTION_TYPES
-        if is_browser_action:
-            if not cfg.browser_use_enabled:
-                raise PolicyDeniedError(
-                    "BROWSER_USE_DISABLED",
-                    "Enable browser_use in Backlink Funnels or Settings before executing browser actions.",
-                )
-            if not self._browser_use.is_available():
-                raise PolicyDeniedError(
-                    "BROWSER_USE_NOT_INSTALLED",
-                    "browser-use / playwright is not installed (`pip install 'oas[browser]'`)",
-                )
+        if is_browser_action and not cfg.browser_use_enabled:
+            raise PolicyDeniedError(
+                "BROWSER_USE_DISABLED",
+                "Enable browser_use in Backlink Funnels or Settings before executing browser actions.",
+            )
 
-        is_unlimited = cfg.browser_use_unlimited or cfg.browser_use_daily_limit == 0
-        day_pt = current_pacific_date_str()
-        funnel_cap_map = {
-            BacklinkFunnel.BRAND_PROFILE.value: cfg.brand_profile_daily_limit,
-            BacklinkFunnel.DIRECTORY_LAUNCHPAD.value: cfg.directory_daily_limit,
-            BacklinkFunnel.CONTACT_FORM.value: cfg.contact_form_daily_limit,
-            BacklinkFunnel.GITHUB_AWESOME.value: cfg.github_pr_daily_limit,
-            BacklinkFunnel.LISTICLE_ROUNDUP.value: cfg.listicle_daily_limit,
-        }
-        funnel_cap = funnel_cap_map.get(str(action["funnel"]), 25)
-        if not is_unlimited and funnel_cap > 0:
-            async with self._uow_factory() as uow:
-                f_ok, f_used = await uow.config.consume_daily_quota(
-                    f"backlink_funnel:{action['funnel']}",
-                    day_pt,
-                    limit=funnel_cap,
-                    actor_id=actor_id,
-                )
-            if not f_ok:
-                raise PolicyDeniedError(
-                    "FUNNEL_DAILY_CAP_REACHED",
-                    f"Funnel '{action['funnel']}' daily cap ({f_used}/{funnel_cap}) reached",
-                )
-        if is_browser_action and not is_unlimited:
+        if is_browser_action and cfg.browser_use_daily_limit > 0:
+            day_pt = current_pacific_date_str()
             async with self._uow_factory() as uow:
                 b_ok, b_used = await uow.config.consume_daily_quota(
                     "browser_use",
@@ -1995,6 +1992,50 @@ class BacklinkFunnelService:
             return updated or action
 
         if is_browser_action:
+            active_cdp = cdp_url or self._browser_use.get_active_handoff_cdp_url(action_id)
+            if not active_cdp and cfg.browser_use_driver in {"human", "hermes"}:
+                delegated_reason = (
+                    "owner_manual_browser"
+                    if cfg.browser_use_driver == "human"
+                    else "hermes_browser_handoff"
+                )
+                async with self._uow_factory() as uow:
+                    updated = await uow.backlinks.update_fields(
+                        action_id,
+                        status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                        needs_human_reason=delegated_reason,
+                        last_paused_url=str(action["target_url"]),
+                    )
+                    await uow.backlinks.append_log(
+                        action_id,
+                        {
+                            "event": "browser_execute_delegated",
+                            "driver": cfg.browser_use_driver,
+                            "needs_human_reason": delegated_reason,
+                        },
+                    )
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "info",
+                            "title": f"Browser Driver Handoff ({cfg.browser_use_driver}): {action['target_domain']}",
+                            "details": (
+                                f"Action #{action_id} is queued for {cfg.browser_use_driver} ('{delegated_reason}')."
+                            ),
+                        },
+                    )
+                    await uow.outbox.emit(
+                        "ws.broadcast",
+                        {"type": "backlink_action.updated", "payload": updated},
+                    )
+                return updated or action
+
+            if not self._browser_use.is_available():
+                raise PolicyDeniedError(
+                    "BROWSER_USE_NOT_INSTALLED",
+                    "browser-use is not installed (`pip install 'oas[browser]'`)",
+                )
+
             kit = await self.get_brand_kit()
             form_data = self._build_browser_form_data(payload, kit)
             action_verb = (
@@ -2002,7 +2043,6 @@ class BacklinkFunnelService:
                 if action["action_type"] == BacklinkActionType.PROFILE_CREATE.value
                 else "submit the form"
             )
-            active_cdp = cdp_url or self._browser_use.get_active_handoff_cdp_url(action_id)
             if active_cdp:
                 resume_at = action.get("last_paused_url") or action["target_url"]
                 task = (
@@ -2024,6 +2064,7 @@ class BacklinkFunnelService:
                 form_data=form_data,
                 dry_run=False,
                 cdp_url=active_cdp,
+                preferred_tab_id=preferred_tab_id,
                 capture_info=capture_info,
             )
             if res.requires_reciprocal_link:
@@ -2110,6 +2151,20 @@ class BacklinkFunnelService:
                     profile_url=res.extracted_url,
                     workspace_account_id=capture_info.get("workspace_account_id"),
                 )
+            if self._shared_browser is not None:
+                if new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
+                    await self._shared_browser.clear_tab_binding(
+                        tab_id=preferred_tab_id,
+                        action_id=action_id,
+                        new_queue_state="awaiting_human",
+                        actor_id=actor_id,
+                    )
+                else:
+                    await self._shared_browser.clear_tab_binding(
+                        tab_id=preferred_tab_id,
+                        action_id=action_id,
+                        actor_id=actor_id,
+                    )
             return (await self._enrich_actions([updated]))[0] if updated else action
 
         # Non-browser Phase 2/3 action types: move cleanly to needs_human_action with ready payload
@@ -2303,7 +2358,7 @@ class BacklinkFunnelService:
             await self._save_domain_session(
                 target_domain=str(action["target_domain"]),
                 workspace_account_id=acct_id,
-                ttl_hours=cfg.browser_use_session_ttl_hours,
+                ttl_hours=self._settings.browser_use_session_ttl_hours,
                 storage_state_json=captured_state,
             )
 
@@ -2675,7 +2730,9 @@ class BacklinkFunnelService:
         do_preview = cfg.funnel_auto_preview_enabled if preview_new is None else bool(preview_new)
         previewed_count = 0
         preview_errors: list[dict[str, Any]] = []
-        if do_preview and cfg.browser_use_enabled and self._browser_use.is_available():
+        if do_preview and cfg.browser_use_enabled and (
+            cfg.browser_use_driver in {"human", "hermes"} or self._browser_use.is_available()
+        ):
             for aid in new_browser_ids[:limit_per_funnel]:
                 try:
                     await self.prepare_browser_preview(
@@ -2777,9 +2834,6 @@ class BacklinkFunnelService:
                 task_prompt=task_prompt or f"Inspect {target_url} and list form fields and submission requirements.",
                 dry_run=True,
                 enabled=cfg.browser_use_enabled,
-                mode=cfg.browser_use_mode,
-                llm_provider=cfg.browser_use_llm_provider,
-                llm_model=cfg.browser_use_llm_model,
                 headless=cfg.browser_use_headless,
                 form_data=kit,
             )
@@ -2796,3 +2850,318 @@ class BacklinkFunnelService:
                 "error": res.error,
             }
         raise ValidationError("Provide either queries/seed_urls for discovery or target_url for page inspection")
+
+    async def hermes_browser_open(
+        self,
+        *,
+        url: str | None = None,
+        action_id: int | None = None,
+        actor_id: str = "mcp:hermes",
+    ) -> dict[str, Any]:
+        """Open a direct CDP browser session for Hermes MCP (zero extra .env LLM calls)."""
+        if self._hermes_browser is None:
+            raise ValidationError("Hermes browser driver is not initialized")
+
+        cfg = await self._config_service.get_runtime_config()
+        if not cfg.browser_use_enabled:
+            raise PolicyDeniedError(
+                "BROWSER_USE_DISABLED",
+                "Enable browser_use in Backlink Funnels or Settings before running browser tools.",
+            )
+
+        action: dict[str, Any] | None = None
+        if action_id is not None:
+            action = await self.get_action(int(action_id))
+            if cfg.browser_use_daily_limit > 0:
+                day_pt = current_pacific_date_str()
+                async with self._uow_factory() as uow:
+                    b_ok, b_used = await uow.config.consume_daily_quota(
+                        "browser_use",
+                        day_pt,
+                        limit=cfg.browser_use_daily_limit,
+                        actor_id=actor_id,
+                    )
+                if not b_ok:
+                    raise PolicyDeniedError(
+                        "BROWSER_USE_DAILY_CAP_REACHED",
+                        f"Daily browser-use quota ({b_used}/{cfg.browser_use_daily_limit}) reached",
+                    )
+
+        target_url = (url or (str(action["target_url"]) if action else "")).strip()
+        if not target_url:
+            raise ValidationError("Provide either 'url' or a valid 'action_id'")
+        target_domain = str(action["target_domain"]) if action else canonical_domain(target_url)
+
+        acct_id: int | None = None
+        if cfg.browser_use_otp_enabled and self._otp_broker is not None:
+            otp_acct = await self._otp_broker.resolve_otp_account(
+                preferred_label=cfg.browser_use_otp_account_label
+            )
+            if otp_acct is not None:
+                acct_id = otp_acct.account_id
+
+        storage_state_json, _, _ = await self._load_domain_session(
+            target_domain=target_domain,
+            workspace_account_id=acct_id,
+        )
+        opened = await self._hermes_browser.open_session(
+            url=target_url,
+            action_id=action_id,
+            target_domain=target_domain,
+            runtime_config=cfg,
+            storage_state_json=storage_state_json,
+            workspace_account_id=acct_id,
+        )
+        session_id = str(opened["session_id"])
+        self._hermes_session_meta[session_id] = {
+            "action_id": action_id,
+            "target_domain": target_domain,
+            "workspace_account_id": acct_id,
+            "actor_id": actor_id,
+        }
+        kit = await self.get_brand_kit()
+        form_hints = (
+            self._build_browser_form_data(dict(action.get("payload") or {}), kit)
+            if action is not None
+            else kit
+        )
+        return {**opened, "form_data": form_hints}
+
+    async def hermes_browser_inspect(
+        self, session_id: str, *, capture_screenshot: bool = False
+    ) -> dict[str, Any]:
+        """Inspect DOM controls, text, and CAPTCHA indicators on an active Hermes browser session."""
+        if self._hermes_browser is None:
+            raise ValidationError("Hermes browser driver is not initialized")
+        return await self._hermes_browser.inspect_session(
+            session_id,
+            capture_screenshot=capture_screenshot,
+        )
+
+    async def hermes_browser_act(
+        self,
+        session_id: str,
+        *,
+        action: str,
+        selector: str | None = None,
+        value: str | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        key: str | None = None,
+        url: str | None = None,
+        wait_seconds: float = 1.0,
+    ) -> dict[str, Any]:
+        """Execute one guarded action (goto/fill/select/click/press/scroll/wait) on a Hermes session."""
+        if self._hermes_browser is None:
+            raise ValidationError("Hermes browser driver is not initialized")
+        return await self._hermes_browser.act(
+            session_id,
+            action=action,
+            selector=selector,
+            value=value,
+            x=x,
+            y=y,
+            key=key,
+            url=url,
+            wait_seconds=wait_seconds,
+        )
+
+    async def hermes_browser_fetch_otp(
+        self, session_id: str, *, hint: str = ""
+    ) -> dict[str, Any]:
+        """Poll Workspace Gmail OTP/verification email for the active Hermes browser session."""
+        if self._hermes_browser is None:
+            raise ValidationError("Hermes browser driver is not initialized")
+        cfg = await self._config_service.get_runtime_config()
+        return await self._hermes_browser.fetch_otp(
+            session_id,
+            hint=hint,
+            runtime_config=cfg,
+        )
+
+    async def hermes_browser_finish(
+        self,
+        session_id: str,
+        *,
+        outcome: str = "completed",
+        result_url: str | None = None,
+        needs_human_reason: str | None = None,
+        summary: str | None = None,
+        detected_fields: list[str] | None = None,
+        actor_id: str = "mcp:hermes",
+        actor_scopes: set[str] | None = None,
+        correlation_id: str = "hermes-browser-finish",
+    ) -> dict[str, Any]:
+        """Close a Hermes browser session, persist cookies/screenshot, and enforce Tier 1 RBAC."""
+        if self._hermes_browser is None:
+            raise ValidationError("Hermes browser driver is not initialized")
+
+        outcome_norm = (outcome or "completed").strip().lower()
+        allowed_outcomes = {"completed", "previewed", "submitted", "needs_human", "failed", "aborted"}
+        if outcome_norm not in allowed_outcomes:
+            raise ValidationError(
+                f"Invalid browser_session_close outcome '{outcome}'. Allowed: {sorted(allowed_outcomes)}"
+            )
+
+        meta = self._hermes_session_meta.get(session_id) or {}
+        action_id_raw = meta.get("action_id")
+        action: dict[str, Any] | None = None
+        policy_error: PolicyDeniedError | None = None
+        scopes = actor_scopes or {"agent:mcp"}
+
+        if outcome_norm == "submitted":
+            if action_id_raw is None:
+                raise ValidationError("Cannot mark outcome='submitted' without a bound action_id")
+            action = await self.get_action(int(action_id_raw))
+            cfg = await self._config_service.get_runtime_config()
+            ctx = await self._build_policy_context(
+                action=action,
+                actor_id=actor_id,
+                actor_scopes=scopes,
+            )
+            decision = GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx, cfg)
+            if not decision.allowed:
+                policy_error = PolicyDeniedError(decision.code, decision.reason)
+        elif action_id_raw is not None:
+            action = await self.get_action(int(action_id_raw))
+
+        closed = await self._hermes_browser.close_session(
+            session_id,
+            capture_proof=(
+                action_id_raw is not None
+                or outcome_norm in {"completed", "previewed", "submitted"}
+            ),
+        )
+        self._hermes_session_meta.pop(session_id, None)
+
+        effective_action_id = action_id_raw if action_id_raw is not None else closed.get("action_id")
+        if effective_action_id is not None and action is None:
+            action = await self.get_action(int(effective_action_id))
+
+        target_domain = str(
+            (action["target_domain"] if action is not None else meta.get("target_domain"))
+            or closed.get("target_domain")
+            or ""
+        )
+        acct_id = meta.get("workspace_account_id") or closed.get("workspace_account_id")
+        storage_state_json = closed.get("storage_state_json")
+        if storage_state_json and target_domain:
+            await self._save_domain_session(
+                target_domain=target_domain,
+                workspace_account_id=acct_id,
+                ttl_hours=self._settings.browser_use_session_ttl_hours,
+                storage_state_json=str(storage_state_json),
+            )
+
+        if policy_error is not None:
+            if effective_action_id is not None:
+                async with self._uow_factory() as uow:
+                    await uow.backlinks.append_log(
+                        int(effective_action_id),
+                        {
+                            "event": "hermes_browser_submit_denied",
+                            "code": policy_error.code,
+                            "reason": policy_error.reason,
+                            "driver": "hermes",
+                        },
+                    )
+            raise policy_error
+
+        updated: dict[str, Any] | None = None
+        if action is not None:
+            aid = int(action["id"])
+            now = utcnow()
+            captcha_hit = bool(closed.get("captcha_detected"))
+            new_status = str(action["status"])
+            reason_val: str | None = action.get("needs_human_reason")
+            paused_url: str | None = action.get("last_paused_url")
+            resolved_result_url: str | None = result_url or action.get("result_url")
+
+            if outcome_norm == "submitted":
+                new_status = BacklinkActionStatus.SUBMITTED.value
+                reason_val = None
+                paused_url = None
+                resolved_result_url = (
+                    result_url or closed.get("last_url") or action.get("result_url") or action["target_url"]
+                )
+            elif outcome_norm == "needs_human" or (captcha_hit and outcome_norm != "failed"):
+                new_status = BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
+                reason_val = needs_human_reason or ("captcha" if captcha_hit else "manual_verification")
+                paused_url = result_url or closed.get("last_url") or action["target_url"]
+                resolved_result_url = action.get("result_url")
+            elif outcome_norm == "failed":
+                new_status = BacklinkActionStatus.FAILED.value
+                reason_val = (needs_human_reason or summary or "hermes_browser_failed")[:80]
+                paused_url = None
+                resolved_result_url = action.get("result_url")
+
+            judgement_payload = action.get("judgement_json")
+            if summary or detected_fields:
+                judgement_payload = json.dumps(
+                    {
+                        "driver": "hermes",
+                        "summary": summary or "",
+                        "detected_fields": detected_fields or [],
+                        "outcome": outcome_norm,
+                    }
+                )
+
+            async with self._uow_factory() as uow:
+                updated = await uow.backlinks.update_fields(
+                    aid,
+                    status=new_status,
+                    screenshot_path=closed.get("screenshot_path") or action.get("screenshot_path"),
+                    judgement_json=judgement_payload,
+                    result_url=resolved_result_url,
+                    needs_human_reason=reason_val,
+                    last_paused_url=paused_url,
+                    submitted_at=now if new_status == BacklinkActionStatus.SUBMITTED.value else action.get("submitted_at"),
+                    steps_taken=int(action.get("steps_taken") or 0) + int(closed.get("steps_taken") or 0),
+                )
+                await uow.backlinks.append_log(
+                    aid,
+                    {
+                        "event": "hermes_browser_session",
+                        "driver": "hermes",
+                        "outcome": outcome_norm,
+                        "status": new_status,
+                        "needs_human_reason": reason_val,
+                        "detected_fields": detected_fields or [],
+                        "summary": summary,
+                    },
+                )
+                await uow.audit.record(
+                    correlation_id=correlation_id,
+                    actor_id=actor_id,
+                    actor_scope=",".join(sorted(scopes)),
+                    action=f"backlink_action.hermes_{outcome_norm}",
+                    entity_type="backlink_action",
+                    entity_id=aid,
+                    after={"status": new_status, "driver": "hermes"},
+                )
+                if new_status == BacklinkActionStatus.SUBMITTED.value:
+                    await schedule_backlink_action_checks_in_uow(
+                        uow, action_id=aid, submitted_at=now
+                    )
+                elif new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "info",
+                            "title": f"Owner Handoff Needed (Hermes): {action['target_domain']}",
+                            "details": (
+                                f"Hermes paused Action #{aid} ('{reason_val}'). Open Live Browser to assist."
+                            ),
+                        },
+                    )
+                await uow.outbox.emit(
+                    "ws.broadcast",
+                    {"type": "backlink_action.updated", "payload": updated},
+                )
+
+        return {
+            **{k: v for k, v in closed.items() if k != "storage_state_json"},
+            "session_saved": bool(storage_state_json),
+            "outcome": outcome_norm,
+            "action": (await self._enrich_actions([updated]))[0] if updated else None,
+        }

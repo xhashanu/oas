@@ -16,15 +16,18 @@ from fastapi.staticfiles import StaticFiles
 from oas.config import Settings, get_settings
 from oas.container import ServiceContainer, build_container
 from oas.domain.errors import (
+    BrowserBusyHumanError,
     ConflictError,
     ExternalRateLimitError,
     NotFoundError,
     PolicyDeniedError,
+    ProxyUnreachableError,
     SSRFBlockedError,
+    TransientVerificationError,
     ValidationError,
     WorkspaceAuthError,
 )
-from oas.observability import configure_logging
+from oas.observability import configure_logging, get_logger
 from oas.runtime.scheduler import SchedulerRuntime
 from oas.runtime.worker import WorkerRuntime
 from oas.transport.api.middleware import CorrelationAndMetricsMiddleware
@@ -130,21 +133,56 @@ def create_app(
     )
 
     # Domain -> HTTP status mapping
-    def _register_error_handler(exc_cls: type[Exception], status_code: int) -> None:
+    def _register_error_handler(
+        exc_cls: type[Exception], status_code: int, *, code: str | None = None
+    ) -> None:
         @app.exception_handler(exc_cls)
         async def _handler(_req: Request, exc: Exception) -> JSONResponse:
             detail: dict[str, Any] = {"detail": str(exc)}
             if isinstance(exc, PolicyDeniedError):
                 detail["code"] = exc.code
+            elif code is not None:
+                detail["code"] = code
             return JSONResponse(status_code=status_code, content=detail)
 
     _register_error_handler(NotFoundError, status.HTTP_404_NOT_FOUND)
     _register_error_handler(ConflictError, status.HTTP_409_CONFLICT)
+    _register_error_handler(
+        BrowserBusyHumanError, status.HTTP_409_CONFLICT, code="BROWSER_BUSY_HUMAN"
+    )
     _register_error_handler(PolicyDeniedError, status.HTTP_403_FORBIDDEN)
     _register_error_handler(ValidationError, status.HTTP_422_UNPROCESSABLE_CONTENT)
     _register_error_handler(SSRFBlockedError, status.HTTP_400_BAD_REQUEST)
     _register_error_handler(WorkspaceAuthError, status.HTTP_401_UNAUTHORIZED)
     _register_error_handler(ExternalRateLimitError, status.HTTP_429_TOO_MANY_REQUESTS)
+    _register_error_handler(
+        ProxyUnreachableError, status.HTTP_503_SERVICE_UNAVAILABLE, code="PROXY_UNREACHABLE"
+    )
+    _register_error_handler(
+        TransientVerificationError,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        code="TRANSIENT_VERIFICATION_ERROR",
+    )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        corr_id = getattr(request.state, "correlation_id", None)
+        get_logger(__name__).exception(
+            "unhandled_api_exception",
+            path=request.url.path,
+            method=request.method,
+            correlation_id=corr_id,
+            error=str(exc),
+        )
+        msg = (
+            "Internal server error"
+            if cfg.env == "prod"
+            else f"{type(exc).__name__}: {exc}"
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": msg, "code": "INTERNAL_ERROR", "correlation_id": corr_id},
+        )
 
     # Public RFC 8058 + health routes at root
     app.include_router(health.router)

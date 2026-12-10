@@ -9,7 +9,8 @@ User=hermes
 Group=hermes
 WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
 EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
-ExecStart=/home/hermes/.local/bin/uv run oas mcp --transport http --host 127.0.0.1 --port 8765
+Environment=PLAYWRIGHT_BROWSERS_PATH=/home/hermes/toolbox24-ops/outreach-agent-os/vendor/ms-playwright
+ExecStart=/home/hermes/toolbox24-ops/outreach-agent-os/.venv/bin/oas mcp --transport http --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:/home/hermes/toolbox24-ops/logs/oas-mcp.log
@@ -18,7 +19,7 @@ StandardError=append:/home/hermes/toolbox24-ops/logs/oas-mcp.log
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=read-only
 ReadWritePaths=/home/hermes/toolbox24-ops
 
 [Install]

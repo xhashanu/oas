@@ -75,16 +75,11 @@ const VARIANT_OPTIONS = [
   { value: "auto", label: "auto (Balanced A/B Rotation)" },
 ];
 
-const BROWSER_LLM_OPTIONS = [
-  { value: "gemini", label: "gemini (ChatGoogle · gemini-2.5-flash)" },
-  { value: "openai", label: "openai (ChatOpenAI)" },
-  { value: "anthropic", label: "anthropic (ChatAnthropic)" },
-  { value: "ollama", label: "ollama (Local Free LLM)" },
-  { value: "browser_use", label: "browser_use (ChatBrowserUse Cloud)" },
-];
-
-const BROWSER_MODE_OPTIONS = [
-  { value: "agent", label: "agent (Strict .env LLM browser-use Agent)" },
+const BROWSER_DRIVER_OPTIONS = [
+  { value: "auto", label: "auto (.env LLM -> Hermes / Owner Handoff)" },
+  { value: "env_llm", label: "env_llm (.env LLM API Workers Only)" },
+  { value: "hermes", label: "hermes (Direct Hermes MCP Brain)" },
+  { value: "human", label: "human (Owner Live Browser Manual)" },
 ];
 
 const PROXY_PROTOCOL_OPTIONS = [
@@ -251,23 +246,12 @@ export function SettingsView({
         auto_approve_verified_followups: cfg.auto_approve_verified_followups ?? false,
         auto_approve_root_seo_prs: cfg.auto_approve_root_seo_prs ?? false,
         browser_use_enabled: cfg.browser_use_enabled ?? true,
-        browser_use_unlimited: cfg.browser_use_unlimited ?? false,
-        browser_use_mode: "agent",
-        browser_use_llm_provider: cfg.browser_use_llm_provider ?? "gemini",
-        browser_use_llm_model: cfg.browser_use_llm_model ?? "gemini-2.5-flash",
+        browser_use_driver: cfg.browser_use_driver ?? "auto",
         browser_use_headless: cfg.browser_use_headless ?? true,
-        browser_use_vision_enabled: cfg.browser_use_vision_enabled ?? true,
         browser_use_otp_enabled: cfg.browser_use_otp_enabled ?? true,
         browser_use_otp_account_label: cfg.browser_use_otp_account_label ?? null,
         browser_use_allow_password_signup: cfg.browser_use_allow_password_signup ?? false,
-        browser_use_non_captcha_max_retries: cfg.browser_use_non_captcha_max_retries ?? 2,
-        browser_use_session_ttl_hours: cfg.browser_use_session_ttl_hours ?? 72,
-        browser_use_daily_limit: cfg.browser_use_daily_limit ?? 15,
-        brand_profile_daily_limit: cfg.brand_profile_daily_limit ?? 15,
-        directory_daily_limit: cfg.directory_daily_limit ?? 8,
-        contact_form_daily_limit: cfg.contact_form_daily_limit ?? 10,
-        github_pr_daily_limit: cfg.github_pr_daily_limit ?? 3,
-        listicle_daily_limit: cfg.listicle_daily_limit ?? 10,
+        browser_use_daily_limit: cfg.browser_use_daily_limit ?? 0,
         auto_execute_awesome_draft_prs: cfg.auto_execute_awesome_draft_prs ?? false,
         auto_execute_canonical_syndication_drafts:
           cfg.auto_execute_canonical_syndication_drafts ?? false,
@@ -356,7 +340,7 @@ export function SettingsView({
     const activeWs = workspaces.filter((w) => w.status === "active").length;
     const bouncePct = ((overview?.current.bounce_rate ?? 0) * 100).toFixed(1);
     const browserUsed = browserQuota?.used ?? 0;
-    const browserLimit = browserQuota?.daily_limit ?? cfg?.browser_use_daily_limit ?? 15;
+    const browserLimit = browserQuota?.daily_limit ?? cfg?.browser_use_daily_limit ?? 0;
     const cseUsed = searchStatus?.google_cse.used ?? 0;
     const cseLimit = searchStatus?.google_cse.daily_limit ?? 100;
     const workers = Number(overview?.components.active_workers ?? 0);
@@ -390,11 +374,11 @@ export function SettingsView({
       {
         id: "browser",
         title: "Browser Agent, Funnels & Proxy",
-        description: "Browser-use LLM vision settings, OTP & password-signup toggles, funnel caps, and residential proxy",
-        summary: `${cfg?.browser_use_llm_provider ?? "gemini"} · ${browserUsed}/${browserLimit}${
-          proxyCfg?.enabled ? " · Proxy On" : ""
-        }`,
-        keywords: ["browser", "vision", "llm", "proxy", "socks5", "residential", "funnel", "cap", "ttl"],
+        description: "3-driver routing (.env LLM, Hermes MCP, Owner Live Browser), OTP signup, daily cap, and proxy",
+        summary: `${cfg?.browser_use_driver ?? "auto"} · ${browserUsed}/${
+          browserLimit === 0 ? "Unlim" : browserLimit
+        }${proxyCfg?.enabled ? " · Proxy On" : ""}`,
+        keywords: ["browser", "hermes", "driver", "llm", "proxy", "socks5", "residential", "otp"],
         icon: Monitor,
       },
       {
@@ -897,66 +881,87 @@ export function SettingsView({
                     ) : (
                       <VStack gap={4}>
                         <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                          <Heading level={3}>Browser-Use LLM Agent &amp; Funnel Daily Caps</Heading>
+                          <Heading level={3}>Browser Automation &amp; 3-Driver Control</Heading>
                           <Button
                             variant="primary"
                             size="sm"
                             isLoading={saving}
-                            label={saving ? "Saving..." : "Save Browser & Funnel Caps"}
+                            label={saving ? "Saving..." : "Save Browser Settings"}
                             onClick={() => void handleSaveRuntimeConfig()}
                           />
                         </HStack>
                         <Divider />
                         {browserQuota && (
-                          <Banner
-                            status={browserQuota.llm_configured ? "info" : "warning"}
-                            title={
-                              browserQuota.llm_configured
-                                ? `Active Agent: ${browserQuota.provider} · ${browserQuota.model ?? "gemini-2.5-flash"}`
-                                : "Missing .env LLM Key (OAS_BROWSER_USE_LLM_API_KEY / OAS_LLM_API_KEY)"
-                            }
-                            description={`Mode: ${browserQuota.mode ?? "agent"} · Vision: ${
-                              browserQuota.vision_enabled ? "on" : "off"
-                            } · Workspace OTP: ${browserQuota.otp_enabled ? "on" : "off"} · Interactive Handoff: ${
-                              browserQuota.interactive_handoff_available ? "available" : "headless-only"
-                            }`}
-                          />
+                          <VStack gap={2}>
+                            <Banner
+                              status={browserQuota.llm_configured ? "info" : "warning"}
+                              title={
+                                browserQuota.llm_configured
+                                  ? `.env LLM Ready: ${browserQuota.provider} · ${browserQuota.model || "auto"}${
+                                      browserQuota.base_url ? ` (${browserQuota.base_url})` : ""
+                                    }`
+                                  : browserQuota.llm_error ||
+                                    "Missing .env LLM Key (Hermes MCP & Owner Live Browser can still drive pages)"
+                              }
+                              description={`Driver: ${cfg.browser_use_driver ?? "auto"} · Source: ${
+                                browserQuota.llm_source ?? "unconfigured"
+                              } · Workspace OTP: ${browserQuota.otp_enabled ? "on" : "off"}`}
+                            />
+                            <HStack gap={2} wrap="wrap" align="center">
+                              <Badge
+                                variant={browserQuota.llm_configured ? "success" : "warning"}
+                                label={
+                                  browserQuota.llm_configured
+                                    ? ".env LLM Key OK"
+                                    : ".env LLM Unconfigured"
+                                }
+                              />
+                              <Badge
+                                variant={browserQuota.hermes_mcp_ready ? "info" : "neutral"}
+                                label={
+                                  browserQuota.hermes_mcp_ready
+                                    ? "Hermes MCP: Ready"
+                                    : "Hermes MCP: Off"
+                                }
+                              />
+                              <Badge
+                                variant={
+                                  browserQuota.owner_live_browser_enabled ? "success" : "neutral"
+                                }
+                                label={
+                                  browserQuota.owner_live_browser_enabled
+                                    ? "Owner Live Browser: On-Demand Ready"
+                                    : "Owner Live Browser: Disabled"
+                                }
+                              />
+                            </HStack>
+                          </VStack>
                         )}
                         <FormLayout>
                           <Switch
-                            label="Enable browser-use LLM browsing tools (discovery, profiles, OTP signup)"
+                            label="Enable browser automation (discovery, previews & submissions)"
                             value={cfg.browser_use_enabled ?? true}
                             onChange={(v) => setCfg({ ...cfg, browser_use_enabled: v })}
                           />
                           <Switch
-                            label="Unlimited browsing mode (bypass daily browser & funnel quotas)"
-                            value={cfg.browser_use_unlimited ?? false}
-                            onChange={(v) => setCfg({ ...cfg, browser_use_unlimited: v })}
-                          />
-                          <Switch
-                            label="Run Chromium headlessly inside isolated subprocess"
+                            label="Run Chromium headlessly for automated browser tasks"
                             value={cfg.browser_use_headless ?? true}
                             onChange={(v) => setCfg({ ...cfg, browser_use_headless: v })}
                           />
                           <Switch
-                            label="Enable Vision Model for multi-step UI & CAPTCHA detection (no auto-solving)"
-                            value={cfg.browser_use_vision_enabled ?? true}
-                            onChange={(v) => setCfg({ ...cfg, browser_use_vision_enabled: v })}
-                          />
-                          <Switch
-                            label="Enable scoped Google Workspace Gmail OTP & magic-link auto-retrieval"
+                            label="Auto-retrieve Workspace Gmail OTP & magic links"
                             value={cfg.browser_use_otp_enabled ?? true}
                             onChange={(v) => setCfg({ ...cfg, browser_use_otp_enabled: v })}
                           />
                           <Switch
-                            label="Allow opt-in Vault-encrypted password generation for non-OTP signups"
+                            label="Allow Vault-encrypted password generation for non-OTP signups"
                             value={cfg.browser_use_allow_password_signup ?? false}
                             onChange={(v) =>
                               setCfg({ ...cfg, browser_use_allow_password_signup: v })
                             }
                           />
                           <Switch
-                            label="Auto-preview new browser/directory forms in Chromium"
+                            label="Auto-preview new browser forms in Chromium"
                             value={cfg.funnel_auto_preview_enabled ?? true}
                             onChange={(v) => setCfg({ ...cfg, funnel_auto_preview_enabled: v })}
                           />
@@ -966,113 +971,26 @@ export function SettingsView({
                             onChange={(v) => setCfg({ ...cfg, funnel_auto_execute_approved: v })}
                           />
 
-                          <Grid columns={{ minWidth: 200, max: 3 }} gap={3}>
+                          <Grid columns={{ minWidth: 240, max: 2 }} gap={3}>
                             <Selector
-                              label="Browser Execution Mode"
-                              options={BROWSER_MODE_OPTIONS}
-                              value="agent"
+                              label="Preferred Autonomous Driver"
+                              options={BROWSER_DRIVER_OPTIONS}
+                              value={cfg.browser_use_driver ?? "auto"}
                               onChange={(val) =>
                                 setCfg({
                                   ...cfg,
-                                  browser_use_mode: val as RuntimeConfig["browser_use_mode"],
+                                  browser_use_driver: val as RuntimeConfig["browser_use_driver"],
                                 })
                               }
                             />
-                            <Selector
-                              label="Browser-Use LLM Provider"
-                              options={BROWSER_LLM_OPTIONS}
-                              value={cfg.browser_use_llm_provider ?? "gemini"}
-                              onChange={(val) =>
-                                setCfg({
-                                  ...cfg,
-                                  browser_use_llm_provider:
-                                    val as RuntimeConfig["browser_use_llm_provider"],
-                                })
-                              }
-                            />
-                            <TextInput
-                              label="Browser-Use LLM Model"
-                              value={cfg.browser_use_llm_model ?? "gemini-2.5-flash"}
-                              onChange={(val) => setCfg({ ...cfg, browser_use_llm_model: val })}
-                            />
-                          </Grid>
-
-                          <Grid columns={{ minWidth: 190, max: 4 }} gap={3}>
                             <NumberInput
-                              label="Non-CAPTCHA Retries (0–5)"
-                              min={0}
-                              max={5}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.browser_use_non_captcha_max_retries ?? 2}
-                              onChange={(val) =>
-                                setCfg({ ...cfg, browser_use_non_captcha_max_retries: val })
-                              }
-                            />
-                            <NumberInput
-                              label="Session TTL (Hours)"
-                              min={1}
-                              max={720}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.browser_use_session_ttl_hours ?? 72}
-                              onChange={(val) =>
-                                setCfg({ ...cfg, browser_use_session_ttl_hours: val })
-                              }
-                            />
-                            <NumberInput
-                              label="Daily Browser Quota (0 = Unlim)"
+                              label="Daily Browser Actions Limit (0 = Unlimited)"
                               min={0}
                               max={100000}
                               isIntegerOnly
                               hasNumberSteppers
-                              value={cfg.browser_use_daily_limit ?? 15}
+                              value={cfg.browser_use_daily_limit ?? 0}
                               onChange={(val) => setCfg({ ...cfg, browser_use_daily_limit: val })}
-                            />
-                            <NumberInput
-                              label="Funnel 0 Brand Profile / Day"
-                              min={0}
-                              max={100000}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.brand_profile_daily_limit ?? 15}
-                              onChange={(val) => setCfg({ ...cfg, brand_profile_daily_limit: val })}
-                            />
-                            <NumberInput
-                              label="Funnel 1 Directory / Day"
-                              min={0}
-                              max={100000}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.directory_daily_limit ?? 8}
-                              onChange={(val) => setCfg({ ...cfg, directory_daily_limit: val })}
-                            />
-                            <NumberInput
-                              label="Funnel 2 Contact Form / Day"
-                              min={0}
-                              max={100000}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.contact_form_daily_limit ?? 10}
-                              onChange={(val) => setCfg({ ...cfg, contact_form_daily_limit: val })}
-                            />
-                            <NumberInput
-                              label="Funnel 3 GitHub PR / Day"
-                              min={0}
-                              max={100000}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.github_pr_daily_limit ?? 3}
-                              onChange={(val) => setCfg({ ...cfg, github_pr_daily_limit: val })}
-                            />
-                            <NumberInput
-                              label="Funnel 6 Listicle / Day"
-                              min={0}
-                              max={100000}
-                              isIntegerOnly
-                              hasNumberSteppers
-                              value={cfg.listicle_daily_limit ?? 10}
-                              onChange={(val) => setCfg({ ...cfg, listicle_daily_limit: val })}
                             />
                           </Grid>
                         </FormLayout>

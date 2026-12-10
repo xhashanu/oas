@@ -558,29 +558,8 @@ class GuardrailPolicyEngine:
         if not safety_decision.allowed:
             return safety_decision
 
-        funnel_caps: dict[str, int] = {
-            BacklinkFunnel.BRAND_PROFILE.value: cfg.brand_profile_daily_limit,
-            BacklinkFunnel.DIRECTORY_LAUNCHPAD.value: cfg.directory_daily_limit,
-            BacklinkFunnel.CONTACT_FORM.value: cfg.contact_form_daily_limit,
-            BacklinkFunnel.GITHUB_AWESOME.value: cfg.github_pr_daily_limit,
-            BacklinkFunnel.LISTICLE_ROUNDUP.value: cfg.listicle_daily_limit,
-        }
-        funnel_cap = funnel_caps.get(ctx.backlink_funnel or "")
         if (
-            not cfg.browser_use_unlimited
-            and funnel_cap is not None
-            and funnel_cap > 0
-            and ctx.backlink_funnel_used_today >= funnel_cap
-        ):
-            return PolicyDecision(
-                allowed=False,
-                code="FUNNEL_DAILY_CAP_REACHED",
-                reason=f"Funnel '{ctx.backlink_funnel}' reached daily limit ({funnel_cap})",
-            )
-
-        if (
-            not cfg.browser_use_unlimited
-            and cfg.browser_use_daily_limit > 0
+            cfg.browser_use_daily_limit > 0
             and ctx.backlink_action_type
             in {
                 BacklinkActionType.BROWSER_FORM.value,

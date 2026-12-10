@@ -9,10 +9,16 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from pydantic import SecretStr
 
 from oas.config import Settings
 from oas.domain.errors import SSRFBlockedError
-from oas.infra.browser_use_adapter import BrowserUseAdapter, build_scrubbed_subprocess_env
+from oas.infra._browser_use_runner import BrowserUseStructuredOutput, _extract_structured_fallback
+from oas.infra.browser_use_adapter import (
+    BrowserUseAdapter,
+    build_scrubbed_subprocess_env,
+    resolve_browser_llm_config,
+)
 from oas.infra.http_safe import resolve_and_validate_host as real_resolve_and_validate_host
 
 
@@ -393,4 +399,146 @@ def test_sanitize_cdp_cookies_strips_unsupported_fields() -> None:
         "httpOnly": True,
         "sameSite": "None",
     }
+
+
+def test_resolve_browser_llm_config_inherits_nvidia_nim_from_oas_llm_env(
+    test_settings: Settings,
+) -> None:
+    cfg = test_settings.model_copy(
+        update={
+            "browser_use_llm_provider": "auto",
+            "browser_use_llm_model": "",
+            "browser_use_llm_api_key": None,
+            "browser_use_llm_base_url": None,
+            "llm_api_key": SecretStr("nvapi-test-secret"),
+            "llm_base_url": "https://integrate.api.nvidia.com/v1",
+            "llm_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        }
+    )
+    resolved = resolve_browser_llm_config(cfg)
+    assert resolved.configured is True
+    assert resolved.provider == "openai"
+    assert resolved.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert resolved.base_url == "https://integrate.api.nvidia.com/v1"
+    assert resolved.api_key == "nvapi-test-secret"
+    assert resolved.source == "oas_llm_env"
+
+
+def test_resolve_browser_llm_config_explicit_browser_use_overrides_oas_llm(
+    test_settings: Settings,
+) -> None:
+    cfg = test_settings.model_copy(
+        update={
+            "browser_use_llm_provider": "gemini",
+            "browser_use_llm_model": "gemini-2.5-flash",
+            "browser_use_llm_api_key": SecretStr("AIzaSyTestOverrideKey"),
+            "browser_use_llm_base_url": None,
+            "llm_api_key": SecretStr("nvapi-should-not-override"),
+            "llm_base_url": "https://integrate.api.nvidia.com/v1",
+            "llm_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        }
+    )
+    resolved = resolve_browser_llm_config(cfg)
+    assert resolved.configured is True
+    assert resolved.provider == "gemini"
+    assert resolved.model == "gemini-2.5-flash"
+    assert resolved.api_key == "AIzaSyTestOverrideKey"
+    assert resolved.source == "browser_use_env"
+
+
+def test_resolve_browser_llm_config_rejects_mismatched_provider_and_env_key(
+    test_settings: Settings,
+) -> None:
+    cfg = test_settings.model_copy(
+        update={
+            "browser_use_llm_provider": "gemini",
+            "browser_use_llm_model": "gemini-2.5-flash",
+            "browser_use_llm_api_key": None,
+            "browser_use_llm_base_url": None,
+            "llm_api_key": SecretStr("nvapi-nvidia-key-only"),
+            "llm_base_url": "https://integrate.api.nvidia.com/v1",
+            "llm_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        }
+    )
+    resolved = resolve_browser_llm_config(cfg)
+    assert resolved.configured is False
+    assert resolved.api_key is None
+    assert resolved.source == "unconfigured"
+    assert resolved.error is not None and "conflicts" in resolved.error
+
+
+def test_runner_extract_structured_fallback_parses_markdown_json() -> None:
+    raw_text = (
+        "Completed inspection:\n```json\n"
+        '{"submitted": false, "needs_human_action": false, "summary": "Form ready", '
+        '"detected_fields": ["name", "url"]}\n```'
+    )
+    parsed = _extract_structured_fallback(raw_text, BrowserUseStructuredOutput)
+    assert parsed["summary"] == "Form ready"
+    assert parsed["detected_fields"] == ["name", "url"]
+    assert _extract_structured_fallback("plain text without json", BrowserUseStructuredOutput) == {}
+
+
+async def test_browser_use_adapter_includes_tab_id_in_subprocess_spec(
+    test_settings: Settings,
+) -> None:
+    import json
+    from unittest.mock import patch
+
+    from oas.infra.browser_use_adapter import BrowserUseAdapter
+
+    cfg = test_settings.model_copy(
+        update={
+            "browser_use_enabled": True,
+            "browser_use_llm_provider": "openai",
+            "browser_use_llm_model": "gpt-4o-mini",
+            "browser_use_llm_api_key": SecretStr("sk-test-123"),
+        }
+    )
+    adapter = BrowserUseAdapter(settings=cfg)
+    captured_specs: list[dict[str, object]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            assert input is not None
+            captured_specs.append(json.loads(input.decode("utf-8")))
+            payload = {
+                "submitted": True,
+                "needs_human_action": False,
+                "summary": "Submitted on pinned tab",
+                "steps_taken": 2,
+                "cost_usd": 0.01,
+            }
+            return (json.dumps(payload).encode("utf-8"), b"")
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*args: object, **kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    with (
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_exec),
+    ):
+        res = await adapter.run_task(
+            action_id=101,
+            target_url="https://example.org/submit",
+            task_prompt="Submit site",
+            dry_run=False,
+            cdp_url="http://127.0.0.1:9222",
+            shared_browser=True,
+            tab_id="TAB_PINNED_99",
+        )
+
+    assert res.submitted is True
+    assert len(captured_specs) == 1
+    assert captured_specs[0]["shared_browser"] is True
+    assert captured_specs[0]["tab_id"] == "TAB_PINNED_99"
+
 

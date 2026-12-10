@@ -158,7 +158,7 @@ Hermes connects using `OAS_AGENT_KEY` (never `OAS_API_KEY` or `OAS_DASHBOARD_KEY
 
 ## 6. Available MCP Tools, Resources & Prompts
 
-### 49 MCP Tools
+### 68 MCP Tools
 
 #### Scheduled Cron & Funnel Tools *(Pass `idempotency_key` on recurring runs)*
 | Tool | Key Arguments | Purpose |
@@ -193,6 +193,18 @@ Hermes connects using `OAS_AGENT_KEY` (never `OAS_API_KEY` or `OAS_DASHBOARD_KEY
 | `system_status` | *(none)* | Check DB, Redis, catalog, workers, pause flag, and Workspace readiness |
 | `warmup_status` | `account_label?` | Check rolling 24h quota usage & warmup phase |
 | `warmup_evaluate` | `account_label?` | Evaluate phase-scoped warmup graduation across active `outreach`/`both` accounts |
+
+#### Backlink Funnels & 3-Driver Browser Tools
+| Tool | Key Arguments | Purpose |
+| --- | --- | --- |
+| `backlinks_action_preview` | `action_id` | Run `.env` LLM dry-run preview on a browser action (`pending_approval`/`needs_human`) |
+| `backlinks_action_execute` | `action_id` | Execute an owner-approved action via `.env` LLM / GitHub PR / funnel handler |
+| `browser_use_browse` | `queries_csv?`, `seed_urls_csv?`, `target_url?`, `task_prompt?`, `limit=10` | Run `.env` LLM discovery or single-page form inspection |
+| `browser_session_open` | `url?`, `action_id?` | Open SSRF/domain-guarded CDP session using Hermes's own brain (zero extra LLM cost) |
+| `browser_session_inspect` | `session_id`, `capture_screenshot=false` | Read page URL, title, `captcha_detected`, interactive form selectors, and text |
+| `browser_session_act` | `session_id`, `action`, `selector?`, `value?`, `x?`, `y?`, `key?`, `url?`, `wait_seconds=1.0` | Execute `goto`/`fill`/`select`/`click`/`press`/`scroll`/`wait`; refuses CAPTCHA targets |
+| `browser_session_fetch_otp` | `session_id`, `hint=""` | Poll scoped Gmail OTP or verification URL via `WorkspaceOtpBroker` |
+| `browser_session_close` | `session_id`, `outcome="completed"`, `result_url?`, `needs_human_reason?`, `summary?`, `detected_fields?` | Persist cookies/screenshot, release browser lease, and update action within Tier 1 RBAC |
 
 #### Programmatic Website Updater Tools
 | Tool | Key Arguments | Purpose |

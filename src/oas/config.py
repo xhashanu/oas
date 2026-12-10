@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from oas.domain.models import RuntimeConfig as RuntimeConfig
 
@@ -79,7 +80,9 @@ class Settings(BaseSettings):
     vault_key: SecretStr | None = None
     auth_login_rate_limit: int = Field(default=10, ge=1, le=1000)
     auth_login_window_seconds: int = Field(default=60, ge=5, le=3600)
-    trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    trusted_proxies: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"]
+    )
 
     # Google Workspace Internal OAuth 2.0 Web App
     google_oauth_client_id: str | None = None
@@ -151,7 +154,7 @@ class Settings(BaseSettings):
     verify_cache_ttl_days: int = Field(default=30, ge=1, le=365)
 
     # Discovery Brand Mention Filtering
-    brand_mention_exclude_domains: list[str] = Field(default_factory=list)
+    brand_mention_exclude_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # Claude-SEO On-Page & 5-Pillar GEO Auditing
     seo_audit_cooldown_hours: int = Field(default=24, ge=0, le=168)
@@ -166,12 +169,13 @@ class Settings(BaseSettings):
     # Fallback Scheduler & Hermes Passive Coordination
     scheduler_hermes_grace_minutes: int = Field(default=20, ge=0, le=1440)
 
-    # Multi-Funnel Backlinks & Sandboxed Browser-Use v1.0
+    # Multi-Funnel Backlinks & Unified Browser-Use (Hermes, .env LLM, Owner Live Browser)
     browser_use_enabled: bool = True
-    browser_use_unlimited: bool = True
-    browser_use_mode: Literal["agent"] = "agent"
-    browser_use_llm_provider: Literal["gemini", "openai", "anthropic", "ollama", "browser_use"] = "gemini"
-    browser_use_llm_model: str = "gemini-2.5-flash"
+    browser_use_driver: Literal["auto", "env_llm", "hermes", "human"] = "auto"
+    browser_use_llm_provider: Literal[
+        "auto", "gemini", "openai", "anthropic", "ollama", "browser_use"
+    ] = "auto"
+    browser_use_llm_model: str = ""
     browser_use_llm_api_key: SecretStr | None = None
     browser_use_llm_base_url: str | None = None
     browser_use_headless: bool = True
@@ -187,12 +191,7 @@ class Settings(BaseSettings):
     browser_use_allow_interactive_handoff: bool = True
     browser_use_max_steps: int = Field(default=20, ge=3, le=60)
     browser_use_timeout_seconds: int = Field(default=180, ge=30, le=600)
-    browser_use_daily_limit: int = Field(default=15, ge=0, le=100000)
-    brand_profile_daily_limit: int = Field(default=15, ge=0, le=10000)
-    directory_daily_limit: int = Field(default=8, ge=0, le=10000)
-    contact_form_daily_limit: int = Field(default=10, ge=0, le=10000)
-    github_pr_daily_limit: int = Field(default=3, ge=0, le=1000)
-    listicle_daily_limit: int = Field(default=10, ge=0, le=10000)
+    browser_use_daily_limit: int = Field(default=0, ge=0, le=100000)
     funnel_auto_discover_enabled: bool = True
     funnel_auto_preview_enabled: bool = True
     funnel_auto_execute_approved: bool = True
@@ -261,17 +260,26 @@ class Settings(BaseSettings):
             return None
         return v
 
-    @field_validator("browser_use_mode", mode="before")
+    @field_validator("browser_use_driver", mode="before")
     @classmethod
-    def _normalize_browser_use_mode(cls, v: Any) -> str:
-        return "agent"
+    def _normalize_browser_use_driver(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower() or "auto"
+        return v
 
     @field_validator("browser_use_llm_provider", mode="before")
     @classmethod
     def _normalize_browser_use_provider(cls, v: Any) -> Any:
         if isinstance(v, str):
-            return v.strip().lower() or "gemini"
+            return v.strip().lower() or "auto"
         return v
+
+    @field_validator("browser_use_llm_model", mode="before")
+    @classmethod
+    def _normalize_browser_use_model(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()
 
     @field_validator("env", mode="before")
     @classmethod
@@ -282,16 +290,29 @@ class Settings(BaseSettings):
             return mapping.get(lowered, lowered)
         return v
 
+    @staticmethod
+    def _split_str_or_json_list(v: Any) -> list[str] | None:
+        if isinstance(v, str):
+            raw_s = v.strip()
+            if raw_s.startswith("["):
+                try:
+                    parsed = json.loads(raw_s)
+                    if isinstance(parsed, list):
+                        return [str(item) for item in parsed]
+                except json.JSONDecodeError:
+                    pass
+            return raw_s.split(",")
+        if isinstance(v, (list, tuple, set)):
+            return [str(item) for item in v]
+        return None
+
     @field_validator("brand_mention_exclude_domains", mode="before")
     @classmethod
     def _parse_exclude_domains(cls, v: Any) -> list[str]:
-        if v is None or v == "":
+        if v is None or (isinstance(v, str) and not v.strip()):
             return []
-        if isinstance(v, str):
-            raw_items = v.split(",")
-        elif isinstance(v, (list, tuple, set)):
-            raw_items = [str(item) for item in v]
-        else:
+        raw_items = cls._split_str_or_json_list(v)
+        if raw_items is None:
             return []
         cleaned: list[str] = []
         for item in raw_items:
@@ -303,13 +324,10 @@ class Settings(BaseSettings):
     @field_validator("trusted_proxies", mode="before")
     @classmethod
     def _parse_trusted_proxies(cls, v: Any) -> list[str]:
-        if v is None or v == "":
+        if v is None or (isinstance(v, str) and not v.strip()):
             return ["127.0.0.1", "::1"]
-        if isinstance(v, str):
-            raw_items = v.split(",")
-        elif isinstance(v, (list, tuple, set)):
-            raw_items = [str(item) for item in v]
-        else:
+        raw_items = cls._split_str_or_json_list(v)
+        if raw_items is None:
             return ["127.0.0.1", "::1"]
         return [item.strip() for item in raw_items if item.strip()]
 

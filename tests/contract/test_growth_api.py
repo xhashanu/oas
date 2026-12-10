@@ -105,6 +105,48 @@ async def test_growth_os_rest_endpoints_rbac_and_sync_route_precedence(
         assert prs_resp.status_code == 200
         assert prs_resp.json()["prs"] == []
 
+        # New Auto-Fix & GitHub Bridge endpoints enforce RBAC and dispatch cleanly
+        for autofix_path in (
+            "/api/v1/bugs/push-github-batch",
+            f"/api/v1/bugs/{bid}/push-github",
+            f"/api/v1/bugs/{bid}/trigger-autofix",
+        ):
+            r_agent = await client.post(autofix_path, headers=agent_headers, json={})
+            assert r_agent.status_code == 403
+
+        container.engineering._github._repo = "xhashanu/toolbox24-test"
+        container.engineering._github._token = "ghp_contract_token"
+        with respx.mock(assert_all_called=True) as gh_router:
+            gh_router.post("https://api.github.com/repos/xhashanu/toolbox24-test/issues").mock(
+                return_value=httpx.Response(
+                    201,
+                    json={
+                        "number": 91,
+                        "html_url": "https://github.com/xhashanu/toolbox24-test/issues/91",
+                    },
+                )
+            )
+            gh_router.post(
+                "https://api.github.com/repos/xhashanu/toolbox24-test/actions/workflows/antigravity-autofix.yml/dispatches"
+            ).mock(return_value=httpx.Response(204))
+            push_resp = await client.post(
+                f"/api/v1/bugs/{bid}/trigger-autofix",
+                headers=dash_headers,
+                json={},
+            )
+            assert push_resp.status_code == 200
+            assert push_resp.json()["mode"] == "issue_labeled"
+            assert push_resp.json()["issue_number"] == 91
+
+            disp_resp = await client.post(
+                f"/api/v1/bugs/{bid}/trigger-autofix",
+                headers=dash_headers,
+                json={"workflow_id": "antigravity-autofix.yml", "ref": "main"},
+            )
+            assert disp_resp.status_code == 200
+            assert disp_resp.json()["mode"] == "workflow_dispatch"
+            assert disp_resp.json()["dispatched"] is True
+
         # Binding rejects outreach-only account
         out_acct = await container.workspaces.create_oauth_account(
             label="outreach-rest",

@@ -40,11 +40,18 @@ All browser-use dependencies (`vendor/browser-use`, `vendor/browser-harness`, `v
 oas dev
 ```
 
-### Production (Systemd)
+### Production (Bare-Metal Systemd + Pull-Based GitHub CD)
+See [deploy/CICD_GUIDE.md](deploy/CICD_GUIDE.md) for the complete local & Linux VPS CI/CD setup guide (`gh` CLI release polling, automatic backups, and zero-downtime rollbacks):
+
 ```bash
-sudo cp deploy/systemd/*.service /etc/systemd/system/
+sudo bash deploy/install-server.sh --user hermes --dir /home/hermes/toolbox24-ops/outreach-agent-os --workers 2
+```
+
+Manual systemd unit copy (if installing manually):
+```bash
+sudo cp deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now oas-api oas-mcp oas-worker@1 oas-worker@2 oas-telegram
+sudo systemctl enable --now oas-api oas-mcp oas-worker@1 oas-worker@2 oas-scheduler oas-telegram oas-deploy.timer
 ```
 
 ### Production (Docker Compose)

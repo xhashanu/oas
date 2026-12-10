@@ -37,6 +37,20 @@ class ReleaseControlRequest(BaseModel):
     handoff_action_id: int | None = None
 
 
+class LoadHumanQueueRequest(BaseModel):
+    statuses: list[str] = Field(default_factory=lambda: ["needs_human_action"])
+    action_ids: list[int] | None = None
+    limit: int = Field(default=20, ge=1, le=25)
+
+
+class CompleteTabHandoffRequest(BaseModel):
+    action_id: int | None = None
+    save_domain_session: bool = True
+    enqueue_execution: bool = True
+    auto_advance: bool = True
+    release_if_queue_empty: bool = False
+
+
 class NavigateBrowserRequest(BaseModel):
     action: Literal["goto", "back", "forward", "reload", "new_tab", "activate_tab", "close_tab"] = (
         "goto"
@@ -91,9 +105,10 @@ async def get_browser_status(
 async def get_browser_context(
     request: Request,
     url: str | None = Query(default=None),
+    tab_id: str | None = Query(default=None),
     _principal: Principal = Depends(require_owner_browser_principal),
 ) -> dict[str, Any]:
-    return await get_container(request).shared_browser.get_domain_context(url)
+    return await get_container(request).shared_browser.get_domain_context(url, tab_id=tab_id)
 
 
 @router.post("/take-control")
@@ -122,6 +137,44 @@ async def release_browser_control(
         principal.sub,
         save_domain_session=body.save_domain_session if body else True,
         handoff_action_id=body.handoff_action_id if body else None,
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/load-human-queue")
+async def load_human_browser_queue(
+    request: Request,
+    body: LoadHumanQueueRequest | None = None,
+    principal: Principal = Depends(require_owner_browser_principal),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    payload = body or LoadHumanQueueRequest()
+    return await get_container(request).shared_browser.load_human_queue(
+        principal.sub,
+        statuses=payload.statuses,
+        action_ids=payload.action_ids,
+        limit=payload.limit,
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/tabs/{tab_id}/complete-handoff")
+async def complete_browser_tab_handoff(
+    tab_id: str,
+    request: Request,
+    body: CompleteTabHandoffRequest | None = None,
+    principal: Principal = Depends(require_owner_browser_principal),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    payload = body or CompleteTabHandoffRequest()
+    return await get_container(request).shared_browser.complete_tab_handoff(
+        principal.sub,
+        tab_id=tab_id,
+        action_id=payload.action_id,
+        save_domain_session=payload.save_domain_session,
+        enqueue_execution=payload.enqueue_execution,
+        auto_advance=payload.auto_advance,
+        release_if_queue_empty=payload.release_if_queue_empty,
         correlation_id=corr_id,
     )
 

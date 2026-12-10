@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from oas.config import Settings
 from oas.db.models import BugReport
-from oas.db.uow import UoWFactory
+from oas.db.uow import AsyncUnitOfWork, UoWFactory
 from oas.domain.enums import (
     BugSeverity,
     BugSource,
@@ -19,6 +19,7 @@ from oas.domain.enums import (
 )
 from oas.domain.errors import ConflictError, NotFoundError, ValidationError
 from oas.infra.github_sync import GitHubSyncClient
+from oas.infra.seo_auditor import normalize_audit_url
 from oas.services.goal_service import GoalService
 from oas.services.sync_guard import SyncGuard, SyncOutcome
 
@@ -60,6 +61,82 @@ class EngineeringService:
                 source=source, severity=severity, status=status, limit=limit, offset=offset
             )
 
+    async def _lookup_latest_seo_audit(
+        self, uow: AsyncUnitOfWork, affected_url: str | None
+    ) -> dict[str, Any] | None:
+        if not affected_url or not affected_url.strip():
+            return None
+        clean_url = affected_url.strip()
+        audit: dict[str, Any] | None = await uow.seo_audits.get_latest_for_url(clean_url)
+        if audit is None and clean_url.startswith(("http://", "https://")):
+            norm = normalize_audit_url(clean_url)
+            if norm != clean_url:
+                audit = await uow.seo_audits.get_latest_for_url(norm)
+        return audit
+
+    def _format_issue_body(
+        self,
+        *,
+        bug_id: int | None,
+        description: str,
+        source: str,
+        severity: str,
+        affected_url: str | None,
+        seo_audit: dict[str, Any] | None,
+    ) -> str:
+        sections: list[str] = [description.strip()]
+        repro_lines: list[str] = []
+        if affected_url:
+            repro_lines.append(f"- **Affected URL:** {affected_url}")
+        repro_lines.append(f"- **Source / Severity:** `{source}` / `{severity}`")
+
+        if seo_audit:
+            http_status = seo_audit.get("http_status")
+            if http_status is not None:
+                repro_lines.append(f"- **Live HTTP Status:** `{http_status}`")
+            repro_lines.append(
+                f"- **Latest SEO Audit (#{seo_audit.get('id')}):** "
+                f"overall={seo_audit.get('overall_score')}, geo={seo_audit.get('geo_score')}"
+            )
+            issues_list = seo_audit.get("issues") or []
+            if isinstance(issues_list, list) and issues_list:
+                rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+                sorted_issues = sorted(
+                    [item for item in issues_list if isinstance(item, dict)],
+                    key=lambda item: rank.get(str(item.get("severity") or "medium").lower(), 4),
+                )
+                repro_lines.append("- **Top Failing SEO Rules:**")
+                for finding in sorted_issues[:5]:
+                    f_sev = str(finding.get("severity") or "medium").upper()
+                    f_rule = str(finding.get("rule_id") or "rule")
+                    f_title = str(finding.get("title") or "").strip()
+                    f_fix = str(finding.get("recommended_fix") or "").strip()
+                    line = f"  - `[{f_sev}] {f_rule}`: {f_title}"
+                    if f_fix:
+                        line = f"{line} — *Fix:* {f_fix}"
+                    repro_lines.append(line)
+
+        sections.append("### Reproduction & Diagnostic Context\n" + "\n".join(repro_lines))
+        if bug_id is not None:
+            sections.append(f"OAS Bug ID: #{bug_id} (source: {source}, severity: {severity})")
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _build_issue_labels(
+        *,
+        severity: str,
+        autofix_label: bool = True,
+        extra_labels: list[str] | None = None,
+    ) -> list[str]:
+        out: list[str] = ["bug", severity]
+        if autofix_label:
+            out.append("antigravity-autofix")
+        for lbl in extra_labels or []:
+            clean = lbl.strip()
+            if clean and clean not in out:
+                out.append(clean)
+        return out
+
     async def create_bug(
         self,
         *,
@@ -77,17 +154,25 @@ class EngineeringService:
         if not clean_title:
             raise ValidationError("Bug title must not be empty")
         clean_desc = description.strip() or clean_title
+        clean_url = affected_url.strip() if affected_url else None
 
         gh_issue_number: int | None = None
         gh_issue_url: str | None = None
         if push_to_github:
-            body_md = clean_desc
-            if affected_url:
-                body_md = f"{body_md}\n\nAffected URL: {affected_url}"
+            async with self._uow_factory() as uow:
+                seo_audit = await self._lookup_latest_seo_audit(uow, clean_url)
+            body_md = self._format_issue_body(
+                bug_id=None,
+                description=clean_desc,
+                source=source.value,
+                severity=severity.value,
+                affected_url=clean_url,
+                seo_audit=seo_audit,
+            )
             created_gh = await self._github.create_issue(
                 title=clean_title,
                 body=body_md,
-                labels=["bug", severity.value],
+                labels=self._build_issue_labels(severity=severity.value, autofix_label=True),
             )
             gh_issue_number = int(created_gh["issue_number"])
             gh_issue_url = str(created_gh["issue_url"])
@@ -100,7 +185,7 @@ class EngineeringService:
                     source=source.value,
                     severity=severity.value,
                     status=BugStatus.OPEN.value,
-                    affected_url=affected_url.strip() if affected_url else None,
+                    affected_url=clean_url,
                     github_issue_number=gh_issue_number,
                     github_issue_url=gh_issue_url,
                     created_by=actor_id[:120],
@@ -157,6 +242,8 @@ class EngineeringService:
         self,
         bug_id: int,
         *,
+        autofix_label: bool = True,
+        labels: list[str] | None = None,
         actor_id: str,
         actor_scope: str,
         correlation_id: str,
@@ -169,16 +256,26 @@ class EngineeringService:
                 raise ConflictError(
                     f"Bug #{bug_id} is already linked to GitHub Issue #{bug['github_issue_number']}"
                 )
+            seo_audit = await self._lookup_latest_seo_audit(uow, bug.get("affected_url"))
 
-        body_md = str(bug["description"])
-        if bug.get("affected_url"):
-            body_md = f"{body_md}\n\nAffected URL: {bug['affected_url']}"
-        body_md = f"{body_md}\n\nOAS Bug ID: #{bug_id} (source: {bug['source']})"
+        body_md = self._format_issue_body(
+            bug_id=bug_id,
+            description=str(bug["description"]),
+            source=str(bug["source"]),
+            severity=str(bug["severity"]),
+            affected_url=str(bug["affected_url"]) if bug.get("affected_url") else None,
+            seo_audit=seo_audit,
+        )
+        issue_labels = self._build_issue_labels(
+            severity=str(bug["severity"]),
+            autofix_label=autofix_label,
+            extra_labels=labels,
+        )
 
         created_gh = await self._github.create_issue(
             title=str(bug["title"]),
             body=body_md,
-            labels=["bug", str(bug["severity"])],
+            labels=issue_labels,
         )
 
         async with self._uow_factory() as uow:
@@ -195,10 +292,122 @@ class EngineeringService:
                 action="bug.pushed_github",
                 entity_type="bug_report",
                 entity_id=bug_id,
-                after=created_gh,
+                after={**created_gh, "labels": issue_labels},
             )
             await uow.outbox.emit("ws.broadcast", {"type": "bug.updated", "payload": updated})
         return updated
+
+    async def push_open_bugs_to_github(
+        self,
+        *,
+        bug_ids: list[int] | None = None,
+        autofix_label: bool = True,
+        limit: int = 20,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        if not self._github.is_configured:
+            raise ValidationError("OAS_GITHUB_REPO and OAS_GITHUB_TOKEN must be configured")
+
+        target_ids: list[int] = []
+        skipped_ids: list[int] = []
+        async with self._uow_factory() as uow:
+            if bug_ids is not None:
+                for bid in bug_ids:
+                    row = await uow.bugs.get_by_id(int(bid))
+                    if row is None or row.get("github_issue_number"):
+                        skipped_ids.append(int(bid))
+                    elif row.get("status") not in {
+                        BugStatus.RESOLVED.value,
+                        BugStatus.WONTFIX.value,
+                    }:
+                        target_ids.append(int(bid))
+                    else:
+                        skipped_ids.append(int(bid))
+            else:
+                rows, _ = await uow.bugs.list_filtered(limit=max(1, limit) * 2, offset=0)
+                for row in rows:
+                    if row.get("github_issue_number") is not None:
+                        continue
+                    if row.get("status") in {
+                        BugStatus.OPEN.value,
+                        BugStatus.TRIAGED.value,
+                        BugStatus.IN_PROGRESS.value,
+                    }:
+                        target_ids.append(int(row["id"]))
+                        if len(target_ids) >= limit:
+                            break
+
+        pushed: list[dict[str, Any]] = []
+        for bid in target_ids:
+            try:
+                res = await self.push_bug_to_github(
+                    bid,
+                    autofix_label=autofix_label,
+                    actor_id=actor_id,
+                    actor_scope=actor_scope,
+                    correlation_id=f"{correlation_id}-{bid}",
+                )
+                pushed.append(res)
+            except ConflictError:
+                skipped_ids.append(bid)
+
+        return {"pushed": pushed, "count": len(pushed), "skipped_ids": skipped_ids}
+
+    async def trigger_bug_autofix(
+        self,
+        bug_id: int,
+        *,
+        workflow_id: str = "antigravity-autofix.yml",
+        ref: str = "main",
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        bug = await self._get_bug_or_raise(bug_id)
+        if bug.get("status") in {BugStatus.RESOLVED.value, BugStatus.WONTFIX.value}:
+            raise ConflictError(f"Bug #{bug_id} is already {bug['status']}")
+
+        issue_num = bug.get("github_issue_number")
+        if issue_num is None:
+            pushed = await self.push_bug_to_github(
+                bug_id,
+                autofix_label=True,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                correlation_id=correlation_id,
+            )
+            return {
+                "mode": "issue_labeled",
+                "workflow": workflow_id,
+                "ref": ref,
+                "issue_number": int(pushed["github_issue_number"]),
+                "bug": pushed,
+            }
+
+        dispatch_res = await self._github.trigger_workflow_dispatch(
+            workflow_id,
+            ref=ref,
+            inputs={"issue_number": str(issue_num)},
+        )
+        async with self._uow_factory() as uow:
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="bug.autofix_dispatched",
+                entity_type="bug_report",
+                entity_id=bug_id,
+                after={"issue_number": int(issue_num), **dispatch_res},
+            )
+            await uow.outbox.emit("ws.broadcast", {"type": "bug.updated", "payload": bug})
+        return {
+            "mode": "workflow_dispatch",
+            "issue_number": int(issue_num),
+            "bug": bug,
+            **dispatch_res,
+        }
 
     async def link_bug_to_goal(
         self,
@@ -371,8 +580,42 @@ class EngineeringService:
                             prs_created += 1
                         else:
                             prs_updated += 1
-                        if pr["status"] == "merged":
-                            pr_id_int = int(pr_row["id"])
+                        pr_id_int = int(pr_row["id"])
+                        pr_status = str(pr["status"])
+                        if pr_status in {"open", "draft", "merged"}:
+                            matched_bugs: dict[int, dict[str, Any]] = {}
+                            for ref_issue_num in pr.get("referenced_issue_numbers") or []:
+                                linked_bug = await uow.bugs.get_by_github_issue_number(
+                                    int(ref_issue_num)
+                                )
+                                if linked_bug is not None:
+                                    matched_bugs[int(linked_bug["id"])] = linked_bug
+                            for ref_bug_id in pr.get("referenced_oas_bug_ids") or []:
+                                linked_bug = await uow.bugs.get_by_id(int(ref_bug_id))
+                                if linked_bug is not None:
+                                    matched_bugs[int(linked_bug["id"])] = linked_bug
+                            for matched_id, matched_bug in matched_bugs.items():
+                                cur_status = str(matched_bug.get("status") or "")
+                                next_status = (
+                                    BugStatus.PR_OPENED.value
+                                    if cur_status
+                                    in {
+                                        BugStatus.OPEN.value,
+                                        BugStatus.TRIAGED.value,
+                                        BugStatus.IN_PROGRESS.value,
+                                    }
+                                    else cur_status
+                                )
+                                if (
+                                    matched_bug.get("linked_pr_id") != pr_id_int
+                                    or next_status != cur_status
+                                ):
+                                    await uow.bugs.update_fields(
+                                        matched_id,
+                                        linked_pr_id=pr_id_int,
+                                        status=next_status,
+                                    )
+                        if pr_status == "merged":
                             bugs_resolved += await uow.bugs.resolve_for_merged_pr(pr_id_int)
                             merged_ts = pr_row.get("merged_at") or pr.get("merged_at")
                             if merged_ts is not None:

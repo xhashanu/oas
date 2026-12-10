@@ -289,8 +289,7 @@ async def test_backlinks_profile_making_automation_retry_and_free_browse(
     from oas.infra.browser_use_adapter import BrowserActionResult
 
     migrated_settings.browser_use_enabled = True
-    migrated_settings.browser_use_unlimited = True
-    migrated_settings.browser_use_mode = "auto"
+    migrated_settings.browser_use_driver = "auto"
     migrated_settings.browser_use_daily_limit = 0
     migrated_settings.backlink_screenshots_dir = tmp_path / "shots"
     migrated_settings.brand_kit_assets_dir = tmp_path / "brand_assets"
@@ -316,13 +315,13 @@ async def test_backlinks_profile_making_automation_retry_and_free_browse(
             headers=dash_headers,
             json={
                 "browser_use_enabled": True,
-                "browser_use_unlimited": True,
-                "browser_use_mode": "auto",
+                "browser_use_driver": "auto",
                 "browser_use_daily_limit": 0,
             },
         )
         assert cfg_resp.status_code == 200
-        assert cfg_resp.json()["browser_use_unlimited"] is True
+        assert cfg_resp.json()["browser_use_daily_limit"] == 0
+        assert cfg_resp.json()["browser_use_driver"] == "auto"
 
         # All 11 funnels are implemented and expose unlimited browser quota state
         stats_resp = await client.get("/api/v1/backlinks/stats", headers=dash_headers)

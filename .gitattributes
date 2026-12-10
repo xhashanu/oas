@@ -1,0 +1,6 @@
+# Enforce LF line endings for Linux deployment scripts, systemd units, and GitHub workflows
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+.github/workflows/*.yml text eol=lf
+*.ps1 text eol=crlf

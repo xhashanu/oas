@@ -1059,6 +1059,114 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         return _json_dumps(res)
 
     @safe_tool()
+    async def backlinks_action_preview(action_id: int) -> str:
+        """Run .env LLM browser-use dry-run preview on a browser action (pending_approval/needs_human)."""
+        res = await container.backlinks.prepare_browser_preview(
+            action_id,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-backlinks-preview"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def backlinks_action_execute(action_id: int) -> str:
+        """Execute an owner-approved backlink action (enforces GuardrailPolicyEngine / Tier 1 RBAC)."""
+        res = await container.backlinks.execute_action(
+            action_id,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-backlinks-execute"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_session_open(
+        url: str | None = None,
+        action_id: int | None = None,
+    ) -> str:
+        """Open a direct SSRF-guarded CDP browser session so Hermes drives with its own reasoning (zero extra LLM cost)."""
+        res = await container.backlinks.hermes_browser_open(
+            url=url,
+            action_id=action_id,
+            actor_id=agent_actor,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_session_inspect(
+        session_id: str,
+        capture_screenshot: bool = False,
+    ) -> str:
+        """Inspect URL, title, visible text, form controls/selectors, and CAPTCHA signals in an active Hermes browser session."""
+        res = await container.backlinks.hermes_browser_inspect(
+            session_id,
+            capture_screenshot=capture_screenshot,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_session_act(
+        session_id: str,
+        action: str,
+        selector: str | None = None,
+        value: str | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        key: str | None = None,
+        url: str | None = None,
+        wait_seconds: float = 1.0,
+    ) -> str:
+        """Perform one guarded browser action (goto, fill, select, click, press, scroll, wait); blocks CAPTCHA clicks."""
+        res = await container.backlinks.hermes_browser_act(
+            session_id,
+            action=action,
+            selector=selector,
+            value=value,
+            x=x,
+            y=y,
+            key=key,
+            url=url,
+            wait_seconds=wait_seconds,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_session_fetch_otp(
+        session_id: str,
+        hint: str = "",
+    ) -> str:
+        """Poll Workspace Gmail OTP code or allowed-domain verification link via scoped WorkspaceOtpBroker."""
+        res = await container.backlinks.hermes_browser_fetch_otp(
+            session_id,
+            hint=hint,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def browser_session_close(
+        session_id: str,
+        outcome: str = "completed",
+        result_url: str | None = None,
+        needs_human_reason: str | None = None,
+        summary: str | None = None,
+        detected_fields: list[str] | None = None,
+    ) -> str:
+        """Close Hermes browser session, persist encrypted cookies & screenshot, and update action status within Tier 1 RBAC."""
+        res = await container.backlinks.hermes_browser_finish(
+            session_id,
+            outcome=outcome,
+            result_url=result_url,
+            needs_human_reason=needs_human_reason,
+            summary=summary,
+            detected_fields=detected_fields,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-browser-close"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
     async def domains_list(
         status: str = "all",
         site_type: str = "all",

@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll GitHub Releases every 2 minutes for OAS bare-metal deployment
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+RandomizedDelaySec=10s
+Persistent=true
+Unit=oas-deploy.service
+
+[Install]
+WantedBy=timers.target

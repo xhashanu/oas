@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from oas.domain.enums import (
     AccountAuthType,
@@ -45,34 +45,18 @@ class RuntimeConfig(BaseModel):
     quiet_hours_start_hour: int = Field(default=22, ge=0, le=23)
     quiet_hours_end_hour: int = Field(default=7, ge=0, le=23)
     browser_use_enabled: bool = True
-    browser_use_unlimited: bool = False
-    browser_use_mode: Literal["agent"] = "agent"
-    browser_use_llm_provider: Literal["gemini", "openai", "anthropic", "ollama", "browser_use"] = "gemini"
-    browser_use_llm_model: str = "gemini-2.5-flash"
+    browser_use_driver: Literal["auto", "env_llm", "hermes", "human"] = "auto"
     browser_use_headless: bool = True
-    browser_use_vision_enabled: bool = True
     browser_use_otp_enabled: bool = True
     browser_use_otp_account_label: str | None = None
     browser_use_allow_password_signup: bool = False
-    browser_use_non_captcha_max_retries: int = Field(default=2, ge=0, le=5)
-    browser_use_session_ttl_hours: int = Field(default=72, ge=1, le=720)
-    browser_use_daily_limit: int = Field(default=15, ge=0, le=100000)
-    brand_profile_daily_limit: int = Field(default=15, ge=0, le=10000)
-    directory_daily_limit: int = Field(default=8, ge=0, le=10000)
-    contact_form_daily_limit: int = Field(default=10, ge=0, le=10000)
-    github_pr_daily_limit: int = Field(default=3, ge=0, le=1000)
-    listicle_daily_limit: int = Field(default=10, ge=0, le=10000)
+    browser_use_daily_limit: int = Field(default=0, ge=0, le=100000)
     funnel_auto_discover_enabled: bool = False
     funnel_auto_preview_enabled: bool = True
     funnel_auto_execute_approved: bool = True
     funnel_auto_approve_safe_directories: bool = False
     auto_execute_awesome_draft_prs: bool = False
     auto_execute_canonical_syndication_drafts: bool = False
-
-    @field_validator("browser_use_mode", mode="before")
-    @classmethod
-    def _normalize_browser_use_mode(cls, v: Any) -> str:
-        return "agent"
 
     @model_validator(mode="after")
     def _validate_gaps(self) -> RuntimeConfig:
@@ -163,7 +147,6 @@ class PolicyContext(BaseModel):
     backlink_embed_has_nofollow: bool = True
     backlink_gsc_indexed_days: int | None = None
     backlink_is_draft_pr: bool = False
-    backlink_funnel_used_today: int = 0
     backlink_browser_used_today: int = 0
 
 

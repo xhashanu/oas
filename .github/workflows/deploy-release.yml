@@ -1,0 +1,198 @@
+name: Build & Publish Production Release
+
+on:
+  push:
+    branches: [production]
+    tags:
+      - "deploy-*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (defaults to prod-YYYYMMDD-HHMMSS-<sha>)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark as prerelease (skips auto-latest promotion)"
+        required: false
+        type: boolean
+        default: false
+      notes:
+        description: "Optional deployment release notes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-release
+  cancel-in-progress: false
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.lock
+          pip install --no-deps -e .
+      - name: Validate deploy scripts
+        run: |
+          bash -n deploy/setup.sh deploy/server-deploy.sh deploy/install-server.sh
+          python -m py_compile deploy/webhook-listener.py
+      - name: Lint with ruff
+        run: ruff check src tests migrations
+      - name: Typecheck with mypy
+        run: mypy --strict src/oas
+      - name: Run test suite
+        run: pytest tests/ -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+      - name: Typecheck frontend
+        run: npm --prefix frontend run typecheck
+      - name: Build frontend bundle
+        run: npm --prefix frontend run build
+      - name: Verify Astryx build health
+        working-directory: frontend
+        run: npx astryx doctor --built ../src/oas/transport/api/static
+      - name: Package built frontend bundle
+        run: |
+          mkdir -p dist-release
+          tar -C src/oas/transport/api -czf dist-release/oas-frontend-static.tar.gz static
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oas-frontend-static
+          path: dist-release/oas-frontend-static.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: oas-frontend-static
+          path: dist-release
+      - name: Generate release manifest and checksums
+        id: meta
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          STAMP="$(date -u +%Y%m%d-%H%M%S)"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="prod-${STAMP}-${SHORT_SHA}"
+          fi
+
+          python3 - "$TAG" "$SHORT_SHA" <<'PY'
+          import json
+          import os
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag, short_sha = sys.argv[1], sys.argv[2]
+          versions = sorted(p.stem for p in Path("migrations/versions").glob("*.py"))
+          manifest = {
+              "schema_version": 1,
+              "tag": tag,
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "ref": os.environ["GITHUB_REF"],
+              "ref_name": os.environ["GITHUB_REF_NAME"],
+              "commit_sha": os.environ["GITHUB_SHA"],
+              "short_sha": short_sha,
+              "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "latest_migration": versions[-1] if versions else None,
+              "migration_count": len(versions),
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "workflow_run_url": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+          }
+          Path("dist-release/deploy-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          (
+            cd dist-release
+            sha256sum oas-frontend-static.tar.gz deploy-manifest.json > SHA256SUMS.txt
+          )
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          LATEST_FLAG="--latest"
+          PRE_FLAG=""
+          if [[ "$INPUT_PRERELEASE" == "true" ]]; then
+            LATEST_FLAG="--latest=false"
+            PRE_FLAG="--prerelease"
+          fi
+
+          NOTES_FILE="dist-release/RELEASE_NOTES.md"
+          {
+            printf '## OAS Bare-Metal Release `%s`\n\n' "$TAG"
+            printf -- '- **Commit:** `%s`\n' "$GITHUB_SHA"
+            printf -- '- **Source Ref:** `%s`\n' "$REF_NAME"
+            printf -- '- **Workflow Run:** %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            if [[ -n "$INPUT_NOTES" ]]; then
+              printf '\n### Notes\n%s\n' "$INPUT_NOTES"
+            fi
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist-release/oas-frontend-static.tar.gz \
+              dist-release/deploy-manifest.json \
+              dist-release/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist-release/oas-frontend-static.tar.gz \
+              dist-release/deploy-manifest.json \
+              dist-release/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" \
+              --title "OAS $TAG ($SHORT_SHA)" \
+              --notes-file "$NOTES_FILE" \
+              $LATEST_FLAG $PRE_FLAG
+          fi

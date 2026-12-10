@@ -511,8 +511,10 @@ class WorkerRuntime:
             )
 
         if job_type == "backlink_execute_action":
+            raw_tab_id = payload.get("tab_id")
             return await self._c.backlinks.execute_action(
                 int(payload["action_id"]),
+                preferred_tab_id=str(raw_tab_id).strip() if raw_tab_id else None,
                 actor_id=f"worker:{self._worker_id}",
                 actor_scopes={"worker"},
                 correlation_id=f"job:{job_id}",

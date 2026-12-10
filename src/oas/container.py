@@ -15,6 +15,7 @@ from oas.infra.ga4_client import Ga4Client
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
 from oas.infra.gsc_client import GscClient
+from oas.infra.hermes_browser_driver import HermesBrowserDriver
 from oas.infra.http_safe import SafeHttpClient
 from oas.infra.lychee_adapter import LycheeAdapter
 from oas.infra.pagespeed_client import PageSpeedClient
@@ -81,6 +82,7 @@ class ServiceContainer:
     ops_sync: WorkspaceOpsSyncClient
     github: GitHubSyncClient
     browser_use: BrowserUseAdapter
+    hermes_browser: HermesBrowserDriver
     shared_browser: SharedBrowserService
     auth: AuthService
     config: ConfigService
@@ -107,6 +109,7 @@ class ServiceContainer:
     health: HealthService
 
     async def close(self) -> None:
+        await self.hermes_browser.close_all()
         await self.shared_browser.manager.shutdown()
         if isinstance(self.catalog, MariaDBCatalogAdapter):
             await self.catalog.close()
@@ -211,6 +214,15 @@ def build_container(
         bus=bus,
         vault=vault,
     )
+    hermes_browser_driver = HermesBrowserDriver(
+        settings=cfg,
+        uow_factory=uow_factory,
+        browser_use=browser_use_adapter,
+        politeness=discovery_politeness,
+        shared_browser_manager=shared_browser_mgr,
+        shared_browser_service=shared_browser_svc,
+        gmail_client=gmail,
+    )
 
     auth_svc = AuthService(cfg, bus)
     config_svc = ConfigService(uow_factory, config_store, bus, settings=cfg)
@@ -257,6 +269,7 @@ def build_container(
         lychee=lychee_adapter,
         catalog=catalog,
         browser_use=browser_use_adapter,
+        hermes_browser=hermes_browser_driver,
         github_sync=github_client,
         politeness=discovery_politeness,
         gmail_client=gmail,
@@ -374,6 +387,7 @@ def build_container(
         ops_sync=ops_sync_client,
         github=github_client,
         browser_use=browser_use_adapter,
+        hermes_browser=hermes_browser_driver,
         shared_browser=shared_browser_svc,
         auth=auth_svc,
         config=config_svc,

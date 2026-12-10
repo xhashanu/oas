@@ -1,0 +1,25 @@
+[Unit]
+Description=OAS v2.0 Leader-Elected Fallback Cron Scheduler
+After=network.target redis.service oas-api.service
+Wants=redis.service
+
+[Service]
+Type=simple
+User=hermes
+Group=hermes
+WorkingDirectory=/home/hermes/toolbox24-ops/outreach-agent-os
+EnvironmentFile=-/home/hermes/toolbox24-ops/outreach-agent-os/.env
+ExecStart=/home/hermes/toolbox24-ops/outreach-agent-os/.venv/bin/oas scheduler
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/hermes/toolbox24-ops/logs/scheduler.log
+StandardError=append:/home/hermes/toolbox24-ops/logs/scheduler.log
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/hermes/toolbox24-ops
+
+[Install]
+WantedBy=multi-user.target

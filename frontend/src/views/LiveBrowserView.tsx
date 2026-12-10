@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Check,
   ClipboardCopy,
   Globe,
   Hand,
@@ -47,6 +48,8 @@ export interface LiveBrowserIntent {
   url?: string;
   actionId?: number;
   autoTakeControl?: boolean;
+  mode?: "load_human_queue";
+  includeFailed?: boolean;
 }
 
 function mouseButtonName(button: number): string {
@@ -86,33 +89,70 @@ export function LiveBrowserView({
   const [vaultPassword, setVaultPassword] = useState("");
   const [savingVault, setSavingVault] = useState(false);
 
-  // Hand-off to bot selector
+  // Hand-off to bot selector & multi-tab verification queue
   const [handoffActionId, setHandoffActionId] = useState<string>("");
+  const [includeFailedInQueue, setIncludeFailedInQueue] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const novncContainerRef = useRef<HTMLDivElement | null>(null);
   const cdpWsRef = useRef<WebSocket | null>(null);
   const rfbRef = useRef<RFB | null>(null);
   const lastControlModeRef = useRef<boolean | null>(null);
+  const lastActiveTabIdRef = useRef<string>("");
 
   const leaseState = status?.lease?.lease_state ?? "idle";
   const isHumanControl = leaseState === "human_control";
   const isBotControl = leaseState === "bot_control";
   const activeUrl = status?.active_tab?.url || status?.lease?.current_url || "";
+  const activeTabId = status?.active_tab?.id ?? "";
+
+  const tabBindings = useMemo(() => status?.tab_bindings ?? {}, [status?.tab_bindings]);
+  const bindingList = useMemo(() => {
+    const tabOrder = new Map((status?.tabs ?? []).map((t, idx) => [t.id, idx]));
+    return Object.values(tabBindings).sort(
+      (a, b) => (tabOrder.get(a.tab_id) ?? 999) - (tabOrder.get(b.tab_id) ?? 999)
+    );
+  }, [tabBindings, status?.tabs]);
+  const activeBinding = activeTabId ? tabBindings[activeTabId] : undefined;
+  const awaitingBindings = useMemo(
+    () => bindingList.filter((b) => b.queue_state === "awaiting_human"),
+    [bindingList]
+  );
+  const enqueuedBindings = useMemo(
+    () => bindingList.filter((b) => b.queue_state === "enqueued"),
+    [bindingList]
+  );
 
   const loadStatus = useCallback(async () => {
     try {
       const next = await api.getBrowserStatus();
       setStatus(next);
+      const nextTabId = next.active_tab?.id || "";
       const tabUrl = next.active_tab?.url || next.lease.current_url || "";
-      if (tabUrl && tabUrl !== "about:blank") {
-        setAddressInput((prev) => (prev ? prev : tabUrl));
+      const tabChanged = Boolean(nextTabId && nextTabId !== lastActiveTabIdRef.current);
+      if (nextTabId) {
+        lastActiveTabIdRef.current = nextTabId;
       }
-      const ctx = await api.getBrowserContext(tabUrl || undefined).catch(() => null);
+      if (tabUrl && tabUrl !== "about:blank") {
+        setAddressInput((prev) => (tabChanged || !prev ? tabUrl : prev));
+      }
+      const ctx = await api
+        .getBrowserContext(tabUrl || undefined, nextTabId || undefined)
+        .catch(() => null);
       if (ctx) {
         setContext(ctx);
-        if (ctx.actions.length > 0) {
-          setHandoffActionId((prev) => prev || String(ctx.actions[0].id));
+        const tabBinding = nextTabId ? next.tab_bindings?.[nextTabId] : undefined;
+        const primaryActionId = ctx.bound_action?.id ?? tabBinding?.action_id;
+        if (primaryActionId) {
+          setHandoffActionId(String(primaryActionId));
+        } else if (ctx.actions.length > 0) {
+          setHandoffActionId((prev) =>
+            prev && ctx.actions.some((a) => String(a.id) === prev)
+              ? prev
+              : String(ctx.actions[0].id)
+          );
+        } else {
+          setHandoffActionId("");
         }
       }
     } catch (err) {
@@ -128,11 +168,44 @@ export function LiveBrowserView({
     return () => window.clearInterval(timer);
   }, [loadStatus]);
 
-  // Apply external intent ("Open in Live Browser" from BacklinkFunnels / Prospects)
+  // Apply external intent ("Open in Live Browser" / "Load Needs-Human Tabs" from BacklinkFunnels)
   useEffect(() => {
     if (!initialIntent) return;
     const intent = initialIntent;
     onClearInitialIntent?.();
+    if (intent.mode === "load_human_queue") {
+      const incFailed = Boolean(intent.includeFailed);
+      setIncludeFailedInQueue(incFailed);
+      setBusy(true);
+      api
+        .loadHumanBrowserQueue({
+          statuses: incFailed ? ["needs_human_action", "failed"] : ["needs_human_action"],
+          action_ids: intent.actionId ? [intent.actionId] : undefined,
+        })
+        .then((res) => {
+          setStatus(res.status);
+          if (res.status.active_tab?.id) {
+            lastActiveTabIdRef.current = res.status.active_tab.id;
+          }
+          if (res.status.active_tab?.url && res.status.active_tab.url !== "about:blank") {
+            setAddressInput(res.status.active_tab.url);
+          }
+          onNotify(
+            res.loaded_count > 0
+              ? `Loaded ${res.loaded_count} verification tab(s) into Live Browser`
+              : "No matching needs-human tasks found to load"
+          );
+          void loadStatus();
+        })
+        .catch((err) => {
+          onNotify(
+            err instanceof Error ? err.message : "Failed to load verification tabs",
+            "error"
+          );
+        })
+        .finally(() => setBusy(false));
+      return;
+    }
     if (intent.url) {
       setAddressInput(intent.url);
     }
@@ -145,22 +218,25 @@ export function LiveBrowserView({
         .takeBrowserControl({ url: intent.url, action_id: intent.actionId })
         .then((next) => {
           setStatus(next);
+          if (next.active_tab?.id) {
+            lastActiveTabIdRef.current = next.active_tab.id;
+          }
           if (intent.url) setAddressInput(intent.url);
           onNotify("Live Browser control claimed");
+          void loadStatus();
         })
         .catch((err) => {
           onNotify(err instanceof Error ? err.message : "Failed to claim control", "error");
         })
         .finally(() => setBusy(false));
     }
-  }, [initialIntent, onClearInitialIntent, onNotify]);
+  }, [initialIntent, onClearInitialIntent, onNotify, loadStatus]);
 
   // Reconnect WS stream whenever enabled/mode/running changes OR lease_state crosses human_control <-> observer
   const controlBool = isHumanControl;
   const browserEnabled = Boolean(status?.enabled);
   const browserMode = status?.mode ?? "cdp_screencast";
   const browserRunning = Boolean(status?.running);
-  const activeTabId = status?.active_tab?.id ?? "";
 
   useEffect(() => {
     if (!browserEnabled || !browserRunning) {
@@ -294,10 +370,88 @@ export function LiveBrowserView({
       onNotify(
         withHandoffActionId
           ? `Handed off to bot for Action #${withHandoffActionId}`
+          : enqueuedBindings.length > 0
+          ? `Released browser control — agent worker taking over ${enqueuedBindings.length} queued tab(s)`
           : "Released browser control and saved session cookies"
       );
+      void loadStatus();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Release failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadHumanQueue = async (includeFailedOverride?: boolean) => {
+    const useFailed = includeFailedOverride ?? includeFailedInQueue;
+    setBusy(true);
+    try {
+      const res = await api.loadHumanBrowserQueue({
+        statuses: useFailed ? ["needs_human_action", "failed"] : ["needs_human_action"],
+      });
+      setStatus(res.status);
+      if (res.status.active_tab?.id) {
+        lastActiveTabIdRef.current = res.status.active_tab.id;
+      }
+      const nextUrl = res.status.active_tab?.url || res.status.lease.current_url || "";
+      if (nextUrl && nextUrl !== "about:blank") {
+        setAddressInput(nextUrl);
+      }
+      const ctx = await api
+        .getBrowserContext(nextUrl || undefined, res.status.active_tab?.id || undefined)
+        .catch(() => null);
+      if (ctx) setContext(ctx);
+      onNotify(
+        res.loaded_count > 0
+          ? `Loaded ${res.loaded_count} verification tab(s) — verify each tab and click Mark Done & Enqueue`
+          : "No matching needs-human tasks found"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to load verification tabs", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompleteTabHandoff = async (targetTabId?: string, actionIdOverride?: number) => {
+    const tabIdToComplete = targetTabId || activeTabId;
+    if (!tabIdToComplete) {
+      onNotify("No active tab selected to mark done", "error");
+      return;
+    }
+    const binding = tabBindings[tabIdToComplete];
+    const chosenActionId =
+      actionIdOverride ??
+      binding?.action_id ??
+      (handoffActionId ? Number(handoffActionId) : undefined);
+    setBusy(true);
+    try {
+      const res = await api.completeBrowserTabHandoff(tabIdToComplete, {
+        action_id: chosenActionId,
+        save_domain_session: true,
+        enqueue_execution: true,
+        auto_advance: true,
+        release_if_queue_empty: false,
+      });
+      setStatus(res.status);
+      if (res.status.active_tab?.id) {
+        lastActiveTabIdRef.current = res.status.active_tab.id;
+      }
+      const nextUrl = res.status.active_tab?.url || res.status.lease.current_url || "";
+      if (nextUrl && nextUrl !== "about:blank") {
+        setAddressInput(nextUrl);
+      }
+      const ctx = await api
+        .getBrowserContext(nextUrl || undefined, res.status.active_tab?.id || undefined)
+        .catch(() => null);
+      if (ctx) setContext(ctx);
+      onNotify(
+        res.remaining_count > 0
+          ? `Action #${res.action.id} marked done & enqueued (${res.remaining_count} tab(s) remaining)`
+          : `Action #${res.action.id} marked done & enqueued — click Finish & Start Agent Queue when ready`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to mark tab done", "error");
     } finally {
       setBusy(false);
     }
@@ -311,10 +465,18 @@ export function LiveBrowserView({
     try {
       const res = await api.navigateBrowser({ action, ...opts });
       setStatus(res.status);
+      if (res.status.active_tab?.id) {
+        lastActiveTabIdRef.current = res.status.active_tab.id;
+      }
       if (res.status.active_tab?.url && res.status.active_tab.url !== "about:blank") {
         setAddressInput(res.status.active_tab.url);
       }
-      const ctx = await api.getBrowserContext(res.status.active_tab?.url || undefined).catch(() => null);
+      const ctx = await api
+        .getBrowserContext(
+          res.status.active_tab?.url || undefined,
+          res.status.active_tab?.id || undefined
+        )
+        .catch(() => null);
       if (ctx) setContext(ctx);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Navigation failed", "error");
@@ -606,6 +768,19 @@ export function LiveBrowserView({
                   </form>
 
                   <HStack gap={2} align="center" wrap="wrap">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      isLoading={busy}
+                      isDisabled={!status?.enabled}
+                      icon={<Monitor className="w-3.5 h-3.5" />}
+                      label={
+                        bindingList.length > 0
+                          ? `Sync Verification Tabs (${bindingList.length})`
+                          : "Load Needs-Human Tabs"
+                      }
+                      onClick={() => void handleLoadHumanQueue()}
+                    />
                     {!isHumanControl && (
                       <Button
                         variant={isBotControl ? "destructive" : "primary"}
@@ -619,6 +794,21 @@ export function LiveBrowserView({
                     )}
                     {isHumanControl && (
                       <>
+                        {activeBinding && activeBinding.queue_state === "awaiting_human" && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            isLoading={busy}
+                            icon={<Check className="w-3.5 h-3.5" />}
+                            label={`Mark #${activeBinding.action_id} Done & Next`}
+                            onClick={() =>
+                              void handleCompleteTabHandoff(
+                                activeBinding.tab_id,
+                                activeBinding.action_id
+                              )
+                            }
+                          />
+                        )}
                         <Button
                           variant="secondary"
                           size="sm"
@@ -627,7 +817,7 @@ export function LiveBrowserView({
                           label="Save Login to Vault"
                           onClick={openVaultCaptureModal}
                         />
-                        {handoffActionId && (
+                        {handoffActionId && !activeBinding && (
                           <Button
                             variant="primary"
                             size="sm"
@@ -638,10 +828,15 @@ export function LiveBrowserView({
                           />
                         )}
                         <Button
-                          variant="secondary"
+                          variant={enqueuedBindings.length > 0 ? "primary" : "secondary"}
                           size="sm"
                           isLoading={busy}
-                          label="Release Control"
+                          icon={enqueuedBindings.length > 0 ? <Bot className="w-3.5 h-3.5" /> : undefined}
+                          label={
+                            enqueuedBindings.length > 0
+                              ? `Finish & Start Agent Queue (${enqueuedBindings.length})`
+                              : "Release Control"
+                          }
                           onClick={() => void handleRelease()}
                         />
                       </>
@@ -653,15 +848,37 @@ export function LiveBrowserView({
                 <HStack gap={1.5} align="center" wrap="wrap">
                   {(status?.tabs ?? []).map((t) => {
                     const isActive = status?.active_tab?.id === t.id;
+                    const binding = tabBindings[t.id];
+                    const tabLabel = binding
+                      ? `#${binding.action_id} · ${binding.target_domain}`.slice(0, 28)
+                      : (t.title || t.url || "Tab").slice(0, 28);
                     return (
                       <HStack key={t.id} gap={1} align="center">
                         <Button
                           variant={isActive ? "primary" : "secondary"}
                           size="sm"
                           isDisabled={!isHumanControl || busy}
-                          label={(t.title || t.url || "Tab").slice(0, 28)}
+                          label={tabLabel}
                           onClick={() => void handleNav("activate_tab", { tab_id: t.id })}
                         />
+                        {binding && (
+                          <Badge
+                            variant={
+                              binding.queue_state === "enqueued"
+                                ? "success"
+                                : binding.queue_state === "verified"
+                                ? "neutral"
+                                : "warning"
+                            }
+                            label={
+                              binding.queue_state === "enqueued"
+                                ? "Queued"
+                                : binding.queue_state === "verified"
+                                ? "Done"
+                                : "Verify"
+                            }
+                          />
+                        )}
                         {(status?.tabs.length ?? 0) > 1 && isHumanControl && (
                           <Button
                             variant="ghost"
@@ -878,6 +1095,146 @@ export function LiveBrowserView({
                         )}
                       </VStack>
                     </Section>
+
+                    {/* Human Verification Queue */}
+                    <VStack gap={2}>
+                      <HStack justify="between" align="center">
+                        <Text type="label">Human Verification Queue</Text>
+                        <HStack gap={1} align="center">
+                          <Badge variant="warning" label={`${awaitingBindings.length} Verify`} />
+                          <Badge variant="success" label={`${enqueuedBindings.length} Queued`} />
+                        </HStack>
+                      </HStack>
+                      <HStack gap={1.5} align="center" wrap="wrap">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          isLoading={busy}
+                          isDisabled={!status?.enabled}
+                          label="Load Queue"
+                          onClick={() => void handleLoadHumanQueue()}
+                        />
+                        <Button
+                          variant={includeFailedInQueue ? "primary" : "ghost"}
+                          size="sm"
+                          isDisabled={busy || !status?.enabled}
+                          label={includeFailedInQueue ? "With Failed: ON" : "+ Failed"}
+                          onClick={() => {
+                            const nextVal = !includeFailedInQueue;
+                            setIncludeFailedInQueue(nextVal);
+                          }}
+                        />
+                      </HStack>
+                      {activeBinding && (
+                        <Section variant="muted" padding={3}>
+                          <VStack gap={2}>
+                            <HStack justify="between" align="center" gap={2}>
+                              <Text type="label">
+                                Active Tab: #{activeBinding.action_id} · {activeBinding.target_domain}
+                              </Text>
+                              <Badge
+                                variant={activeBinding.queue_state === "enqueued" ? "success" : "warning"}
+                                label={activeBinding.queue_state === "enqueued" ? "Queued" : "Verify"}
+                              />
+                            </HStack>
+                            <Text type="supporting" color="secondary">
+                              {activeBinding.needs_human_reason ||
+                                `Verify login / challenge on ${activeBinding.target_domain}, then mark done to queue the agent worker for this exact tab.`}
+                            </Text>
+                            {activeBinding.queue_state === "awaiting_human" && isHumanControl && (
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                isLoading={busy}
+                                icon={<Check className="w-3.5 h-3.5" />}
+                                label="Mark Done & Enqueue"
+                                onClick={() =>
+                                  void handleCompleteTabHandoff(
+                                    activeBinding.tab_id,
+                                    activeBinding.action_id
+                                  )
+                                }
+                              />
+                            )}
+                          </VStack>
+                        </Section>
+                      )}
+                      {bindingList.length > 0 ? (
+                        <VStack gap={1.5}>
+                          {bindingList.map((b) => {
+                            const isCurrent = b.tab_id === activeTabId;
+                            return (
+                              <Section key={b.tab_id} variant="muted" padding={2}>
+                                <HStack justify="between" align="center" gap={2}>
+                                  <VStack gap={0.5}>
+                                    <HStack gap={1} align="center">
+                                      <Button
+                                        variant={isCurrent ? "primary" : "ghost"}
+                                        size="sm"
+                                        isDisabled={!isHumanControl || busy}
+                                        label={`#${b.action_id} · ${b.target_domain}`}
+                                        onClick={() =>
+                                          void handleNav("activate_tab", { tab_id: b.tab_id })
+                                        }
+                                      />
+                                      <Badge
+                                        variant={
+                                          b.queue_state === "enqueued"
+                                            ? "success"
+                                            : b.queue_state === "verified"
+                                            ? "neutral"
+                                            : "warning"
+                                        }
+                                        label={
+                                          b.queue_state === "enqueued"
+                                            ? "Queued"
+                                            : b.queue_state === "verified"
+                                            ? "Done"
+                                            : "Verify"
+                                        }
+                                      />
+                                    </HStack>
+                                    {b.needs_human_reason && (
+                                      <Text type="supporting" color="secondary">
+                                        {b.needs_human_reason.slice(0, 72)}
+                                      </Text>
+                                    )}
+                                  </VStack>
+                                  {b.queue_state === "awaiting_human" && isHumanControl && (
+                                    <Button
+                                      variant="primary"
+                                      size="sm"
+                                      isLoading={busy}
+                                      icon={<Check className="w-3 h-3" />}
+                                      label="Mark Done"
+                                      onClick={() =>
+                                        void handleCompleteTabHandoff(b.tab_id, b.action_id)
+                                      }
+                                    />
+                                  )}
+                                </HStack>
+                              </Section>
+                            );
+                          })}
+                          {enqueuedBindings.length > 0 && isHumanControl && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              isLoading={busy}
+                              icon={<Bot className="w-3.5 h-3.5" />}
+                              label={`Finish & Start Agent Queue (${enqueuedBindings.length})`}
+                              onClick={() => void handleRelease()}
+                            />
+                          )}
+                        </VStack>
+                      ) : (
+                        <Text type="supporting" color="secondary">
+                          Click Load Queue to open all tasks needing human verification in tabs.
+                        </Text>
+                      )}
+                    </VStack>
+
+                    <Divider />
 
                     {/* Queued Actions for Current Domain */}
                     <VStack gap={2}>

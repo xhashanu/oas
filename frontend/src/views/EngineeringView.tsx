@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { GitPullRequest, Plus, RefreshCw, Target } from "lucide-react";
+import { GitPullRequest, Plus, RefreshCw, Target, Wrench } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -39,6 +39,7 @@ const SOURCE_OPTIONS = [
   { value: "all", label: "Source: all" },
   { value: "gsc_anomaly", label: "gsc_anomaly" },
   { value: "ga4_anomaly", label: "ga4_anomaly" },
+  { value: "seo_audit", label: "seo_audit" },
   { value: "github", label: "github" },
   { value: "hermes", label: "hermes" },
   { value: "manual", label: "manual" },
@@ -86,6 +87,8 @@ export function EngineeringView({
   const [severityFilter, setSeverityFilter] = useState("all");
   const [showNewBug, setShowNewBug] = useState(false);
   const [syncingGh, setSyncingGh] = useState<"normal" | "force" | null>(null);
+  const [pushingAll, setPushingAll] = useState(false);
+  const [autofixingBugId, setAutofixingBugId] = useState<number | null>(null);
   const [syncStates, setSyncStates] = useState<SyncStateItem[]>([]);
 
   const [bugForm, setBugForm] = useState<{
@@ -159,6 +162,36 @@ export function EngineeringView({
     }
   };
 
+  const handlePushAllOpenBugs = async () => {
+    setPushingAll(true);
+    try {
+      const res = await api.pushOpenBugsToGithub({ autofix_label: true });
+      onNotify(`Pushed ${String(res.count)} bug(s) to GitHub with antigravity-autofix`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Batch push to GitHub failed", "error");
+    } finally {
+      setPushingAll(false);
+    }
+  };
+
+  const handleTriggerAutofix = async (id: number) => {
+    setAutofixingBugId(id);
+    try {
+      const res = await api.triggerBugAutofix(id);
+      const msg =
+        res.mode === "issue_labeled"
+          ? `Pushed Issue #${String(res.issue_number)} with antigravity-autofix (CI triggered)`
+          : `Dispatched ${res.workflow} for Issue #${String(res.issue_number)}`;
+      onNotify(msg);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to trigger Auto-Fix CI", "error");
+    } finally {
+      setAutofixingBugId(null);
+    }
+  };
+
   const handleLinkGoal = async (id: number) => {
     try {
       const g = await api.linkBugToGoal(id, "weekly");
@@ -208,13 +241,22 @@ export function EngineeringView({
   const engActions = (
     <HStack gap={2} align="center" wrap="wrap">
       {section !== "prs" && (
-        <Button
-          variant="primary"
-          size="sm"
-          icon={<Plus className="w-3.5 h-3.5" />}
-          label="New Bug"
-          onClick={() => setShowNewBug(true)}
-        />
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            label={pushingAll ? "Pushing..." : "Push Unsynced Bugs"}
+            isDisabled={pushingAll}
+            onClick={() => void handlePushAllOpenBugs()}
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Plus className="w-3.5 h-3.5" />}
+            label="New Bug"
+            onClick={() => setShowNewBug(true)}
+          />
+        </>
       )}
       <Button
         variant="ghost"
@@ -324,6 +366,21 @@ export function EngineeringView({
                               size="sm"
                               label="Push to GitHub Issue"
                               onClick={() => void handlePushGithub(b.id)}
+                            />
+                          )}
+                          {b.linked_pr_url && b.linked_pr_number && (
+                            <Link href={b.linked_pr_url} isExternalLink>
+                              PR #{b.linked_pr_number}
+                            </Link>
+                          )}
+                          {b.status !== "resolved" && b.status !== "wontfix" && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              icon={<Wrench className="w-3.5 h-3.5" />}
+                              label={autofixingBugId === b.id ? "Dispatching..." : "Auto-Fix (CI)"}
+                              isDisabled={autofixingBugId === b.id}
+                              onClick={() => void handleTriggerAutofix(b.id)}
                             />
                           )}
                           <Button

@@ -2,9 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, production]
   pull_request:
-    branches: [main]
+    branches: [main, production]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/production' }}
 
 jobs:
   backend:
@@ -14,10 +19,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e ".[dev,postgres,mariadb]"
-      - run: ruff check src tests migrations
-      - run: mypy --strict src/oas
-      - run: pytest tests/ -v --cov=oas
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.lock
+          pip install --no-deps -e .
+      - name: Validate deploy scripts
+        run: |
+          bash -n deploy/setup.sh deploy/server-deploy.sh deploy/install-server.sh
+          python -m py_compile deploy/webhook-listener.py
+      - name: Lint with ruff
+        run: ruff check src tests migrations
+      - name: Typecheck with mypy
+        run: mypy --strict src/oas
+      - name: Run test suite
+        run: pytest tests/ -v --cov=oas
 
   frontend:
     runs-on: ubuntu-latest
@@ -26,6 +46,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm --prefix frontend ci
-      - run: npm --prefix frontend run typecheck
-      - run: npm --prefix frontend run build
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+      - name: Typecheck frontend
+        run: npm --prefix frontend run typecheck
+      - name: Build frontend bundle
+        run: npm --prefix frontend run build
+      - name: Verify Astryx build health
+        working-directory: frontend
+        run: npx astryx doctor --built ../src/oas/transport/api/static

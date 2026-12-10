@@ -271,6 +271,21 @@ class JobRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def wake_deferred_jobs(self, job_type: str) -> int:
+        """Reset scheduled_at to now for deferred queued jobs so workers claim them immediately."""
+        now = utcnow()
+        stmt = (
+            update(JobQueue)
+            .where(
+                JobQueue.job_type == job_type,
+                JobQueue.status == "queued",
+                JobQueue.scheduled_at > now,
+            )
+            .values(scheduled_at=now)
+        )
+        res = await self.session.execute(stmt)
+        return int(getattr(res, "rowcount", 0) or 0)
+
     async def find_expired_running_jobs(self) -> list[dict[str, Any]]:
         now = utcnow()
         stmt = select(JobQueue).where(

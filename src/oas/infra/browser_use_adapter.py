@@ -55,6 +55,192 @@ _SAFE_OS_ENV_KEYS = (
 )
 
 
+@dataclass(frozen=True)
+class ResolvedBrowserLlmConfig:
+    """Normalized .env LLM configuration resolved for browser-use execution."""
+
+    configured: bool
+    provider: str
+    model: str
+    api_key: str | None = None
+    base_url: str | None = None
+    source: str = "unconfigured"  # browser_use_env | oas_llm_env | ollama_local | unconfigured
+    error: str | None = None
+
+
+def _default_model_for_provider(provider: str) -> str:
+    return {
+        "gemini": "gemini-2.5-flash",
+        "openai": "gpt-4o-mini",
+        "anthropic": "claude-sonnet-4-0",
+        "ollama": "qwen2.5:7b",
+        "browser_use": "bu-4.0",
+    }.get(provider, "gpt-4o-mini")
+
+
+def _infer_provider_from_hints(
+    api_key: str | None,
+    base_url: str | None,
+    model: str | None,
+) -> str:
+    url_low = (base_url or "").strip().lower()
+    key_str = (api_key or "").strip()
+    model_low = (model or "").strip().lower()
+
+    if url_low:
+        if "11434" in url_low or "ollama" in url_low:
+            return "ollama"
+        if "generativelanguage.googleapis.com" in url_low:
+            return "gemini"
+        if "api.anthropic.com" in url_low:
+            return "anthropic"
+        if "api.browser-use.com" in url_low:
+            return "browser_use"
+        return "openai"
+
+    if key_str:
+        if key_str.startswith("AIza"):
+            return "gemini"
+        if key_str.startswith("sk-ant-"):
+            return "anthropic"
+        if key_str.startswith("bu_"):
+            return "browser_use"
+        if key_str.startswith(("nvapi-", "sk-")):
+            return "openai"
+
+    if model_low:
+        if model_low.startswith("gemini"):
+            return "gemini"
+        if model_low.startswith("claude"):
+            return "anthropic"
+        if model_low.startswith("bu-"):
+            return "browser_use"
+
+    return "openai"
+
+
+def resolve_browser_llm_config(
+    settings: Settings,
+    *,
+    provider_override: str | None = None,
+    model_override: str | None = None,
+) -> ResolvedBrowserLlmConfig:
+    """Resolve active browser-use LLM credentials exclusively from .env Settings."""
+    raw_provider = (provider_override or settings.browser_use_llm_provider or "auto").strip().lower()
+    bu_key = (
+        settings.browser_use_llm_api_key.get_secret_value().strip()
+        if settings.browser_use_llm_api_key is not None
+        else ""
+    )
+    bu_base = (settings.browser_use_llm_base_url or "").strip() or None
+    bu_model = (model_override if model_override is not None else settings.browser_use_llm_model).strip()
+
+    if bu_key:
+        provider = (
+            _infer_provider_from_hints(bu_key, bu_base, bu_model)
+            if raw_provider in {"", "auto"}
+            else raw_provider
+        )
+        eff_model = bu_model or _default_model_for_provider(provider)
+        eff_base = bu_base if provider in {"openai", "ollama"} else None
+        return ResolvedBrowserLlmConfig(
+            configured=True,
+            provider=provider,
+            model=eff_model,
+            api_key=bu_key,
+            base_url=eff_base,
+            source="browser_use_env",
+        )
+
+    if raw_provider == "ollama":
+        eff_base = bu_base or "http://127.0.0.1:11434"
+        eff_model = bu_model or _default_model_for_provider("ollama")
+        return ResolvedBrowserLlmConfig(
+            configured=True,
+            provider="ollama",
+            model=eff_model,
+            api_key=None,
+            base_url=eff_base,
+            source="ollama_local",
+        )
+
+    shared_key = (
+        settings.llm_api_key.get_secret_value().strip()
+        if settings.llm_api_key is not None
+        else ""
+    )
+    shared_base = bu_base or (settings.llm_base_url or "").strip() or None
+    shared_model = (settings.llm_model or "").strip()
+
+    if shared_key:
+        inferred = _infer_provider_from_hints(shared_key, shared_base, shared_model)
+        if raw_provider in {"", "auto"}:
+            provider = inferred
+            eff_model = bu_model or shared_model or _default_model_for_provider(provider)
+            eff_base = shared_base if provider in {"openai", "ollama"} else None
+            return ResolvedBrowserLlmConfig(
+                configured=True,
+                provider=provider,
+                model=eff_model,
+                api_key=shared_key,
+                base_url=eff_base,
+                source="oas_llm_env",
+            )
+
+        # Reject obvious vendor mismatches (e.g. nvapi- key or NVIDIA base_url forced to Gemini)
+        vendor_mismatch = (
+            (raw_provider != "openai" and shared_key.startswith("nvapi-"))
+            or (raw_provider != "anthropic" and shared_key.startswith("sk-ant-"))
+            or (raw_provider != "browser_use" and shared_key.startswith("bu_"))
+            or (
+                raw_provider == "gemini"
+                and shared_base is not None
+                and "googleapis.com" not in shared_base.lower()
+                and any(tok in shared_base.lower() for tok in ("nvidia.com", "openrouter.ai", "groq.com"))
+            )
+        )
+        if vendor_mismatch:
+            return ResolvedBrowserLlmConfig(
+                configured=False,
+                provider=raw_provider,
+                model=bu_model or _default_model_for_provider(raw_provider),
+                api_key=None,
+                base_url=None,
+                source="unconfigured",
+                error=(
+                    f"OAS_BROWSER_USE_LLM_PROVIDER='{raw_provider}' conflicts with .env OAS_LLM_API_KEY/"
+                    f"OAS_LLM_BASE_URL (detected '{inferred}'). Set OAS_BROWSER_USE_LLM_PROVIDER=auto "
+                    "or configure OAS_BROWSER_USE_LLM_API_KEY."
+                ),
+            )
+
+        eff_model = bu_model or (shared_model if raw_provider == inferred else "") or _default_model_for_provider(raw_provider)
+        eff_base = shared_base if raw_provider in {"openai", "ollama"} else None
+        return ResolvedBrowserLlmConfig(
+            configured=True,
+            provider=raw_provider,
+            model=eff_model,
+            api_key=shared_key,
+            base_url=eff_base,
+            source="oas_llm_env",
+        )
+
+    eff_provider = "auto" if raw_provider in {"", "auto"} else raw_provider
+    eff_model = bu_model or (shared_model if eff_provider == "auto" else _default_model_for_provider(eff_provider))
+    return ResolvedBrowserLlmConfig(
+        configured=False,
+        provider=eff_provider,
+        model=eff_model,
+        api_key=None,
+        base_url=None,
+        source="unconfigured",
+        error=(
+            "No .env LLM key configured (set OAS_BROWSER_USE_LLM_API_KEY or OAS_LLM_API_KEY, "
+            "or wield browser-use via Hermes MCP / Live Browser)"
+        ),
+    )
+
+
 @dataclass
 class BrowserActionResult:
     """Normalized execution output returned by sandboxed BrowserUseAdapter."""
@@ -168,10 +354,21 @@ class BrowserUseAdapter:
         ensure_vendor_sys_path()
         return importlib.util.find_spec("browser_use") is not None
 
+    def describe_llm_config(self, provider: str | None = None) -> dict[str, Any]:
+        """Return non-secret resolved .env LLM configuration metadata."""
+        resolved = resolve_browser_llm_config(self._settings, provider_override=provider)
+        return {
+            "configured": resolved.configured,
+            "provider": resolved.provider,
+            "model": resolved.model,
+            "base_url": resolved.base_url,
+            "source": resolved.source,
+            "error": resolved.error,
+        }
+
     def has_llm_credentials(self, provider: str | None = None) -> bool:
-        """Return True if the active provider has a configured .env LLM key (or is local Ollama)."""
-        norm = (provider or self._settings.browser_use_llm_provider).strip().lower()
-        return norm == "ollama" or bool(self._resolve_llm_key(norm))
+        """Return True if the active .env LLM configuration has valid credentials (or local Ollama)."""
+        return resolve_browser_llm_config(self._settings, provider_override=provider).configured
 
     def is_interactive_handoff_available(self) -> bool:
         """Return True when interactive headful handoff is permitted AND a local GUI display exists."""
@@ -181,9 +378,9 @@ class BrowserUseAdapter:
             return False
         ensure_vendor_sys_path()
         try:
-            from browser_use.browser import local as _bu_local
+            from browser_harness.admin import _has_local_gui  # type: ignore[import-untyped]
 
-            return bool(_bu_local.has_display())
+            return bool(_has_local_gui())
         except Exception:
             return os.name == "nt" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
@@ -235,19 +432,6 @@ class BrowserUseAdapter:
         norm_url, host, port = validate_http_url(url)
         await resolve_and_validate_host(host, port)
         return norm_url
-
-    def _resolve_llm_key(self, provider: str) -> str | None:
-        """Strictly resolve the LLM API key from Settings (.env), never falling back to arbitrary env."""
-        _ = provider
-        if self._settings.browser_use_llm_api_key is not None:
-            val = self._settings.browser_use_llm_api_key.get_secret_value().strip()
-            if val:
-                return val
-        if self._settings.llm_api_key is not None:
-            val = self._settings.llm_api_key.get_secret_value().strip()
-            if val:
-                return val
-        return None
 
     async def _invoke_runner(
         self,
@@ -552,6 +736,7 @@ class BrowserUseAdapter:
         non_captcha_max_retries: int | None = None,
         cdp_url: str | None = None,
         shared_browser: bool = False,
+        tab_id: str | None = None,
         cancel_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> BrowserActionResult:
         """Run a browser-use LLM agent task inside a scrubbed subprocess with strict domain & SSRF bounds."""
@@ -594,23 +779,26 @@ class BrowserUseAdapter:
                     error=str(exc),
                 )
 
-        provider = (llm_provider or self._settings.browser_use_llm_provider).strip().lower()
-        eff_model = (llm_model or self._settings.browser_use_llm_model).strip()
-        eff_headless = self._settings.browser_use_headless if headless is None else bool(headless)
-        _ = mode  # Strict agent mode only
-        llm_key = self._resolve_llm_key(provider)
-        base_url = self._settings.browser_use_llm_base_url or (
-            self._settings.llm_base_url if provider == "openai" else None
+        resolved_llm = resolve_browser_llm_config(
+            self._settings,
+            provider_override=llm_provider,
+            model_override=llm_model,
         )
+        provider = resolved_llm.provider
+        eff_model = resolved_llm.model
+        eff_headless = self._settings.browser_use_headless if headless is None else bool(headless)
+        _ = mode
+        llm_key = resolved_llm.api_key
+        base_url = resolved_llm.base_url
 
-        has_agent_creds = provider == "ollama" or bool(llm_key)
-        if not has_agent_creds:
+        if not resolved_llm.configured:
             return BrowserActionResult(
                 available=True,
                 success=False,
                 needs_human_action=True,
                 human_reason="missing_llm_key",
-                error=(
+                error=resolved_llm.error
+                or (
                     f"LLM API key from .env (OAS_BROWSER_USE_LLM_API_KEY or OAS_LLM_API_KEY) "
                     f"is required for browser-use provider '{provider}'"
                 ),
@@ -679,6 +867,7 @@ class BrowserUseAdapter:
             "resume_url": eff_resume_url,
             "cdp_url": cdp_url,
             "shared_browser": bool(shared_browser and cdp_url),
+            "tab_id": tab_id,
             "user_data_dir": user_data_dir,
             "allowed_domains": allowed_domains,
             "dry_run": dry_run,
@@ -839,18 +1028,18 @@ class BrowserUseAdapter:
                 "error": "browser-use==1.0.12 is not installed",
             }
 
-        provider = self._settings.browser_use_llm_provider.strip().lower()
-        eff_model = self._settings.browser_use_llm_model.strip()
-        llm_key = self._resolve_llm_key(provider)
-        base_url = self._settings.browser_use_llm_base_url or (
-            self._settings.llm_base_url if provider == "openai" else None
-        )
-        if provider != "ollama" and not llm_key:
+        resolved_llm = resolve_browser_llm_config(self._settings)
+        provider = resolved_llm.provider
+        eff_model = resolved_llm.model
+        llm_key = resolved_llm.api_key
+        base_url = resolved_llm.base_url
+        if not resolved_llm.configured:
             return {
                 "available": True,
                 "success": False,
                 "discovered": [],
-                "error": (
+                "error": resolved_llm.error
+                or (
                     f"LLM API key from .env (OAS_BROWSER_USE_LLM_API_KEY or OAS_LLM_API_KEY) "
                     f"is required for browser discovery with provider '{provider}'"
                 ),

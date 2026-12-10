@@ -32,6 +32,8 @@ if [ "${SKIP_FRONTEND:-0}" != "1" ] && command -v npm >/dev/null 2>&1; then
   npm --prefix "$REPO_ROOT/frontend" run build
 fi
 
+mkdir -p "$REPO_ROOT/data" "$REPO_ROOT/logs" "$REPO_ROOT/backups"
+
 if [ ! -f "$REPO_ROOT/.env" ]; then
   cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
   echo "Created .env from .env.example. Generate keys with: $VENV_DIR/bin/oas db keygen"
