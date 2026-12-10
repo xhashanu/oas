@@ -98,8 +98,14 @@ if (-not $SkipLocalChecks) {
     }
 }
 
+$GitNetArgs = @()
+if (-not [string]::IsNullOrWhiteSpace($env:GIT_SSL_CAINFO)) {
+    # Honor GIT_SSL_CAINFO (e.g. proxy CA bundle) because Git for Windows schannel ignores it.
+    $GitNetArgs = @("-c", "http.sslBackend=openssl")
+}
+
 Write-Host "==> Pushing '$Branch' to origin..." -ForegroundColor Cyan
-git push origin $Branch
+& git @GitNetArgs push origin $Branch
 if ($LASTEXITCODE -ne 0) { throw "git push origin $Branch failed." }
 
 $TargetSha = (git rev-parse $Branch).Trim()
@@ -114,7 +120,7 @@ if ($UseWorkflowDispatch) {
     & gh @ArgsList
     if ($LASTEXITCODE -ne 0) { throw "gh workflow run failed." }
 } else {
-    git push origin "${Branch}:${DeployBranch}"
+    & git @GitNetArgs push origin "${Branch}:${DeployBranch}"
     if ($LASTEXITCODE -ne 0) { throw "git push origin ${Branch}:${DeployBranch} failed." }
 }
 
