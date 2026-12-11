@@ -12,21 +12,28 @@ owns execution, data, authentication, approvals, and enforcement.
 
 ## Highlights
 
-- **Guarded outreach:** suppression checks, email verification, domain
-  cooldowns, daily limits, one-click unsubscribe, and human approval gates.
-- **Google Workspace:** OAuth 2.0 and domain-wide delegation, Gmail sending,
-  inbox delta sync, Calendar, Drive, Sheets, and token-health monitoring.
-- **Growth operations:** GA4, Search Console, goals, snapshots, SEO audits,
-  PR/lift analysis, GitHub sync, and engineering issue tracking.
-- **Backlink funnels:** discovery, previews, human approvals, credential
-  vaulting, screenshots, contact forms, and a persistent shared browser.
+- **Outreach lifecycle:** search-driven prospect discovery, broken-link
+  qualification, contact extraction, email verification, draft linting,
+  owner approval, Gmail delivery, reply triage, and follow-up sequences.
+- **Backlink acquisition:** 11 specialized acquisition funnels plus a
+  separate broken-link replacement path, managed as durable, reviewable
+  actions with discovery, preview, approval, execution, handoff, and
+  verification stages.
+- **Google Workspace operations:** OAuth 2.0 and domain-wide delegation,
+  Gmail sending and delta sync, Calendar/Sheets mirroring, token-health
+  monitoring, OTP assistance, and mailbox management.
+- **Growth and engineering:** GA4 and Search Console reporting, goals,
+  snapshots, SEO/GEO audits, sitemap parity, target-site route catalog,
+  GitHub sync, bug tracking, and guarded PR workflows.
+- **Browser and credential tooling:** persistent shared browser, human/bot
+  control handoffs, encrypted credential vault, browser-use discovery,
+  screenshots, and domain-session management.
 - **Hermes integration:** authenticated Streamable HTTP MCP and stdio MCP
   transports, with a sample cron schedule and operator setup runbook.
-- **Reliable execution:** SQLite WAL or PostgreSQL, Alembic migrations,
-  Redis-backed coordination, atomic worker leases, outbox delivery, and
-  idempotency keys.
-- **Operational visibility:** React dashboard, WebSockets, Prometheus metrics,
-  health endpoints, audit logs, Telegram approvals, and structured logs.
+- **Reliable execution and operations:** SQLite WAL or PostgreSQL, Alembic
+  migrations, Redis-backed coordination, atomic worker leases, outbox
+  delivery, idempotency keys, WebSockets, Prometheus metrics, health checks,
+  audit logs, and Telegram approvals.
 
 ## Architecture
 
@@ -54,6 +61,166 @@ flowchart LR
 | `oas-scheduler` | Background | Fallback cron-style scheduling when Hermes is unavailable |
 | `oas-telegram` | Background | Owner status commands and draft approval/rejection actions |
 | `oas-browser` | Docker only | Shared Chromium, CDP/NoVNC, proxy relay, and persistent browser profile |
+
+## What the Dashboard Can Do
+
+The authenticated React dashboard is the human control plane for the
+capabilities below. Its top-level areas and subviews are implemented in
+`frontend/src/App.tsx`; actions use the same backend services and policies as
+MCP and background jobs.
+
+### Dashboard and monitoring
+
+- View a daily growth briefing with outreach, reply, backlink, domain, profile,
+  and deliverability metrics.
+- Track funnel pipeline stages and counts for pending review, human handoff,
+  submitted, and verified-live work.
+- See attention queues for browser handoffs, unverified profiles, pending
+  backlink actions, and email drafts.
+- Inspect component health, workspace status, and recent activity; refresh data
+  in the UI through authenticated WebSockets.
+
+### Domains and prospecting
+
+- Search, inspect, and update target domains and their prospect/backlink
+  history, including a domain-level 360 view.
+- Discover prospects through broken-link replacement, `.edu` LibGuides,
+  unlinked brand mentions, competitor resource lists, and topic/context matches.
+- Run saved discovery queries immediately, track prior query results, and
+  manage the recurring query queue.
+- Extract contact details and contact-form URLs from discovered pages; promote
+  suitable prospects into the contact-form backlink workflow.
+- Check email deliverability, review verification evidence, and control
+  whether only verified recipients can be contacted.
+- Add and inspect email/domain suppression entries used to block outreach.
+
+### Inbox and outreach
+
+- Connect authorized Workspace accounts, browse and refresh Gmail threads,
+  inspect messages, mark threads read, and compose manual messages.
+- Create, edit, lint, approve, reject, queue, and send outreach drafts.
+- Prepare follow-up candidates and batch follow-ups subject to policy.
+- Classify and handle replies; opt-outs and bounce signals feed suppression and
+  account safety controls.
+- Pause/resume outbound sending, review send limits and quiet hours, and
+  monitor bounce-rate circuit breakers.
+
+### SEO, analytics, goals, and engineering
+
+- Review GA4 and Search Console trends, page opportunities, and delayed
+  post-change / PR-lift comparisons.
+- Run on-page SEO and GEO audits, sitemap parity checks, and route-catalog
+  matching/synchronization.
+- Create and evaluate daily/weekly growth goals and mirror selected goals to
+  Workspace Calendar or Sheets.
+- Sync GitHub issues and pull requests, track engineering bugs, and prepare
+  guarded code or SEO fix PRs for review.
+
+### Workspace, profiles, and settings
+
+- Connect Google accounts with OAuth or service-account domain-wide delegation,
+  test access, bind sync resources, inspect sync status, and reconcile goals.
+- Manage stored portal profiles and encrypted credentials, inspect verification
+  status, and reveal credentials only through owner-authorized actions.
+- Configure autonomy tier, approvals, deliverability, browser/LLM behavior,
+  discovery sources, brand assets, sync bindings, and system/audit settings.
+- Inspect background jobs, logs, retries, and cancellation controls.
+
+## Complete Backlink and Link-Acquisition Workflows
+
+The **Backlink Studio** combines the action pipeline, a persistent live browser,
+outreach drafts, and discovery runners. The implementation has **11 named
+specialized funnels** in `FUNNEL_CATALOG`, plus the core `broken_link`
+prospecting/outreach workflow. The `broken_link` enum value is not one of those
+11 catalog cards; it is tracked through the prospect and outreach lifecycle.
+Together, they cover 12 distinct acquisition paths:
+
+| Workflow | What OAS prepares or does | Typical action type |
+| --- | --- | --- |
+| **Broken-link replacement** | Finds relevant pages with dead outbound links, checks that the target link is broken, matches a relevant site utility, extracts contact options, and prepares contextual replacement outreach. | Email draft or contact-form action |
+| **Brand profile and claiming** | Seeds established profile destinations and discovers additional profile/claim portals; prepares brand, founder, category, and media details from the Brand Kit. | `profile_create` |
+| **Directories and launchpads** | Seeds product directories and launch platforms, discovers more submission targets, and prepares site- or individual-tool listings. | `directory_submit` |
+| **Contact forms and resource pages** | Searches for resource/“useful links” pages, checks accessible pages for contact forms, selects a relevant target tool, and prepares a contextual suggestion. | `browser_form` |
+| **GitHub Awesome lists and OSS PRs** | Finds relevant `awesome-*` repositories, inspects repository contribution guidance and target README, prepares an entry, and opens a draft PR after approval. | `github_pr` |
+| **Listicles and alternatives roundups** | Finds “best”, “top”, and “alternatives” articles, verifies whether the site is already linked, extracts editorial contact options, and prepares a tailored pitch. | `email_outreach` or `browser_form` |
+| **Embeddable widgets and badges** | Generates a simple attribution embed using `rel="nofollow noopener"` and prepares partner outreach around a useful widget. | `widget_embed` |
+| **Digital PR and journalist requests** | Seeds expert-source portals and searches for relevant journalist requests; prepares founder expertise and pitch content for editorial review. | `browser_form` |
+| **Attribution and canonical syndication** | Prepares canonical article targets on publishing platforms and discovers off-site brand mentions for possible attribution reclamation. | `api_syndicate` or `browser_form` |
+| **Developer marketplaces and registries** | Prepares publisher/profile listings for browser extension stores, VS Code, npm, PyPI, and similar developer registries. | `profile_create` |
+| **Wikipedia and Wikidata citations** | Finds candidate dead-link/reference opportunities and creates a neutral-research checklist, including source-quality and conflict-of-interest review. | `human_checklist` |
+| **Public datasets and DOI assets** | Prepares reproducible utility/precision benchmark dataset listings for repositories such as Zenodo, Hugging Face, and Kaggle. | `dataset_publish` |
+
+### Discovery inputs and execution modes
+
+- Choose a funnel, a seed topic, and optionally a specific tool slug to focus
+  the target URL on an individual site tool.
+- Select `auto`, search providers only, or browser-use LLM discovery. Search
+  providers use configured credentials when present and fall back according to
+  the search router.
+- Run a generic browser-use discovery query or inspect one supplied URL in
+  dry-run mode to review form fields and submission requirements.
+- Use saved prospect discovery modes and queries separately from the named
+  backlink funnel catalog.
+- The action is deduplicated by normalized destination URL and funnel, and
+  stored with its payload, status, timestamps, and execution log.
+
+### Review-to-proof lifecycle
+
+1. **Discover and prepare:** candidates become durable actions with their
+   target, funnel, suggested payload, and any linked prospect.
+2. **Preview:** browser-capable actions can be inspected in dry-run mode before
+   submitting. A preview is not a submission.
+3. **Review and approve:** inspect or edit the action payload, then approve or
+   reject it. Approval requires the appropriate owner scope and policy checks.
+4. **Execute or hand off:** approved work can be queued for a worker or
+   executed directly. Browser actions can pause for a CAPTCHA, login, OTP,
+   account creation, or other human-only step.
+5. **Resume and record:** continue after a human handoff, save a portal login
+   to the encrypted vault, or mark a manual submission complete with its result
+   URL, link relation, and notes.
+6. **Verify:** re-check submitted URLs and record the result as live,
+   nofollow, canonical, missing, or unreachable as supported by the verification
+   result.
+
+The pipeline supports filtering by funnel/status/action type/link relation and
+search text; batch approve, reject, retry, and verify; failed-action retries;
+screenshots and execution timelines; per-funnel statistics; and quick views
+for pending approval, human action, verified-live, and failed/lost links.
+
+### Browser handoff and evidence
+
+The Live Browser workspace can navigate to an action, load the human-action
+queue, let an owner take or release control, and return a browser session to
+automation. It supports browser sessions bound to backlink actions, live
+screenshots, OTP assistance from a connected Workspace account when configured,
+portal credential capture into the vault, and explicit completion/resume of a
+handoff. A domain session can be cleared from the action inspector.
+
+The action inspector exposes the editable payload, proof/screenshot, handoff
+controls, and audit timeline. This gives operators a review trail, but it does
+not make every remote platform submission automatically verifiable or
+guarantee that a target accepts a listing.
+
+### Automation boundaries and responsible use
+
+The automation cycle can run discovery, optional dry-run preview, policy-gated
+approval, execution of approved actions, and retries. Settings independently
+control discovery, preview, execute-approved behavior, browser-use enablement,
+driver selection, OTP, and browser-use daily quota. Not every funnel is a
+fully automated browser submission:
+
+- GitHub PRs use repository inspection and an explicitly gated PR workflow.
+- Wiki opportunities create a human research checklist, not an automated edit.
+- Dataset and syndication actions are prepared for their specific handlers and
+  may require account credentials, connected integrations, or owner review.
+- CAPTCHA, login, OTP, ambiguous pages, and platform-specific acceptance are
+  handed to the owner rather than treated as success.
+
+Use the system for relevant, truthful submissions and useful editorial
+contributions. Review platform rules and policies before submitting; do not
+automate spam, fabricate editorial claims, bypass CAPTCHAs or opt-outs, or
+misrepresent links. OAS does not promise a placement, link attribute, ranking
+improvement, or acceptance by any third-party site.
 
 ### Core Modules
 
