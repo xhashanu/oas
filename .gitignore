@@ -92,3 +92,6 @@ src/oas/transport/api/static/
 
 # Large OS-specific Playwright browser binaries (downloaded by deploy scripts into vendor/ms-playwright)
 vendor/ms-playwright/
+
+# Graphify local knowledge graph
+graphify-out/

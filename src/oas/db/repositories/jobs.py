@@ -415,6 +415,42 @@ class JobRepository(BaseRepository):
             await self.session.flush()
         return affected_drafts
 
+    async def cancel_queued_for_domain_entities(
+        self,
+        *,
+        draft_ids: list[int] | None = None,
+        action_ids: list[int] | None = None,
+    ) -> int:
+        """Cancel queued send_email and backlink_* jobs referencing any cancelled draft or action ID."""
+        d_set = {int(x) for x in (draft_ids or [])}
+        a_set = {int(x) for x in (action_ids or [])}
+        if not d_set and not a_set:
+            return 0
+        import json
+
+        stmt = select(JobQueue).where(JobQueue.status == "queued")
+        rows = (await self.session.execute(stmt)).scalars().all()
+        now = utcnow()
+        cancelled = 0
+        for job in rows:
+            try:
+                payload = json.loads(job.payload_json)
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            did = payload.get("draft_id")
+            aid = payload.get("action_id")
+            if (d_set and isinstance(did, int) and did in d_set) or (
+                a_set and isinstance(aid, int) and aid in a_set
+            ):
+                job.status = "cancelled"
+                job.completed_at = now
+                cancelled += 1
+        if cancelled:
+            await self.session.flush()
+        return cancelled
+
     async def add_log(
         self,
         *,

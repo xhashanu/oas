@@ -14,17 +14,22 @@ from oas.db.uow import AsyncUnitOfWork, UoWFactory
 from oas.domain.enums import (
     BacklinkActionStatus,
     BacklinkFunnel,
+    DraftStatus,
     LinkStatus,
     ProspectStatus,
+    SiteAuthState,
+    SuppressionEntryType,
+    SuppressionReason,
     TargetDomainSiteType,
     TargetDomainStatus,
 )
-from oas.domain.errors import NotFoundError, ValidationError
+from oas.domain.errors import NotFoundError, PolicyDeniedError, ValidationError
 from oas.domain.urls import canonical_domain
 
 if TYPE_CHECKING:
     from oas.services.credential_service import CredentialService
     from oas.services.discovery_service import DiscoveryService
+    from oas.services.shared_browser_service import SharedBrowserService
 
 
 def infer_site_type(domain: str, *, funnel: str | None = None) -> str:
@@ -358,26 +363,34 @@ class DomainProspectService:
         uow_factory: UoWFactory,
         discovery_service: DiscoveryService | None = None,
         credential_service: CredentialService | None = None,
+        shared_browser: SharedBrowserService | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
         self._discovery = discovery_service
         self._credentials = credential_service
+        self._shared_browser = shared_browser
 
     def bind_services(
         self,
         *,
         discovery_service: DiscoveryService,
         credential_service: CredentialService,
+        shared_browser: SharedBrowserService | None = None,
     ) -> None:
         self._discovery = discovery_service
         self._credentials = credential_service
+        if shared_browser is not None:
+            self._shared_browser = shared_browser
 
     async def list_domains(
         self,
         *,
         status: str | None = None,
         site_type: str | None = None,
+        auth_state: str | None = None,
+        auto_run_supported: bool | None = None,
+        include_blocked: bool = False,
         search: str | None = None,
         preset: str | None = None,
         limit: int = 50,
@@ -387,6 +400,9 @@ class DomainProspectService:
             items, total = await uow.target_domains.list_filtered(
                 status=status,
                 site_type=site_type,
+                auth_state=auth_state,
+                auto_run_supported=auto_run_supported,
+                include_blocked=include_blocked,
                 search=search,
                 preset=preset,
                 limit=limit,
@@ -901,3 +917,372 @@ class DomainProspectService:
                 )
 
         return {"domain": refreshed or domain_row, "results": results}
+
+    async def resolve_prospect_domain(self, prospect_id: int) -> dict[str, Any]:
+        """Resolve or backfill the parent TargetDomain for a prospect ID (used by workspace routing)."""
+        async with self._uow_factory() as uow:
+            prospect = await uow.prospects.get_by_id(prospect_id)
+            if prospect is None:
+                raise NotFoundError(f"Prospect #{prospect_id} not found")
+            td_id = prospect.get("target_domain_id")
+            if td_id is not None:
+                td = await uow.target_domains.get_by_id(int(td_id))
+                if td is not None:
+                    return {
+                        "prospect_id": prospect_id,
+                        "target_domain_id": int(td["id"]),
+                        "domain": str(td["domain"]),
+                    }
+            td = await ensure_target_domain_in_uow(
+                uow,
+                str(prospect.get("domain") or prospect["target_url"]),
+                activity_at=utcnow(),
+            )
+            if td is None:
+                raise ValidationError(f"Prospect #{prospect_id} has invalid domain")
+            await uow.prospects.update_fields(prospect_id, target_domain_id=int(td["id"]))
+        return {
+            "prospect_id": prospect_id,
+            "target_domain_id": int(td["id"]),
+            "domain": str(td["domain"]),
+        }
+
+    async def classify_domain(
+        self,
+        domain_id: int,
+        *,
+        auth_state: str | None = None,
+        auto_run_supported: bool | None = None,
+        site_type: str | None = None,
+        notes: str | None = None,
+        actor_id: str,
+        actor_scopes: set[str],
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Update domain login/automation classification while blocking MCP self-promotion."""
+        has_owner_scope = bool(
+            {"admin:*", "dashboard:write", "outreach:approve"} & set(actor_scopes)
+        )
+        is_mcp_non_owner = ("agent:mcp" in actor_scopes) and not has_owner_scope
+
+        norm_auth: str | None = None
+        if auth_state is not None:
+            norm_auth = str(auth_state).strip().lower()
+            valid_auth = {item.value for item in SiteAuthState}
+            if norm_auth not in valid_auth:
+                raise ValidationError(f"Unsupported auth_state '{norm_auth}'")
+
+        if is_mcp_non_owner:
+            if norm_auth in {SiteAuthState.LOGGED_IN.value, SiteAuthState.PUBLIC_SUPPORTED.value}:
+                raise PolicyDeniedError(
+                    "OWNER_APPROVAL_REQUIRED",
+                    "MCP agents cannot promote domains to logged_in or public_supported; owner approval required.",
+                    status_code=403,
+                )
+            if auto_run_supported is True:
+                raise PolicyDeniedError(
+                    "OWNER_APPROVAL_REQUIRED",
+                    "MCP agents cannot enable auto_run_supported=True; owner approval required.",
+                    status_code=403,
+                )
+            if norm_auth is not None and norm_auth not in {
+                SiteAuthState.LOGIN_REQUIRED.value,
+                SiteAuthState.UNCLASSIFIED.value,
+            }:
+                raise PolicyDeniedError(
+                    "OWNER_APPROVAL_REQUIRED",
+                    f"MCP agents may only set login_required or unclassified (not '{norm_auth}').",
+                    status_code=403,
+                )
+
+        if site_type is not None:
+            st = str(site_type).strip()
+            if st not in {item.value for item in TargetDomainSiteType}:
+                raise ValidationError(f"Unsupported site_type '{st}'")
+        else:
+            st = None
+
+        now = utcnow()
+        updates: dict[str, Any] = {"auth_checked_at": now}
+        if norm_auth is not None:
+            updates["auth_state"] = norm_auth
+            if norm_auth == SiteAuthState.BLOCKED.value:
+                updates["auto_run_supported"] = False
+                updates["status"] = TargetDomainStatus.SUPPRESSED.value
+            elif norm_auth in {SiteAuthState.LOGIN_REQUIRED.value, SiteAuthState.UNCLASSIFIED.value}:
+                if auto_run_supported is None:
+                    updates["auto_run_supported"] = False
+            elif norm_auth in {SiteAuthState.LOGGED_IN.value, SiteAuthState.PUBLIC_SUPPORTED.value}:
+                updates["blocked_reason"] = None
+                if auto_run_supported is None:
+                    updates["auto_run_supported"] = True
+        if auto_run_supported is not None:
+            if norm_auth == SiteAuthState.BLOCKED.value:
+                updates["auto_run_supported"] = False
+            else:
+                updates["auto_run_supported"] = bool(auto_run_supported)
+        if st is not None:
+            updates["site_type"] = st
+        if notes is not None:
+            updates["notes"] = notes
+
+        async with self._uow_factory() as uow:
+            before = await uow.target_domains.get_by_id(domain_id)
+            if before is None:
+                raise NotFoundError(f"TargetDomain #{domain_id} not found")
+            if before.get("auth_state") == SiteAuthState.BLOCKED.value and norm_auth not in {
+                None,
+                SiteAuthState.BLOCKED.value,
+            }:
+                if not has_owner_scope:
+                    raise PolicyDeniedError(
+                        "OWNER_APPROVAL_REQUIRED",
+                        "Only owner principals may unblock a suppressed domain; use /restore.",
+                        status_code=403,
+                    )
+            after = await uow.target_domains.update_fields(domain_id, **updates)
+            assert after is not None
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=",".join(sorted(actor_scopes)),
+                action="target_domain.classified",
+                entity_type="target_domain",
+                entity_id=domain_id,
+                before=before,
+                after=after,
+            )
+            await uow.outbox.emit("ws.broadcast", {"type": "target_domain.updated", "payload": after})
+        return after
+
+    async def omit_and_discard_domain(
+        self,
+        *,
+        domain_id: int | None = None,
+        domain_or_url: str | None = None,
+        reason: str = SuppressionReason.IP_BLOCKED.value,
+        notes: str | None = None,
+        actor_id: str,
+        actor_scopes: set[str],
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Suppress & discard an IP-blocked or unwanted domain, cancelling queued jobs and closing open tabs."""
+        norm_reason = str(reason or SuppressionReason.IP_BLOCKED.value).strip().lower()
+        valid_reasons = {item.value for item in SuppressionReason}
+        if norm_reason not in valid_reasons:
+            raise ValidationError(f"Unsupported suppression/omit reason '{norm_reason}'")
+
+        now = utcnow()
+        clean_dom: str = ""
+        target_domain_id: int = 0
+        cancelled_draft_ids: list[int] = []
+        rejected_action_ids: list[int] = []
+        disqualified_prospects = 0
+        cancelled_jobs = 0
+
+        async with self._uow_factory() as uow:
+            td_row: dict[str, Any] | None = None
+            if domain_id is not None:
+                td_row = await uow.target_domains.get_by_id(domain_id)
+                if td_row is None:
+                    raise NotFoundError(f"TargetDomain #{domain_id} not found")
+                clean_dom = str(td_row["domain"])
+                target_domain_id = int(td_row["id"])
+            else:
+                clean_dom = canonical_domain(str(domain_or_url or ""))
+                if not clean_dom:
+                    raise ValidationError("Provide domain_id or valid domain_or_url to omit")
+                td_row = await ensure_target_domain_in_uow(uow, clean_dom, activity_at=now)
+                assert td_row is not None
+                target_domain_id = int(td_row["id"])
+
+            sup_entry, _ = await uow.suppression.upsert_entry(
+                entry_type=SuppressionEntryType.DOMAIN.value,
+                value=clean_dom,
+                reason=norm_reason,
+                source_ref=f"domain:{target_domain_id}:{actor_id}",
+                update_existing_reason=True,
+            )
+
+            existing_notes = str(td_row.get("notes") or "").strip()
+            note_line = f"[Omitted ({norm_reason}) by {actor_id} @ {now.isoformat()}]"
+            if notes and notes.strip():
+                note_line = f"{note_line} {notes.strip()}"
+            merged_notes = f"{existing_notes}\n{note_line}".strip() if existing_notes else note_line
+
+            updated_td = await uow.target_domains.update_fields(
+                target_domain_id,
+                status=TargetDomainStatus.SUPPRESSED.value,
+                auth_state=SiteAuthState.BLOCKED.value,
+                auto_run_supported=False,
+                blocked_reason=norm_reason,
+                auth_checked_at=now,
+                notes=merged_notes,
+            )
+            assert updated_td is not None
+
+            prospects = await uow.prospects.list_by_target_domain(
+                target_domain_id, clean_dom, limit=500
+            )
+            prospect_ids = [int(p["id"]) for p in prospects]
+            if prospect_ids:
+                p_upd = await uow.session.execute(
+                    update(Prospect)
+                    .where(
+                        Prospect.id.in_(prospect_ids),
+                        Prospect.status.notin_(
+                            [ProspectStatus.WON.value, ProspectStatus.DISQUALIFIED.value]
+                        ),
+                    )
+                    .values(status=ProspectStatus.DISQUALIFIED.value, updated_at=now)
+                )
+                disqualified_prospects = int(getattr(p_upd, "rowcount", 0) or 0)
+
+                draft_rows = (
+                    await uow.session.execute(
+                        select(Draft.id).where(
+                            Draft.prospect_id.in_(prospect_ids),
+                            Draft.status.in_(
+                                [
+                                    DraftStatus.PENDING.value,
+                                    DraftStatus.APPROVED.value,
+                                    DraftStatus.QUEUED_SEND.value,
+                                ]
+                            ),
+                        )
+                    )
+                ).all()
+                cancelled_draft_ids = [int(r[0]) for r in draft_rows]
+                if cancelled_draft_ids:
+                    await uow.session.execute(
+                        update(Draft)
+                        .where(Draft.id.in_(cancelled_draft_ids))
+                        .values(status=DraftStatus.CANCELLED.value, updated_at=now)
+                    )
+
+            actions = await uow.backlinks.list_by_target_domain(
+                target_domain_id, clean_dom, limit=500
+            )
+            open_action_statuses = {
+                BacklinkActionStatus.DISCOVERED.value,
+                BacklinkActionStatus.PENDING_APPROVAL.value,
+                BacklinkActionStatus.APPROVED.value,
+                BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                BacklinkActionStatus.FAILED.value,
+            }
+            rejected_action_ids = [
+                int(a["id"]) for a in actions if str(a.get("status") or "") in open_action_statuses
+            ]
+            if rejected_action_ids:
+                await uow.session.execute(
+                    update(BacklinkAction)
+                    .where(BacklinkAction.id.in_(rejected_action_ids))
+                    .values(
+                        status=BacklinkActionStatus.REJECTED.value,
+                        needs_human_reason=norm_reason[:80],
+                        updated_at=now,
+                    )
+                )
+
+            cancelled_jobs = await uow.jobs.cancel_queued_for_domain_entities(
+                draft_ids=cancelled_draft_ids,
+                action_ids=rejected_action_ids,
+            )
+
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=",".join(sorted(actor_scopes)),
+                action="target_domain.omitted",
+                entity_type="target_domain",
+                entity_id=target_domain_id,
+                before=td_row,
+                after={
+                    "domain": clean_dom,
+                    "reason": norm_reason,
+                    "disqualified_prospects": disqualified_prospects,
+                    "cancelled_drafts": len(cancelled_draft_ids),
+                    "rejected_actions": len(rejected_action_ids),
+                    "cancelled_jobs": cancelled_jobs,
+                },
+            )
+            await uow.outbox.emit(
+                "ws.broadcast", {"type": "target_domain.updated", "payload": updated_td}
+            )
+
+        cancel_requested = 0
+        closed_tabs: list[str] = []
+        if self._shared_browser is not None:
+            cancel_requested = await self._shared_browser.request_cancel_if_running(
+                action_ids=set(rejected_action_ids),
+                domain=clean_dom,
+            )
+            closed_tabs = await self._shared_browser.close_tabs_for_domain(
+                clean_dom, actor_id=actor_id
+            )
+
+        return {
+            "domain": updated_td,
+            "suppression": sup_entry,
+            "disqualified_prospects": disqualified_prospects,
+            "cancelled_drafts": len(cancelled_draft_ids),
+            "rejected_actions": len(rejected_action_ids),
+            "cancelled_jobs": cancelled_jobs,
+            "cancel_requested": cancel_requested,
+            "closed_tabs": closed_tabs,
+        }
+
+    async def restore_omitted_domain(
+        self,
+        domain_id: int,
+        *,
+        actor_id: str,
+        actor_scopes: set[str],
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Owner-only restore removing suppression and resetting domain from blocked -> unclassified."""
+        has_owner_scope = bool(
+            {"admin:*", "dashboard:write", "outreach:approve"} & set(actor_scopes)
+        )
+        if not has_owner_scope or "agent:mcp" in actor_scopes and not ({"admin:*", "outreach:approve"} & set(actor_scopes)):
+            raise PolicyDeniedError(
+                "OWNER_APPROVAL_REQUIRED",
+                "Only owner principals may restore an omitted/blocked domain.",
+                status_code=403,
+            )
+
+        now = utcnow()
+        async with self._uow_factory() as uow:
+            before = await uow.target_domains.get_by_id(domain_id)
+            if before is None:
+                raise NotFoundError(f"TargetDomain #{domain_id} not found")
+            dom = str(before["domain"])
+            suppression_removed = await uow.suppression.delete_by_value(dom)
+            next_status = (
+                TargetDomainStatus.WON.value
+                if int(before.get("links_live_count") or 0) > 0
+                else TargetDomainStatus.ACTIVE.value
+            )
+            after = await uow.target_domains.update_fields(
+                domain_id,
+                status=next_status,
+                auth_state=SiteAuthState.UNCLASSIFIED.value,
+                auto_run_supported=False,
+                blocked_reason=None,
+                auth_checked_at=now,
+            )
+            assert after is not None
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=",".join(sorted(actor_scopes)),
+                action="target_domain.restored",
+                entity_type="target_domain",
+                entity_id=domain_id,
+                before=before,
+                after={**after, "suppression_removed": suppression_removed},
+            )
+            await uow.outbox.emit(
+                "ws.broadcast", {"type": "target_domain.updated", "payload": after}
+            )
+        return {"domain": after, "suppression_removed": suppression_removed}

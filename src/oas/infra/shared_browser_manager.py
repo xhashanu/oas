@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -17,7 +18,8 @@ import httpx
 import websockets
 
 from oas.config import Settings
-from oas.domain.errors import ConflictError
+from oas.db.models import utcnow
+from oas.domain.errors import ConflictError, TabBudgetExhaustedError
 from oas.domain.urls import canonical_domain
 from oas.infra.browser_proxy_relay import BrowserProxyRelay, ProxyRelayControlServer
 from oas.infra.browser_runtime import (
@@ -31,6 +33,7 @@ from oas.observability import get_logger
 logger = get_logger(__name__)
 
 _STALE_LOCK_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+_BLANK_TAB_URLS = frozenset({"about:blank", "chrome://newtab/", "chrome://new-tab-page/"})
 
 
 class SharedBrowserManager:
@@ -281,14 +284,148 @@ class SharedBrowserManager:
             resp.raise_for_status()
         return {"tab_id": tab_id, "activated": True}
 
+    async def recycle_tab_to_blank(self, tab_id: str) -> dict[str, Any]:
+        """Navigate a tab to about:blank to release its page DOM/timers without exiting Chromium."""
+        tab = await self._resolve_tab(tab_id)
+        ws_url = str(tab.get("ws_url") or "")
+        if ws_url:
+            await self._send_cdp(ws_url, "Page.navigate", url="about:blank")
+        return {"tab_id": tab["id"], "url": "about:blank", "recycled_to_blank": True}
+
     async def close_tab(self, tab_id: str) -> dict[str, Any]:
         tabs = await self.list_tabs()
         if len(tabs) <= 1:
-            raise ConflictError("Cannot close the last remaining browser tab")
+            if not tabs:
+                return {"tab_id": tab_id, "closed": False, "recycled_to_blank": False}
+            final_tab = tabs[0]
+            ws_url = str(final_tab.get("ws_url") or "")
+            if ws_url and str(final_tab.get("url") or "") not in _BLANK_TAB_URLS:
+                with contextlib.suppress(Exception):
+                    await self._send_cdp(ws_url, "Page.navigate", url="about:blank")
+            return {"tab_id": str(final_tab["id"]), "closed": False, "recycled_to_blank": True}
+        if not any(t["id"] == tab_id for t in tabs):
+            return {"tab_id": tab_id, "closed": False, "missing": True}
         async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
             resp = await client.get(f"{self.cdp_base_url}/json/close/{tab_id}")
             resp.raise_for_status()
-        return {"tab_id": tab_id, "closed": True}
+        return {"tab_id": tab_id, "closed": True, "recycled_to_blank": False}
+
+    async def close_tabs_matching_domain(
+        self,
+        domain: str,
+        *,
+        protected_tab_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Close or recycle open CDP tabs whose URL belongs to domain."""
+        clean_dom = canonical_domain(domain)
+        if not clean_dom:
+            return []
+        protected = protected_tab_ids or set()
+        tabs = await self.list_tabs()
+        matched_ids = [
+            str(t["id"])
+            for t in tabs
+            if t.get("id")
+            and str(t["id"]) not in protected
+            and canonical_domain(str(t.get("url") or "")) == clean_dom
+        ]
+        closed_ids: list[str] = []
+        for tid in matched_ids:
+            with contextlib.suppress(Exception):
+                await self.close_tab(tid)
+                closed_ids.append(tid)
+        return closed_ids
+
+    async def reconcile_page_tabs(
+        self,
+        *,
+        protected_tab_ids: set[str] | None = None,
+        human_tab_ids: set[str] | None = None,
+        active_bot_tab_ids: set[str] | None = None,
+        max_bot_tabs: int = 3,
+        max_human_tabs: int = 3,
+        human_control_active: bool = False,
+    ) -> dict[str, Any]:
+        """Prune duplicate blank tabs and overflow idle tabs without closing Chromium's last tab."""
+        tabs = await self.list_tabs()
+        if not tabs:
+            return {"closed_ids": [], "recycled_ids": [], "remaining_count": 0}
+
+        protected = set(protected_tab_ids or set())
+        human_ids = set(human_tab_ids or set())
+        active_bot_ids = set(active_bot_tab_ids or set())
+        closed_ids: list[str] = []
+        recycled_ids: list[str] = []
+
+        # 1. Close duplicate unbound blank tabs (keep at most 1 blank sentinel across the browser)
+        kept_blank = False
+        for t in list(tabs):
+            tid = str(t.get("id") or "")
+            if not tid:
+                continue
+            url = str(t.get("url") or "about:blank")
+            if url in _BLANK_TAB_URLS and tid not in protected and tid not in human_ids and tid not in active_bot_ids:
+                if not kept_blank:
+                    kept_blank = True
+                elif len(tabs) > 1:
+                    with contextlib.suppress(Exception):
+                        res = await self.close_tab(tid)
+                        if res.get("closed"):
+                            closed_ids.append(tid)
+                            tabs = [x for x in tabs if x.get("id") != tid]
+
+        # 2. If human control is active, leave all human/OAuth tabs untouched
+        if not human_control_active and len(human_ids) > max(1, int(max_human_tabs)):
+            removable_human = [
+                t
+                for t in tabs
+                if str(t.get("id") or "") in human_ids
+                and str(t.get("id") or "") not in protected
+                and str(t.get("id") or "") not in active_bot_ids
+            ]
+            excess_h = len(human_ids) - max(1, int(max_human_tabs))
+            for t in removable_human[:excess_h]:
+                tid = str(t["id"])
+                with contextlib.suppress(Exception):
+                    res = await self.close_tab(tid)
+                    if res.get("closed"):
+                        closed_ids.append(tid)
+                        tabs = [x for x in tabs if x.get("id") != tid]
+                    elif res.get("recycled_to_blank"):
+                        recycled_ids.append(tid)
+
+        # 3. Enforce max_bot_tabs for non-human, non-blank tabs
+        bot_candidates = [
+            t
+            for t in tabs
+            if str(t.get("id") or "") not in human_ids
+            and not (len(tabs) == 1 and str(t.get("url") or "") in _BLANK_TAB_URLS)
+            and str(t.get("url") or "") not in _BLANK_TAB_URLS
+        ]
+        bot_limit = max(1, int(max_bot_tabs))
+        if len(bot_candidates) > bot_limit:
+            excess = len(bot_candidates) - bot_limit
+            for t in bot_candidates:
+                if excess <= 0:
+                    break
+                tid = str(t.get("id") or "")
+                if tid in protected or tid in active_bot_ids:
+                    continue
+                with contextlib.suppress(Exception):
+                    res = await self.close_tab(tid)
+                    if res.get("closed"):
+                        closed_ids.append(tid)
+                        tabs = [x for x in tabs if x.get("id") != tid]
+                        excess -= 1
+                    elif res.get("recycled_to_blank"):
+                        recycled_ids.append(tid)
+                        excess -= 1
+
+        return {
+            "closed_ids": closed_ids,
+            "recycled_ids": recycled_ids,
+            "remaining_count": len(tabs),
+        }
 
     async def reload_tab(self, *, tab_id: str | None = None) -> dict[str, Any]:
         tab = await self._resolve_tab(tab_id)
@@ -330,13 +467,27 @@ class SharedBrowserManager:
         reuse_url: str | None = None,
         preferred_tab_id: str | None = None,
         excluded_tab_ids: set[str] | None = None,
+        max_bot_tabs: int | None = None,
+        human_tab_ids: set[str] | None = None,
+        active_bot_tab_ids: set[str] | None = None,
+        reuse_bot_tab: bool | None = None,
     ) -> dict[str, Any]:
-        """Reuse a bound/paused tab or open a dedicated new tab so other owner tabs stay untouched."""
+        """Reuse a bound/paused or idle bot tab within the bounded pool without exceeding max_bot_tabs."""
         safe_url = await self.validate_navigation_url(target_url)
         tabs = await self.list_tabs()
         target_dom = canonical_domain(reuse_url or safe_url)
-        excluded = excluded_tab_ids or set()
-        blank_urls = {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}
+        excluded = set(excluded_tab_ids or set())
+        human_ids = set(human_tab_ids or set())
+        busy_bot_ids = set(active_bot_tab_ids or set())
+        eff_max_bot = max(
+            1,
+            int(max_bot_tabs if max_bot_tabs is not None else self._settings.shared_browser_max_bot_tabs),
+        )
+        eff_reuse = (
+            bool(reuse_bot_tab)
+            if reuse_bot_tab is not None
+            else bool(self._settings.shared_browser_reuse_bot_tab)
+        )
 
         if preferred_tab_id:
             for t in tabs:
@@ -346,7 +497,7 @@ class SharedBrowserManager:
 
         if reuse_url:
             for t in tabs:
-                if t["id"] in excluded:
+                if t["id"] in excluded or t["id"] in human_ids or t["id"] in busy_bot_ids:
                     continue
                 if t["url"] == reuse_url or (target_dom and canonical_domain(t["url"]) == target_dom):
                     await self.activate_tab(t["id"])
@@ -354,18 +505,67 @@ class SharedBrowserManager:
 
         if target_dom:
             for t in tabs:
-                if t["id"] in excluded or t["url"] in blank_urls:
+                if t["id"] in excluded or t["id"] in human_ids or t["id"] in busy_bot_ids or t["url"] in _BLANK_TAB_URLS:
                     continue
                 if canonical_domain(t["url"]) == target_dom:
                     await self.activate_tab(t["id"])
                     return t
 
+        # Prefer reusing any idle about:blank sentinel (which counts as 0 active bot tabs)
         for t in tabs:
-            if t["id"] in excluded:
+            if t["id"] in excluded or t["id"] in human_ids or t["id"] in busy_bot_ids:
                 continue
-            if t["url"] in blank_urls:
+            if t["url"] in _BLANK_TAB_URLS:
                 await self.activate_tab(t["id"])
                 return t
+
+        # Prune idle overflow / duplicate blank tabs before allocating against budget
+        await self.reconcile_page_tabs(
+            protected_tab_ids=excluded | human_ids | busy_bot_ids,
+            human_tab_ids=human_ids,
+            active_bot_tab_ids=busy_bot_ids,
+            max_bot_tabs=eff_max_bot,
+            max_human_tabs=self._settings.shared_browser_max_human_tabs,
+            human_control_active=True,
+        )
+        tabs = await self.list_tabs()
+
+        # Reuse any idle non-human non-excluded tab if reuse is enabled or pool is near cap
+        idle_reusable = [
+            t
+            for t in tabs
+            if t.get("id")
+            and t["id"] not in excluded
+            and t["id"] not in human_ids
+            and t["id"] not in busy_bot_ids
+        ]
+        if eff_reuse and idle_reusable:
+            chosen = idle_reusable[0]
+            await self.activate_tab(chosen["id"])
+            return chosen
+
+        # Count currently active bot tabs (a single about:blank sentinel counts as 0 active bot tabs)
+        active_bot_tabs = [
+            t
+            for t in tabs
+            if t.get("id")
+            and t["id"] not in human_ids
+            and not (
+                len(tabs) == 1
+                and str(t.get("url") or "") in _BLANK_TAB_URLS
+                and t["id"] not in busy_bot_ids
+            )
+            and (str(t.get("url") or "") not in _BLANK_TAB_URLS or t["id"] in busy_bot_ids or t["id"] in excluded)
+        ]
+        if len(active_bot_tabs) >= eff_max_bot:
+            if idle_reusable:
+                chosen = idle_reusable[0]
+                await self.activate_tab(chosen["id"])
+                return chosen
+            raise TabBudgetExhaustedError(
+                f"Bot browser tab budget reached ({len(active_bot_tabs)}/{eff_max_bot} bot tabs in use)",
+                next_eligible_at=utcnow() + timedelta(seconds=30),
+            )
 
         new_tab = await self.open_tab("about:blank")
         if new_tab["id"]:

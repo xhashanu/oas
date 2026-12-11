@@ -46,6 +46,12 @@ class UpdateConfigRequest(BaseModel):
     funnel_auto_preview_enabled: bool | None = None
     funnel_auto_execute_approved: bool | None = None
     funnel_auto_approve_safe_directories: bool | None = None
+    funnel_auto_run_logged_in_only: bool | None = None
+    funnel_allow_public_no_login_auto: bool | None = None
+    shared_browser_max_bot_tabs: int | None = None
+    shared_browser_max_human_tabs: int | None = None
+    shared_browser_tab_idle_ttl_seconds: int | None = None
+    shared_browser_reuse_bot_tab: bool | None = None
     auto_execute_awesome_draft_prs: bool | None = None
     auto_execute_canonical_syndication_drafts: bool | None = None
 

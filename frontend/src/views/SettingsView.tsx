@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bot,
+  GitBranch,
   Globe,
   Monitor,
   Palette,
@@ -42,12 +43,14 @@ import {
   RuntimeConfig,
   SearchStatusResponse,
   SyncStatusResponse,
+  SystemUpdateStatus,
   VerifierStatusResponse,
   WorkspaceAccount,
 } from "../api/client";
 import { BrandKitTile } from "../components/settings/BrandKitTile";
 import { SyncBindingsTile } from "../components/settings/SyncBindingsTile";
 import { SystemAuditTile } from "../components/settings/SystemAuditTile";
+import { UpdatesTimelineTile } from "../components/settings/UpdatesTimelineTile";
 import { LoadingState } from "../components/ui";
 import { QueriesSuppressionView } from "./QueriesSuppressionView";
 import { WorkspacesView } from "./WorkspacesView";
@@ -60,7 +63,8 @@ export type SettingsTileId =
   | "discovery"
   | "brand-kit"
   | "sync"
-  | "system";
+  | "system"
+  | "updates";
 
 const AUTONOMY_OPTIONS = [
   { value: "tier1", label: "tier1 (Supervised — All drafts & actions require human approval)" },
@@ -129,6 +133,7 @@ export function SettingsView({
   const [searchStatus, setSearchStatus] = useState<SearchStatusResponse | null>(null);
   const [suppressionCount, setSuppressionCount] = useState(0);
   const [queryCount, setQueryCount] = useState(0);
+  const [updateStatus, setUpdateStatus] = useState<SystemUpdateStatus | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [togglingOutbound, setTogglingOutbound] = useState(false);
@@ -152,7 +157,7 @@ export function SettingsView({
 
   const load = useCallback(async () => {
     try {
-      const [cRes, aRes, wRes, bRes, pRes, sRes, bkRes, supRes, qRes, stRes] =
+      const [cRes, aRes, wRes, bRes, pRes, sRes, bkRes, supRes, qRes, stRes, upRes] =
         await Promise.all([
           api.getConfig(),
           api.listAudit(),
@@ -164,6 +169,7 @@ export function SettingsView({
           api.listSuppression().catch(() => ({ entries: [] })),
           api.listQueries().catch(() => ({ queries: [] })),
           api.getSearchStatus().catch(() => null),
+          api.getSystemUpdates().catch(() => null),
         ]);
       setCfg(cRes);
       setAudit(aRes.items);
@@ -174,6 +180,7 @@ export function SettingsView({
       setSuppressionCount(supRes.entries.length);
       setQueryCount(qRes.queries.length);
       setSearchStatus(stRes);
+      setUpdateStatus(upRes);
       if (pRes) {
         setProxyCfg(pRes);
         setProxyBypassInput((pRes.bypass_hosts ?? []).join(", "));
@@ -259,6 +266,11 @@ export function SettingsView({
         funnel_auto_preview_enabled: cfg.funnel_auto_preview_enabled ?? true,
         funnel_auto_execute_approved: cfg.funnel_auto_execute_approved ?? true,
         funnel_auto_approve_safe_directories: cfg.funnel_auto_approve_safe_directories ?? false,
+        funnel_auto_run_logged_in_only: cfg.funnel_auto_run_logged_in_only ?? true,
+        funnel_allow_public_no_login_auto: cfg.funnel_allow_public_no_login_auto ?? true,
+        shared_browser_max_bot_tabs: cfg.shared_browser_max_bot_tabs ?? 3,
+        shared_browser_max_human_tabs: cfg.shared_browser_max_human_tabs ?? 3,
+        shared_browser_reuse_bot_tab: cfg.shared_browser_reuse_bot_tab ?? true,
       });
       setCfg(updated);
       onNotify(`Saved RuntimeConfig v${updated.version}`);
@@ -415,8 +427,22 @@ export function SettingsView({
         keywords: ["jobs", "workers", "audit", "readiness", "lychee", "playwright", "redis", "keys", "rotation"],
         icon: Bot,
       },
+      {
+        id: "updates",
+        title: "Updates & Release Timeline",
+        description: "Active production version, Alembic revision, recent commit & deploy timeline, and instant main pull",
+        summary: updateStatus
+          ? `v${updateStatus.app_version} · ${updateStatus.head_short_sha ?? "no-git"} · ${
+              updateStatus.behind_count > 0
+                ? `${updateStatus.behind_count} behind main`
+                : "Up to date"
+            }`
+          : "Version & Git Sync",
+        keywords: ["updates", "version", "release", "deploy", "timeline", "history", "git", "pull", "main"],
+        icon: GitBranch,
+      },
     ];
-  }, [cfg, overview, workspaces, browserQuota, searchStatus, suppressionCount, queryCount, brandKit, syncStatus, proxyCfg]);
+  }, [cfg, overview, workspaces, browserQuota, searchStatus, suppressionCount, queryCount, brandKit, syncStatus, proxyCfg, updateStatus]);
 
   const filteredTiles = useMemo(() => {
     const q = tileSearch.trim().toLowerCase();
@@ -450,7 +476,7 @@ export function SettingsView({
               <Text type="supporting" color="secondary">
                 {activeTileMeta
                   ? activeTileMeta.description
-                  : "Unified 8-Tile Control Center — every key, kill-switch, cap, brand asset, and sync binding lives here"}
+                  : "Unified 9-Tile Control Center — every key, kill-switch, cap, brand asset, sync binding, and release lives here"}
               </Text>
             </VStack>
             <HStack gap={2} align="center">
@@ -458,7 +484,7 @@ export function SettingsView({
                 <Button
                   variant="secondary"
                   size="sm"
-                  label="← All 8 Settings Tiles"
+                  label="← All 9 Settings Tiles"
                   onClick={() => selectTile(null)}
                 />
               )}
@@ -667,6 +693,20 @@ export function SettingsView({
                             label="Scheduler auto-discover every 6h across active funnels"
                             value={cfg.funnel_auto_discover_enabled ?? true}
                             onChange={(v) => setCfg({ ...cfg, funnel_auto_discover_enabled: v })}
+                          />
+                          <Switch
+                            label="Auto-run only on Logged-In & Supported sites (rest wait in Human Approval Queue)"
+                            value={cfg.funnel_auto_run_logged_in_only ?? true}
+                            onChange={(v) =>
+                              setCfg({ ...cfg, funnel_auto_run_logged_in_only: v })
+                            }
+                          />
+                          <Switch
+                            label="Allow unattended auto-run on verified Public Supported directories"
+                            value={cfg.funnel_allow_public_no_login_auto ?? true}
+                            onChange={(v) =>
+                              setCfg({ ...cfg, funnel_allow_public_no_login_auto: v })
+                            }
                           />
 
                           <Divider />
@@ -970,6 +1010,13 @@ export function SettingsView({
                             value={cfg.funnel_auto_execute_approved ?? true}
                             onChange={(v) => setCfg({ ...cfg, funnel_auto_execute_approved: v })}
                           />
+                          <Switch
+                            label="Reuse active shared Chromium tab across sequential bot actions"
+                            value={cfg.shared_browser_reuse_bot_tab ?? true}
+                            onChange={(v) =>
+                              setCfg({ ...cfg, shared_browser_reuse_bot_tab: v })
+                            }
+                          />
 
                           <Grid columns={{ minWidth: 240, max: 2 }} gap={3}>
                             <Selector
@@ -991,6 +1038,28 @@ export function SettingsView({
                               hasNumberSteppers
                               value={cfg.browser_use_daily_limit ?? 0}
                               onChange={(val) => setCfg({ ...cfg, browser_use_daily_limit: val })}
+                            />
+                            <NumberInput
+                              label="Max Concurrent Bot Chromium Tabs"
+                              min={1}
+                              max={5}
+                              isIntegerOnly
+                              hasNumberSteppers
+                              value={cfg.shared_browser_max_bot_tabs ?? 3}
+                              onChange={(val) =>
+                                setCfg({ ...cfg, shared_browser_max_bot_tabs: val })
+                              }
+                            />
+                            <NumberInput
+                              label="Max Concurrent Human Queue Tabs"
+                              min={1}
+                              max={6}
+                              isIntegerOnly
+                              hasNumberSteppers
+                              value={cfg.shared_browser_max_human_tabs ?? 3}
+                              onChange={(val) =>
+                                setCfg({ ...cfg, shared_browser_max_human_tabs: val })
+                              }
                             />
                           </Grid>
                         </FormLayout>
@@ -1221,6 +1290,15 @@ export function SettingsView({
                   audit={audit}
                   components={overview?.components ?? {}}
                   onReloadAudit={reloadAudit}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* TILE 9: Updates & Release Timeline */}
+              {selectedTile === "updates" && (
+                <UpdatesTimelineTile
+                  status={updateStatus}
+                  onStatusChange={setUpdateStatus}
                   onNotify={onNotify}
                 />
               )}

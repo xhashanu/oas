@@ -16,7 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from oas.config import Settings
+from oas.domain.backlink_payload import ActionPayloadV2
 from oas.domain.errors import ConflictError, SSRFBlockedError
 from oas.domain.urls import canonical_domain
 from oas.infra.browser_runtime import (
@@ -269,6 +272,13 @@ class BrowserActionResult:
     needs_human_action: bool = False
     human_reason: str | None = None
     extracted_url: str | None = None
+    result_url: str | None = None
+    profile_url: str | None = None
+    auth_method_used: str | None = None
+    username_used: str | None = None
+    backlink_placed: bool = False
+    rescued_from_checkpoint: bool = False
+    milestones: list[dict[str, Any]] = field(default_factory=list)
     detected_fields: list[str] = field(default_factory=list)
     requires_reciprocal_link: bool = False
     summary: str = ""
@@ -282,6 +292,39 @@ class BrowserActionResult:
     steps_taken: int = 0
     cost_usd: float = 0.0
     error: str | None = None
+
+
+def compute_allowed_domains(
+    target_url: str,
+    *,
+    extra_allowed_domains: list[str] | None = None,
+    otp_broker_url: str | None = None,
+    preferred_auth_methods: list[str] | None = None,
+) -> list[str]:
+    """Build strict domain allowlist; allows accounts.google.com only when google_sso is enabled."""
+    domain = canonical_domain(target_url)
+    if not domain:
+        return []
+    allowed_domains = [domain, f"*.{domain}"]
+    for extra in extra_allowed_domains or []:
+        clean_extra = canonical_domain(extra)
+        if clean_extra and clean_extra not in allowed_domains and "*" not in clean_extra:
+            allowed_domains.append(clean_extra)
+
+    norm_methods = {m.strip().lower() for m in (preferred_auth_methods or []) if str(m).strip()}
+    google_sso_enabled = "google_sso" in norm_methods
+
+    if otp_broker_url:
+        for auth_dom in DEFAULT_AUTH_ALLOWED_DOMAINS:
+            if auth_dom == "accounts.google.com" and not google_sso_enabled:
+                continue
+            if auth_dom not in allowed_domains:
+                allowed_domains.extend([auth_dom, f"*.{auth_dom}"])
+
+    if google_sso_enabled and "accounts.google.com" not in allowed_domains:
+        allowed_domains.extend(["accounts.google.com", "*.accounts.google.com"])
+
+    return allowed_domains
 
 
 @dataclass
@@ -462,6 +505,67 @@ class BrowserUseAdapter:
         await resolve_and_validate_host(host, port)
         return norm_url
 
+    async def _list_cdp_page_tab_ids(self, cdp_url: str) -> set[str]:
+        base = cdp_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+                resp = await client.get(f"{base}/json/list")
+                resp.raise_for_status()
+                items = resp.json()
+        except Exception:
+            return set()
+        if not isinstance(items, list):
+            return set()
+        return {
+            str(item.get("id") or "")
+            for item in items
+            if isinstance(item, dict) and item.get("type") == "page" and item.get("id")
+        }
+
+    async def _close_extra_cdp_tabs(
+        self,
+        cdp_url: str,
+        baseline_ids: set[str],
+        *,
+        keep_tab_id: str | None = None,
+    ) -> int:
+        """Close any extra CDP page tabs spawned during a subprocess run, keeping Chromium's last tab safe."""
+        if not baseline_ids and not keep_tab_id:
+            return 0
+        base = cdp_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+                resp = await client.get(f"{base}/json/list")
+                resp.raise_for_status()
+                items = resp.json()
+        except Exception:
+            return 0
+        if not isinstance(items, list):
+            return 0
+        pages = [item for item in items if isinstance(item, dict) and item.get("type") == "page" and item.get("id")]
+        if len(pages) <= 1:
+            return 0
+        allowed = set(baseline_ids)
+        if keep_tab_id:
+            allowed.add(str(keep_tab_id))
+        extra_ids = [str(p["id"]) for p in pages if str(p["id"]) not in allowed]
+        if not extra_ids:
+            return 0
+        closed = 0
+        remaining_count = len(pages)
+        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+            for tid in extra_ids:
+                if remaining_count <= 1:
+                    break
+                with contextlib.suppress(Exception):
+                    close_resp = await client.get(f"{base}/json/close/{tid}")
+                    if close_resp.status_code < 400:
+                        closed += 1
+                        remaining_count -= 1
+        if closed:
+            logger.info("browser_use_closed_extra_cdp_tabs", closed_count=closed)
+        return closed
+
     async def _invoke_runner(
         self,
         *,
@@ -470,81 +574,115 @@ class BrowserUseAdapter:
         timeout_seconds: int,
         storage_state_json: str | None = None,
         cancel_check: Callable[[], Awaitable[bool]] | None = None,
+        progress_out: dict[str, Any] | None = None,
+        state_out_ref: dict[str, str | None] | None = None,
     ) -> tuple[int, str, str, str | None, bool]:
         async with self._semaphore:
-            with tempfile.TemporaryDirectory(prefix="oas_bu_") as tmp_dir:
-                tmp_root = Path(tmp_dir)
-                run_spec = dict(spec)
-                if run_spec.get("action") == "agent_task":
-                    state_out = tmp_root / "state_out.json"
-                    run_spec["state_out_path"] = str(state_out)
-                    if storage_state_json and storage_state_json.strip():
-                        state_in = tmp_root / "state_in.json"
-                        state_in.write_text(storage_state_json, encoding="utf-8")
-                        run_spec["state_in_path"] = str(state_in)
-                else:
-                    state_out = None
-
-                proc = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    "-m",
-                    "oas.infra._browser_use_runner",
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=tmp_dir,
-                    env=scrubbed_env,
-                )
-                cancelled_by_owner = False
-                comm_task = asyncio.create_task(
-                    proc.communicate(input=json.dumps(run_spec).encode("utf-8"))
-                )
-                deadline = asyncio.get_running_loop().time() + float(timeout_seconds + 20)
-                try:
-                    while not comm_task.done():
-                        remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            raise TimeoutError
-                        wait_slice = min(1.0, remaining) if cancel_check is not None else remaining
-                        done, _ = await asyncio.wait({comm_task}, timeout=wait_slice)
-                        if done:
-                            break
-                        if cancel_check is not None:
-                            try:
-                                if await cancel_check():
-                                    cancelled_by_owner = True
-                                    with contextlib.suppress(ProcessLookupError):
-                                        proc.terminate()
-                                    try:
-                                        await asyncio.wait_for(comm_task, timeout=3.0)
-                                    except TimeoutError:
-                                        with contextlib.suppress(ProcessLookupError):
-                                            proc.kill()
-                                        comm_task.cancel()
-                                        await asyncio.gather(comm_task, return_exceptions=True)
-                                    except BaseException:
-                                        pass
-                                    break
-                            except Exception:
-                                pass
-                    if not cancelled_by_owner:
-                        stdout_bytes, stderr_bytes = await comm_task
+            cdp_url = str(spec.get("cdp_url") or "").strip() or None
+            pre_tab_ids: set[str] = (
+                await self._list_cdp_page_tab_ids(cdp_url) if cdp_url else set()
+            )
+            eff_env = dict(scrubbed_env)
+            if spec.get("shared_browser") and cdp_url:
+                eff_env["OAS_SINGLE_TAB_MODE"] = "1"
+            try:
+                with tempfile.TemporaryDirectory(prefix="oas_bu_") as tmp_dir:
+                    tmp_root = Path(tmp_dir)
+                    run_spec = dict(spec)
+                    if pre_tab_ids:
+                        run_spec["pre_existing_tab_ids"] = sorted(pre_tab_ids)
+                    progress_file: Path | None = None
+                    if run_spec.get("action") == "agent_task":
+                        state_out = tmp_root / "state_out.json"
+                        run_spec["state_out_path"] = str(state_out)
+                        progress_file = tmp_root / "progress.json"
+                        run_spec["progress_file_path"] = str(progress_file)
+                        if storage_state_json and storage_state_json.strip():
+                            state_in = tmp_root / "state_in.json"
+                            state_in.write_text(storage_state_json, encoding="utf-8")
+                            run_spec["state_in_path"] = str(state_in)
                     else:
-                        stdout_bytes, stderr_bytes = b"", b""
-                except TimeoutError:
-                    comm_task.cancel()
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
-                    raise
+                        state_out = None
 
-                out_state_json: str | None = None
-                if state_out is not None and state_out.is_file():
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-m",
+                        "oas.infra._browser_use_runner",
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        cwd=tmp_dir,
+                        env=eff_env,
+                    )
+                    cancelled_by_owner = False
+                    comm_task = asyncio.create_task(
+                        proc.communicate(input=json.dumps(run_spec).encode("utf-8"))
+                    )
+                    deadline = asyncio.get_running_loop().time() + float(timeout_seconds + 20)
+                    out_state_json: str | None = None
                     try:
-                        if state_out.stat().st_size <= 5 * 1024 * 1024:
-                            out_state_json = state_out.read_text(encoding="utf-8")
-                    except OSError:
-                        out_state_json = None
+                        while not comm_task.done():
+                            remaining = deadline - asyncio.get_running_loop().time()
+                            if remaining <= 0:
+                                raise TimeoutError
+                            wait_slice = min(1.0, remaining) if cancel_check is not None else remaining
+                            done, _ = await asyncio.wait({comm_task}, timeout=wait_slice)
+                            if done:
+                                break
+                            if cancel_check is not None:
+                                try:
+                                    if await cancel_check():
+                                        cancelled_by_owner = True
+                                        with contextlib.suppress(ProcessLookupError):
+                                            proc.terminate()
+                                        try:
+                                            await asyncio.wait_for(comm_task, timeout=3.0)
+                                        except TimeoutError:
+                                            with contextlib.suppress(ProcessLookupError):
+                                                proc.kill()
+                                            comm_task.cancel()
+                                            await asyncio.gather(comm_task, return_exceptions=True)
+                                        except BaseException:
+                                            pass
+                                        break
+                                except Exception:
+                                    pass
+                        if not cancelled_by_owner:
+                            stdout_bytes, stderr_bytes = await comm_task
+                        else:
+                            stdout_bytes, stderr_bytes = b"", b""
+                    except TimeoutError:
+                        comm_task.cancel()
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        await proc.wait()
+                        raise
+                    finally:
+                        if progress_out is not None and progress_file is not None and progress_file.is_file():
+                            try:
+                                if progress_file.stat().st_size <= 1024 * 1024:
+                                    parsed_prog = json.loads(
+                                        progress_file.read_text(encoding="utf-8")
+                                    )
+                                    if isinstance(parsed_prog, dict):
+                                        progress_out.update(parsed_prog)
+                            except (OSError, ValueError):
+                                pass
+                        if state_out is not None and state_out.is_file():
+                            try:
+                                if state_out.stat().st_size <= 5 * 1024 * 1024:
+                                    out_state_json = state_out.read_text(encoding="utf-8")
+                            except OSError:
+                                out_state_json = None
+                        if state_out_ref is not None:
+                            state_out_ref["storage_state_json"] = out_state_json
+            finally:
+                if cdp_url:
+                    await self._close_extra_cdp_tabs(
+                        cdp_url,
+                        pre_tab_ids,
+                        keep_tab_id=str(spec.get("tab_id") or "") or None,
+                    )
         return (
             proc.returncode or 0,
             stdout_bytes.decode("utf-8", errors="replace").strip(),
@@ -738,6 +876,19 @@ class BrowserUseAdapter:
         """Backward-compatible wrapper that closes interactive browser and returns final snapshot."""
         return await self.close_interactive_handoff(action_id)
 
+    async def _sanitize_optional_url(self, raw_url: Any, *, action_id: int) -> str | None:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return None
+        try:
+            return await self._validate_safe_target(raw_url.strip())
+        except SSRFBlockedError:
+            logger.warning(
+                "browser_use_extracted_unsafe_url",
+                action_id=action_id,
+                extracted_url=raw_url,
+            )
+            return None
+
     async def run_task(
         self,
         *,
@@ -752,6 +903,7 @@ class BrowserUseAdapter:
         llm_model: str | None = None,
         headless: bool | None = None,
         form_data: dict[str, Any] | None = None,
+        payload_v2: ActionPayloadV2 | dict[str, Any] | None = None,
         respect_robots: bool = False,
         storage_state_json: str | None = None,
         resume_url: str | None = None,
@@ -833,15 +985,27 @@ class BrowserUseAdapter:
                 ),
             )
 
-        allowed_domains = [domain, f"*.{domain}"]
-        for extra in extra_allowed_domains or []:
-            clean_extra = canonical_domain(extra)
-            if clean_extra and clean_extra not in allowed_domains and "*" not in clean_extra:
-                allowed_domains.append(clean_extra)
-        if otp_broker_url:
-            for auth_dom in DEFAULT_AUTH_ALLOWED_DOMAINS:
-                if auth_dom not in allowed_domains:
-                    allowed_domains.extend([auth_dom, f"*.{auth_dom}"])
+        payload_v2_obj: ActionPayloadV2 | None = None
+        if isinstance(payload_v2, ActionPayloadV2):
+            payload_v2_obj = payload_v2
+        elif isinstance(payload_v2, dict):
+            with contextlib.suppress(Exception):
+                payload_v2_obj = ActionPayloadV2.model_validate(payload_v2)
+        elif isinstance(form_data, dict) and form_data.get("schema_version") == 2:
+            with contextlib.suppress(Exception):
+                payload_v2_obj = ActionPayloadV2.model_validate(form_data)
+
+        preferred_methods = (
+            payload_v2_obj.auth_plan.preferred_methods
+            if payload_v2_obj is not None
+            else None
+        )
+        allowed_domains = compute_allowed_domains(
+            safe_url,
+            extra_allowed_domains=extra_allowed_domains,
+            otp_broker_url=otp_broker_url,
+            preferred_auth_methods=preferred_methods,
+        )
 
         eff_resume_url = safe_url
         if resume_url and resume_url.strip():
@@ -901,6 +1065,7 @@ class BrowserUseAdapter:
             "allowed_domains": allowed_domains,
             "dry_run": dry_run,
             "form_data": form_data or {},
+            "payload_v2": payload_v2_obj.model_dump(mode="json") if payload_v2_obj is not None else None,
             "headless": eff_headless,
             "max_steps": self._settings.browser_use_max_steps,
             "timeout_seconds": self._settings.browser_use_timeout_seconds,
@@ -911,7 +1076,9 @@ class BrowserUseAdapter:
             "use_vision": eff_use_vision,
             "otp_broker_url": otp_broker_url,
             "otp_bearer_token": otp_bearer_token,
-            "otp_email": otp_email or (form_data or {}).get("support_email", ""),
+            "otp_email": otp_email
+            or (payload_v2_obj.auth_plan.account_identity.email if payload_v2_obj is not None else "")
+            or (form_data or {}).get("support_email", ""),
             "otp_poll_attempts": otp_poll_attempts or self._settings.browser_use_otp_poll_attempts,
             "otp_poll_interval_seconds": (
                 otp_poll_interval_seconds or self._settings.browser_use_otp_poll_interval_seconds
@@ -925,6 +1092,8 @@ class BrowserUseAdapter:
             llm_base_url=base_url,
         )
 
+        progress_out: dict[str, Any] = {}
+        state_out_ref: dict[str, str | None] = {}
         try:
             rc, stdout_text, stderr_text, out_state_json, cancelled_by_owner = await self._invoke_runner(
                 spec=spec,
@@ -932,13 +1101,66 @@ class BrowserUseAdapter:
                 timeout_seconds=self._settings.browser_use_timeout_seconds,
                 storage_state_json=storage_state_json,
                 cancel_check=cancel_check,
+                progress_out=progress_out,
+                state_out_ref=state_out_ref,
             )
         except TimeoutError:
+            cp_stage = str(progress_out.get("stage") or "").strip().lower()
+            cp_completed = bool(progress_out.get("completed"))
+            cp_milestones = list(progress_out.get("milestones") or [])
+            cp_result_url = await self._sanitize_optional_url(
+                progress_out.get("result_url"), action_id=action_id
+            )
+            cp_profile_url = await self._sanitize_optional_url(
+                progress_out.get("profile_url"), action_id=action_id
+            )
+            rescued_url = cp_result_url or cp_profile_url
+            rescued_state = state_out_ref.get("storage_state_json")
+            if (cp_completed or cp_stage == "profile_saved") and rescued_url is not None and not dry_run:
+                return BrowserActionResult(
+                    available=True,
+                    success=True,
+                    submitted=True,
+                    needs_human_action=False,
+                    extracted_url=rescued_url,
+                    result_url=rescued_url,
+                    profile_url=cp_profile_url or rescued_url,
+                    auth_method_used=progress_out.get("auth_method"),
+                    username_used=progress_out.get("username"),
+                    backlink_placed=bool(progress_out.get("backlink_placed", True)),
+                    rescued_from_checkpoint=True,
+                    milestones=cp_milestones,
+                    storage_state_json=rescued_state,
+                    summary=str(
+                        progress_out.get("summary")
+                        or f"Rescued completed outcome ({cp_stage}) from progress checkpoint after timeout."
+                    ),
+                    error=None,
+                )
+            if cp_milestones or cp_stage in {"logged_in", "account_registered", "otp_verified", "needs_google_login"}:
+                return BrowserActionResult(
+                    available=True,
+                    success=False,
+                    submitted=False,
+                    needs_human_action=True,
+                    human_reason="google_sso_login_required" if cp_stage == "needs_google_login" else "timeout",
+                    extracted_url=rescued_url,
+                    result_url=cp_result_url,
+                    profile_url=cp_profile_url,
+                    auth_method_used=progress_out.get("auth_method"),
+                    username_used=progress_out.get("username"),
+                    rescued_from_checkpoint=True,
+                    milestones=cp_milestones,
+                    storage_state_json=rescued_state,
+                    summary=f"Timed out after {self._settings.browser_use_timeout_seconds}s; rescued milestone(s): {cp_stage or 'progress'}.",
+                    error=f"browser-use subprocess timed out after {self._settings.browser_use_timeout_seconds}s",
+                )
             return BrowserActionResult(
                 available=True,
                 success=False,
                 needs_human_action=True,
                 human_reason="timeout",
+                storage_state_json=rescued_state,
                 error=f"browser-use subprocess timed out after {self._settings.browser_use_timeout_seconds}s",
             )
 
@@ -950,6 +1172,9 @@ class BrowserUseAdapter:
                 human_reason="owner_takeover",
                 last_paused_url=eff_resume_url,
                 storage_state_json=out_state_json,
+                milestones=list(progress_out.get("milestones") or []),
+                auth_method_used=progress_out.get("auth_method"),
+                username_used=progress_out.get("username"),
                 summary="Paused immediately for owner takeover in Live Browser.",
             )
 
@@ -964,6 +1189,7 @@ class BrowserUseAdapter:
                 available=True,
                 success=False,
                 storage_state_json=out_state_json,
+                milestones=list(progress_out.get("milestones") or []),
                 error=stderr_text[:400] or f"Subprocess exited with code {rc}",
             )
 
@@ -974,31 +1200,26 @@ class BrowserUseAdapter:
                 available=True,
                 success=False,
                 storage_state_json=out_state_json,
+                milestones=list(progress_out.get("milestones") or []),
                 error=f"Malformed browser-use output: {exc}",
             )
 
-        extracted_url = payload.get("extracted_url")
-        if isinstance(extracted_url, str) and extracted_url.strip():
-            try:
-                extracted_url = await self._validate_safe_target(extracted_url.strip())
-            except SSRFBlockedError:
-                logger.warning(
-                    "browser_use_extracted_unsafe_url",
-                    action_id=action_id,
-                    extracted_url=extracted_url,
-                )
-                extracted_url = None
-        else:
-            extracted_url = None
-
-        last_paused_url = payload.get("last_paused_url")
-        if isinstance(last_paused_url, str) and last_paused_url.strip():
-            try:
-                last_paused_url = await self._validate_safe_target(last_paused_url.strip())
-            except SSRFBlockedError:
-                last_paused_url = None
-        else:
-            last_paused_url = None
+        extracted_url = await self._sanitize_optional_url(
+            payload.get("extracted_url") or progress_out.get("result_url") or progress_out.get("profile_url"),
+            action_id=action_id,
+        )
+        result_url = await self._sanitize_optional_url(
+            payload.get("result_url") or progress_out.get("result_url"),
+            action_id=action_id,
+        ) or extracted_url
+        profile_url = await self._sanitize_optional_url(
+            payload.get("profile_url") or progress_out.get("profile_url"),
+            action_id=action_id,
+        )
+        last_paused_url = await self._sanitize_optional_url(
+            payload.get("last_paused_url"),
+            action_id=action_id,
+        )
 
         rel_screenshot: str | None = None
         raw_shot = payload.get("screenshot_path")
@@ -1007,16 +1228,32 @@ class BrowserUseAdapter:
             if shot_p.is_relative_to(self.screenshots_root()) and shot_p.is_file():
                 rel_screenshot = shot_p.name
 
+        milestones = list(payload.get("milestones") or progress_out.get("milestones") or [])
+        rescued_flag = bool(payload.get("rescued_from_checkpoint", False))
+        submitted_flag = bool(payload.get("submitted", False))
+        success_flag = bool(payload.get("success", False))
+        if not submitted_flag and not dry_run and bool(progress_out.get("completed")) and (result_url or profile_url):
+            submitted_flag = True
+            success_flag = True
+            rescued_flag = True
+
         return BrowserActionResult(
             available=bool(payload.get("available", True)),
-            success=bool(payload.get("success", False)),
-            submitted=bool(payload.get("submitted", False)),
+            success=success_flag,
+            submitted=submitted_flag,
             needs_human_action=bool(payload.get("needs_human_action", False)),
             human_reason=payload.get("human_reason"),
-            extracted_url=extracted_url,
+            extracted_url=extracted_url or result_url or profile_url,
+            result_url=result_url or extracted_url,
+            profile_url=profile_url,
+            auth_method_used=payload.get("auth_method_used") or progress_out.get("auth_method"),
+            username_used=payload.get("username_used") or progress_out.get("username"),
+            backlink_placed=bool(payload.get("backlink_placed") or progress_out.get("backlink_placed")),
+            rescued_from_checkpoint=rescued_flag,
+            milestones=milestones,
             detected_fields=list(payload.get("detected_fields") or []),
             requires_reciprocal_link=bool(payload.get("requires_reciprocal_link", False)),
-            summary=str(payload.get("summary") or ""),
+            summary=str(payload.get("summary") or progress_out.get("summary") or ""),
             judgement=payload.get("judgement"),
             screenshot_path=rel_screenshot,
             storage_state_json=out_state_json,

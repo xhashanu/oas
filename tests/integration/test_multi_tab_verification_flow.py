@@ -469,6 +469,7 @@ async def test_single_tab_persists_across_take_control_handoff_failure_and_resum
             status=BacklinkActionStatus.APPROVED.value,
             payload={"tool_name": "Toolbox24"},
         )
+        await uow.backlinks.update_fields(int(a1["id"]), approved_by="owner:dash")
         a2, _ = await uow.backlinks.create_or_get(
             prospect_id=None,
             funnel=BacklinkFunnel.BRAND_PROFILE.value,

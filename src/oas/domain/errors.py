@@ -68,6 +68,15 @@ class BrowserBusyHumanError(OASError):
         super().__init__(reason)
 
 
+class TabBudgetExhaustedError(OASError):
+    """Raised when shared browser bot or human tab pool has reached its configured maximum."""
+
+    def __init__(self, reason: str, *, next_eligible_at: datetime) -> None:
+        self.next_eligible_at = next_eligible_at
+        self.reason = reason
+        super().__init__(reason)
+
+
 class ProxyUnreachableError(OASError):
     """Raised when a fail-closed residential/mobile browser proxy upstream is unreachable."""
 

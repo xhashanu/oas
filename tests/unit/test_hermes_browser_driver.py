@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -18,7 +18,7 @@ from oas.db.engine import create_db_engine, create_session_factory
 from oas.db.models import Base
 from oas.db.uow import make_uow_factory
 from oas.domain.enums import BacklinkActionStatus, BacklinkActionType, BacklinkFunnel
-from oas.domain.errors import PolicyDeniedError, SSRFBlockedError
+from oas.domain.errors import ConflictError, PolicyDeniedError, SSRFBlockedError
 from oas.domain.urls import canonical_domain, canonical_url_key
 from oas.infra import hermes_browser_driver as driver_mod
 from oas.infra.browser_use_adapter import BrowserUseAdapter
@@ -432,4 +432,75 @@ async def test_hermes_browser_finish_enforces_tier1_approval_and_persists_state(
     finally:
         await driver.close_all()
         await bus.close()
+        await engine.dispose()
+
+
+async def test_hermes_browser_driver_caps_sessions_and_releases_shared_bot_tab(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "hermes_cap.db"
+    engine = create_db_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    uow_factory = make_uow_factory(create_session_factory(engine))
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        app_secret="test-secret-hermes-cap",
+        shared_browser_enabled=True,
+        shared_browser_max_bot_tabs=1,
+    )
+    fake_shared_mgr = SimpleNamespace(
+        prepare_bot_tab=AsyncMock(return_value={"id": "bot-tab-1", "url": "https://example.com/1"}),
+        navigate=AsyncMock(return_value={"url": "https://example.com/1"}),
+        restore_tab_session=AsyncMock(),
+        eval_js=AsyncMock(
+            return_value={
+                "url": "https://example.com/1",
+                "title": "Submit Tool",
+                "captcha_signals": [],
+                "fields": [],
+                "text_excerpt": "Ready",
+            }
+        ),
+        export_domain_cookies=AsyncMock(return_value=None),
+        capture_screenshot_bytes=AsyncMock(return_value=None),
+    )
+    fake_shared_svc = SimpleNamespace(
+        acquire_bot_lease=AsyncMock(return_value={"lease_state": "bot_control"}),
+        release_bot_lease=AsyncMock(),
+        is_bot_cancel_requested=AsyncMock(return_value=False),
+        get_other_bound_tab_ids=AsyncMock(return_value=set()),
+        get_human_bound_tab_ids=AsyncMock(return_value=set()),
+        release_bot_tab=AsyncMock(return_value={"closed": True}),
+    )
+
+    driver = HermesBrowserDriver(
+        settings=settings,
+        uow_factory=uow_factory,
+        browser_use=BrowserUseAdapter(settings=settings),
+        shared_browser_manager=fake_shared_mgr,  # type: ignore[arg-type]
+        shared_browser_service=fake_shared_svc,  # type: ignore[arg-type]
+    )
+    try:
+        with patch.object(
+            driver_mod, "resolve_and_validate_host", new=AsyncMock(return_value="93.184.216.34")
+        ):
+            s1 = await driver.open_session(url="https://example.com/1")
+            assert s1["mode"] == "shared"
+            assert driver._sessions[s1["session_id"]].tab_id == "bot-tab-1"
+
+            # While max_bot_tabs=1 slot is occupied, opening a second concurrent session fails fast
+            with pytest.raises(ConflictError, match="Maximum concurrent Hermes browser sessions"):
+                await driver.open_session(url="https://example.com/2")
+
+            # Closing session 1 releases shared bot tab + bot lease, allowing the next session
+            await driver.close_session(s1["session_id"])
+            fake_shared_svc.release_bot_tab.assert_awaited_once()
+            fake_shared_svc.release_bot_lease.assert_awaited_once()
+
+            s2 = await driver.open_session(url="https://example.com/2")
+            assert s2["mode"] == "shared"
+    finally:
+        await driver.close_all()
         await engine.dispose()

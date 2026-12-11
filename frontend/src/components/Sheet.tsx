@@ -18,13 +18,19 @@ export function Sheet({
   children: React.ReactNode;
   widthClass?: string;
 }) {
-  const width = widthClass.includes("3xl")
-    ? 760
-    : widthClass.includes("2xl")
-      ? 680
-      : widthClass.includes("xl")
-        ? 580
-        : 520;
+  const width = widthClass.includes("6xl")
+    ? 1120
+    : widthClass.includes("5xl")
+      ? 980
+      : widthClass.includes("4xl")
+        ? 860
+        : widthClass.includes("3xl")
+          ? 760
+          : widthClass.includes("2xl")
+            ? 680
+            : widthClass.includes("xl")
+              ? 580
+              : 520;
 
   return (
     <Drawer

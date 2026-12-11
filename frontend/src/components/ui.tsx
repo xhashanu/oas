@@ -74,6 +74,16 @@ const BADGE_VARIANT_MAP: Record<string, BadgeVariant> = {
   missing: "error",
   unreachable: "error",
   github_awesome: "purple",
+
+  // Site authentication & automation classification states
+  logged_in: "success",
+  public_supported: "info",
+  login_required: "warning",
+  unclassified: "neutral",
+  blocked: "error",
+  ip_blocked: "error",
+  discarded: "error",
+  broken_site: "error",
 };
 
 /**
@@ -315,5 +325,33 @@ export function formatTime(iso: string | null | undefined): string {
     return new Date(iso).toLocaleString();
   } catch {
     return iso;
+  }
+}
+
+export function normalizeExternalHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatAuthStateLabel(authState: string | null | undefined): string {
+  switch ((authState || "unclassified").toLowerCase()) {
+    case "logged_in":
+      return "Logged-In (Auto)";
+    case "public_supported":
+      return "Public Form (Auto)";
+    case "login_required":
+      return "Login Required";
+    case "blocked":
+      return "Blocked / Omitted";
+    default:
+      return "Unclassified (Queue)";
   }
 }

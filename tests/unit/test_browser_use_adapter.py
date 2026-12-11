@@ -12,13 +12,18 @@ import pytest
 from pydantic import SecretStr
 
 from oas.config import Settings
+from oas.container import ServiceContainer
+from oas.domain.backlink_payload import normalize_and_upgrade_payload
 from oas.domain.errors import SSRFBlockedError
 from oas.infra._browser_use_runner import (
     BrowserUseStructuredOutput,
+    MilestoneProgressTracker,
     _build_strict_browser_guide,
     _extract_structured_fallback,
+    register_milestone_tools,
 )
 from oas.infra.browser_use_adapter import (
+    BrowserActionResult,
     BrowserUseAdapter,
     build_scrubbed_subprocess_env,
     resolve_browser_llm_config,
@@ -680,5 +685,256 @@ def test_build_strict_browser_guide_persistent_tab_rule_for_shared_browser() -> 
     assert "PERSISTENT JOB TAB RULE" in guide_shared
     assert "NEVER call new_tab()" in guide_shared
     assert "PERSISTENT JOB TAB RULE" not in guide_isolated
+
+
+async def test_milestone_tools_complete_task_stops_cleanly_and_parses_result(
+    migrated_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    from browser_use import Tools
+
+    progress_path = tmp_path / "progress.json"
+    auth_events: list[dict[str, Any]] = []
+    tracker = MilestoneProgressTracker(progress_path, auth_events=auth_events)
+    tools = Tools()
+    register_milestone_tools(tools, tracker)
+
+    fn_map = {tool.function.__name__: tool.function for tool in tools.functions}
+    rec_fn = fn_map["record_progress"]
+    done_fn = fn_map["complete_task"]
+
+    rec_res = await rec_fn(
+        stage="logged_in",
+        auth_method="google_sso",
+        username="tania",
+        notes="Signed in via Google",
+    )
+    assert "stage=logged_in" in str(rec_res.extracted_content)
+    assert not tracker.completion_event.is_set()
+
+    done_res = await done_fn(
+        result_url="https://pypi.org/user/toolbox24/",
+        profile_url="https://pypi.org/user/toolbox24/",
+        auth_method="google_sso",
+        username="tania",
+        backlink_placed=True,
+        summary="Profile saved with https://toolbox24.org",
+    )
+    assert done_res.stop_signal is True
+    assert tracker.completion_event.is_set()
+    saved = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert saved["completed"] is True
+    assert saved["stage"] == "completed"
+    assert saved["profile_url"] == "https://pypi.org/user/toolbox24/"
+
+    # Verify BrowserUseAdapter.run_task parses completed runner JSON cleanly
+    migrated_settings.browser_use_enabled = True
+    migrated_settings.browser_use_llm_api_key = SecretStr("test-key")
+    migrated_settings.backlink_screenshots_dir = tmp_path / "shots"
+    migrated_settings.shared_browser_profile_dir = tmp_path / "profiles"
+
+    v2 = normalize_and_upgrade_payload(
+        {},
+        funnel="brand_profile",
+        target_url="https://pypi.org/manage/account/",
+        default_email="tania@toolbox24.me",
+    )
+
+    async def _fake_invoke_runner(**kwargs: Any) -> tuple[int, str, str, str | None, bool]:
+        stdout_payload = {
+            "available": True,
+            "success": True,
+            "submitted": True,
+            "needs_human_action": False,
+            "extracted_url": saved["result_url"],
+            "result_url": saved["result_url"],
+            "profile_url": saved["profile_url"],
+            "auth_method_used": "google_sso",
+            "username_used": "tania",
+            "backlink_placed": True,
+            "rescued_from_checkpoint": False,
+            "milestones": saved["milestones"],
+            "summary": "Completed via complete_task",
+            "steps_taken": 4,
+            "cost_usd": 0.0,
+        }
+        return 0, json.dumps(stdout_payload), "", None, False
+
+    adapter = BrowserUseAdapter(settings=migrated_settings)
+    with (
+        patch.object(BrowserUseAdapter, "is_available", return_value=True),
+        patch.object(BrowserUseAdapter, "_invoke_runner", side_effect=_fake_invoke_runner),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+    ):
+        res: BrowserActionResult = await adapter.run_task(
+            action_id=101,
+            target_url="https://pypi.org/manage/account/",
+            task_prompt="Profile task",
+            payload_v2=v2,
+            dry_run=False,
+        )
+
+    assert res.success is True
+    assert res.submitted is True
+    assert res.extracted_url == "https://pypi.org/user/toolbox24/"
+    assert res.profile_url == "https://pypi.org/user/toolbox24/"
+    assert res.auth_method_used == "google_sso"
+    assert res.username_used == "tania"
+    assert res.backlink_placed is True
+    assert len(res.milestones) == 2
+
+
+async def test_timeout_after_profile_saved_rescues_and_commits_db_atomically(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    migrated_settings.browser_use_enabled = True
+    migrated_settings.browser_use_llm_api_key = SecretStr("test-key")
+    migrated_settings.backlink_screenshots_dir = tmp_path / "shots"
+    migrated_settings.shared_browser_profile_dir = tmp_path / "profiles"
+
+    with patch("oas.services.backlink_funnel_service.resolve_and_validate_host", return_value="93.184.216.34"):
+        created = await container.backlinks.create_manual_action(
+            funnel="brand_profile",
+            action_type="profile_create",
+            target_url="https://example.com/settings/profile",
+            payload={"tool_slug": "oas-backlink-funnels"},
+            actor_id="dashboard:owner",
+            actor_scope="admin:*",
+            correlation_id="test-timeout-rescue-create",
+        )
+        action_id = int(created["action"]["id"])
+        await container.backlinks.approve_action(
+            action_id,
+            enqueue_execution=False,
+            actor_id="dashboard:owner",
+            actor_scopes={"admin:*"},
+            correlation_id="test-timeout-rescue-approve",
+        )
+
+    async def _timeout_after_profile_saved(**kwargs: Any) -> tuple[int, str, str, str | None, bool]:
+        tracker = MilestoneProgressTracker(tmp_path / "cp_profile.json")
+        tracker.record_progress(stage="logged_in", auth_method="google_sso", username="toolbox24")
+        tracker.record_progress(
+            stage="profile_saved",
+            auth_method="google_sso",
+            username="toolbox24",
+            profile_url="https://example.com/u/toolbox24",
+            result_url="https://example.com/u/toolbox24",
+        )
+        kwargs["progress_out"].update(tracker.state)
+        kwargs["state_out_ref"]["storage_state_json"] = json.dumps({"cookies": [{"name": "sid", "value": "1"}]})
+        raise TimeoutError("subprocess hung trying to leave site")
+
+    with (
+        patch("oas.services.backlink_funnel_service.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_available", return_value=True),
+        patch.object(container.backlinks._browser_use, "_invoke_runner", side_effect=_timeout_after_profile_saved),
+    ):
+        executed = await container.backlinks.execute_action(
+            action_id,
+            actor_id="worker:backlinks",
+            actor_scopes={"admin:*"},
+            correlation_id="test-timeout-rescue-exec",
+        )
+
+    assert executed["status"] == "submitted"
+    assert executed["result_url"] == "https://example.com/u/toolbox24"
+    assert executed["payload"]["rescued_from_timeout"] is True
+    assert executed["payload"]["profile_url"] == "https://example.com/u/toolbox24"
+
+    async with container.uow_factory() as uow:
+        cred = await uow.portal_credentials.find_by_backlink_action_id(action_id)
+        assert cred is not None
+        assert cred["username"] == "toolbox24"
+        assert cred["auth_method"] == "oauth"
+        assert executed["payload"]["auth_method_used"] == "google_sso"
+        assert cred["profile_url"] == "https://example.com/u/toolbox24"
+
+        sess = await uow.backlink_sessions.get_latest_for_domain("example.com")
+        assert sess is not None
+        assert sess["logged_in_confirmed"] is True
+
+        dom = await uow.target_domains.get_by_domain("example.com")
+        assert dom is not None
+        assert dom["auth_state"] == "logged_in"
+
+        jobs, _ = await uow.jobs.list_filtered(limit=50)
+        action_jobs = [
+            json.loads(j["payload_json"])
+            for j in jobs
+            if j.get("job_type") == "link_verify"
+            and json.loads(j["payload_json"]).get("backlink_action_id") == action_id
+        ]
+        days = sorted(int(p["checkpoint_day"]) for p in action_jobs)
+        assert days == [3, 14, 30]
+
+
+async def test_timeout_after_logged_in_persists_session_and_domain_auth_state(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+    tmp_path: Path,
+) -> None:
+    migrated_settings.browser_use_enabled = True
+    migrated_settings.browser_use_llm_api_key = SecretStr("test-key")
+    migrated_settings.backlink_screenshots_dir = tmp_path / "shots"
+    migrated_settings.shared_browser_profile_dir = tmp_path / "profiles"
+
+    with patch("oas.services.backlink_funnel_service.resolve_and_validate_host", return_value="93.184.216.34"):
+        created = await container.backlinks.create_manual_action(
+            funnel="brand_profile",
+            action_type="profile_create",
+            target_url="https://login-first.example.org/manage/account/",
+            payload={},
+            actor_id="dashboard:owner",
+            actor_scope="admin:*",
+            correlation_id="test-timeout-login-create",
+        )
+        action_id = int(created["action"]["id"])
+        await container.backlinks.approve_action(
+            action_id,
+            enqueue_execution=False,
+            actor_id="dashboard:owner",
+            actor_scopes={"admin:*"},
+            correlation_id="test-timeout-login-approve",
+        )
+
+    async def _timeout_after_login(**kwargs: Any) -> tuple[int, str, str, str | None, bool]:
+        tracker = MilestoneProgressTracker(tmp_path / "cp_login.json")
+        tracker.record_progress(stage="logged_in", auth_method="google_sso", username="toolbox24")
+        kwargs["progress_out"].update(tracker.state)
+        kwargs["state_out_ref"]["storage_state_json"] = json.dumps({"cookies": [{"name": "auth", "value": "ok"}]})
+        raise TimeoutError("timed out before opening profile settings")
+
+    with (
+        patch("oas.services.backlink_funnel_service.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_available", return_value=True),
+        patch.object(container.backlinks._browser_use, "_invoke_runner", side_effect=_timeout_after_login),
+    ):
+        executed = await container.backlinks.execute_action(
+            action_id,
+            actor_id="worker:backlinks",
+            actor_scopes={"admin:*"},
+            correlation_id="test-timeout-login-exec",
+        )
+
+    assert executed["status"] == "needs_human_action"
+    assert executed["needs_human_reason"] == "timeout"
+
+    async with container.uow_factory() as uow:
+        sess = await uow.backlink_sessions.get_latest_for_domain("login-first.example.org")
+        assert sess is not None
+        assert sess["logged_in_confirmed"] is True
+
+        dom = await uow.target_domains.get_by_domain("login-first.example.org")
+        assert dom is not None
+        assert dom["auth_state"] == "logged_in"
+
+        cred = await uow.portal_credentials.find_latest_model_for_domain("login-first.example.org")
+        assert cred is not None
+        assert cred.username == "toolbox24"
 
 

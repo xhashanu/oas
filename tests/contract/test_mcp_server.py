@@ -98,11 +98,17 @@ async def test_mcp_tools_resources_prompts_and_workspace_scope_gates(
         "browser_session_close",
         "domains_list",
         "domain_360",
+        "domain_classify",
+        "domain_omit",
         "credentials_list",
     }
     assert expected_tools.issubset(tool_names)
-    # Tier 1 invariant: never expose draft approval tool or dry_run bypass to Hermes agent
+    # Tier 1 invariant: never expose draft approval tool, dry_run bypass, or owner-only restore to Hermes agent
     assert "drafts_approve" not in tool_names
+    assert "domain_restore" not in tool_names
+    classify_tool = next(t for t in tools if t.name == "domain_classify")
+    classify_props = dict((classify_tool.input_schema or {}).get("properties") or {})
+    assert "auto_run_supported" not in classify_props
     reply_tool = next(t for t in tools if t.name == "reply_handle")
     reply_props = dict((reply_tool.input_schema or {}).get("properties") or {})
     assert "dry_run" not in reply_props
@@ -530,3 +536,130 @@ async def test_mcp_hermes_browser_tools_and_tier1_rbac(
         action_obj = done["action"]
         assert isinstance(action_obj, dict)
         assert action_obj["status"] == "submitted"
+
+
+async def test_mcp_domain_classify_blocks_self_promotion_and_omit_cascades(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+) -> None:
+    _ = migrated_settings
+    mcp = build_mcp_server(container)
+
+    dom = await container.domains.create_domain(
+        domain="queue-test.example.org",
+        actor_id="dashboard:owner",
+        actor_scope="domains:write",
+        correlation_id="test-mcp-dom",
+    )
+    dom_id = int(dom["id"])
+    async with container.uow_factory() as uow:
+        act, _ = await uow.backlinks.create_or_get(
+            funnel="directory_launchpad",
+            action_type="directory_submit",
+            target_url="https://queue-test.example.org/submit",
+            canonical_url_key="queue-test.example.org/submit",
+            target_domain="queue-test.example.org",
+            status="pending_approval",
+        )
+        aid = int(act["id"])
+        await uow.commit()
+
+    # Hermes cannot self-promote a domain to logged_in / public_supported / auto_run_supported=True
+    with pytest.raises(ToolError, match="OWNER_APPROVAL_REQUIRED"):
+        await mcp.call_tool(
+            "domain_classify",
+            {
+                "domain_id": dom_id,
+                "auth_state": "logged_in",
+                "auto_run_supported": True,
+            },
+        )
+    with pytest.raises(ToolError, match="OWNER_APPROVAL_REQUIRED"):
+        await mcp.call_tool(
+            "domain_classify",
+            {"domain_id": dom_id, "auth_state": "public_supported"},
+        )
+    from oas.domain.errors import PolicyDeniedError
+
+    with pytest.raises(PolicyDeniedError, match="owner approval required"):
+        await container.domains.classify_domain(
+            dom_id,
+            auth_state="login_required",
+            auto_run_supported=True,
+            actor_id="agent:mcp",
+            actor_scopes={"agent:mcp"},
+            correlation_id="test-mcp-direct-promote",
+        )
+
+    # Non-privileged downgrade/flag to login_required is permitted for Hermes
+    downgraded = _extract_tool_json(
+        await mcp.call_tool(
+            "domain_classify",
+            {
+                "domain_id": dom_id,
+                "auth_state": "login_required",
+                "notes": "Login wall hit during discovery",
+            },
+        )
+    )
+    assert downgraded["auth_state"] == "login_required"
+    assert downgraded["auto_run_supported"] is False
+
+    # domain_omit works via MCP and cascades to suppression + action rejection
+    omitted = _extract_tool_json(
+        await mcp.call_tool(
+            "domain_omit",
+            {
+                "domain_or_url": "queue-test.example.org",
+                "reason": "ip_blocked",
+                "notes": "Cloudflare 403 block",
+            },
+        )
+    )
+    dom_obj = omitted["domain"]
+    assert isinstance(dom_obj, dict)
+    assert dom_obj["auth_state"] == "blocked"
+    assert omitted["rejected_actions"] == 1
+    assert await container.backlinks.get_action(aid) is not None
+    assert (await container.backlinks.get_action(aid))["status"] == "rejected"
+    assert (await container.suppression.check("queue-test.example.org"))["suppressed"] is True
+
+
+async def test_mcp_backlinks_action_prepare_supports_site_type_and_post_content(
+    container: ServiceContainer,
+) -> None:
+    mcp = build_mcp_server(container)
+    with patch(
+        "oas.services.backlink_funnel_service.resolve_and_validate_host",
+        new=AsyncMock(return_value="93.184.216.34"),
+    ):
+        res = _extract_tool_json(
+            await mcp.call_tool(
+                "backlinks_action_prepare",
+                {
+                    "funnel": "syndication_reclaim",
+                    "action_type": "browser_form",
+                    "target_url": "https://dev.to/new",
+                    "site_type": "guest_post",
+                    "post_content_json": json.dumps(
+                        {
+                            "platform": "dev.to",
+                            "title": "Privacy-First Converters",
+                            "body_markdown": "How Toolbox24 runs locally.",
+                            "cta_url": "https://toolbox24.org",
+                            "canonical_url": "https://toolbox24.org/blog/converters",
+                            "hashtags": ["#webdev"],
+                        }
+                    ),
+                    "payload_json": json.dumps({"tool_slug": "oas-backlink-funnels"}),
+                },
+            )
+        )
+    action_data = res["action"]
+    assert isinstance(action_data, dict)
+    payload = action_data["payload"]
+    assert payload["schema_version"] == 2
+    assert payload["site_type"] == "guest_post"
+    assert payload["target_asset"]["target_url"] == "https://toolbox24.org"
+    assert payload["target_asset"]["tool_slug"] is None
+    assert payload["content"]["post_content"]["canonical_url"] == "https://toolbox24.org/blog/converters"

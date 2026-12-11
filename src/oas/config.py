@@ -196,6 +196,8 @@ class Settings(BaseSettings):
     funnel_auto_preview_enabled: bool = True
     funnel_auto_execute_approved: bool = True
     funnel_auto_approve_safe_directories: bool = False
+    funnel_auto_run_logged_in_only: bool = True
+    funnel_allow_public_no_login_auto: bool = True
     brand_kit_seed_path: Path = Path("./data/brand_kit.json")
     brand_kit_assets_dir: Path = Path("./data/brand_kit/assets")
     backlink_screenshots_dir: Path = Path("./data/screenshots/backlink_actions")
@@ -208,6 +210,10 @@ class Settings(BaseSettings):
     shared_browser_vnc_readonly_ws_url: str = "ws://127.0.0.1:6081/websockify"
     shared_browser_profile_dir: Path = Path("./data/browser_profile")
     shared_browser_human_idle_minutes: int = Field(default=15, ge=2, le=120)
+    shared_browser_max_bot_tabs: int = Field(default=3, ge=1, le=5)
+    shared_browser_max_human_tabs: int = Field(default=3, ge=1, le=10)
+    shared_browser_tab_idle_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    shared_browser_reuse_bot_tab: bool = True
     shared_browser_auto_start_local: bool = True
     shared_browser_proxy_relay_port: int = Field(default=8888, ge=1024, le=65535)
     shared_browser_relay_control_url: str = "http://127.0.0.1:8889"

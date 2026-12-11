@@ -159,6 +159,15 @@ async def promote_prospect_contact(
     )
 
 
+@router.get("/{prospect_id}/domain")
+async def resolve_prospect_domain(
+    prospect_id: int,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    return await get_container(request).domains.resolve_prospect_domain(prospect_id)
+
+
 @router.get("/{prospect_id}")
 async def get_prospect_detail(
     prospect_id: int,

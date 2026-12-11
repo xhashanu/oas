@@ -10,12 +10,14 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from oas.domain.backlink_payload import ActionPayloadV2, SiteType
 from oas.infra.browser_runtime import (
     current_url_cdp,
     ensure_vendor_sys_path,
@@ -37,7 +39,11 @@ class BrowserUseStructuredOutput(BaseModel):
     paused_url: str | None = None
     captcha_detected: bool = False
     auth_step: str = "none"
+    auth_method_used: str | None = None
+    username_used: str | None = None
+    profile_url: str | None = None
     extracted_url: str | None = None
+    backlink_placed: bool = False
     detected_fields: list[str] = Field(default_factory=list)
     requires_reciprocal_link: bool = False
     summary: str = ""
@@ -183,6 +189,301 @@ def _post_json_loopback(
         return dict(json.loads(resp.read().decode("utf-8", errors="replace")))
 
 
+SITE_TYPE_PLAYBOOKS: dict[str, dict[str, str]] = {
+    SiteType.PROFILE_CREATION.value: {
+        "title": "Profile Creation Playbook",
+        "workflow": (
+            "1) Run Auth Ladder to ensure logged in.\n"
+            "2) Open Profile / Company Settings.\n"
+            "3) Fill ONLY visible fields (brand name, bio, tagline, avatar if applicable); ignore missing fields.\n"
+            "4) Click Save and navigate to the public profile page to confirm the public URL."
+        ),
+        "stop_condition": "Profile is saved and public profile_url is visible. Call complete_task(result_url=profile_url, profile_url=profile_url, backlink_placed=False).",
+    },
+    SiteType.PROFILE_BACKLINK.value: {
+        "title": "Profile Backlink Playbook",
+        "workflow": (
+            "1) Run Auth Ladder (and verify OTP if registering).\n"
+            "2) Call record_progress(stage='logged_in', ...) right after login/verification.\n"
+            "3) Navigate to Account / Profile Settings (use entry_urls.target_action_url if provided).\n"
+            "4) Enter target_asset.target_url into the Website / Homepage / Bio field and add short_bio.\n"
+            "5) Save changes, call record_progress(stage='profile_saved', profile_url=..., result_url=...), and open the public profile URL to verify the link is visible."
+        ),
+        "stop_condition": "Profile is saved with target_asset.target_url and public profile_url is captured. Call complete_task(result_url=profile_url, profile_url=profile_url, backlink_placed=True).",
+    },
+    SiteType.DIRECTORY_LISTING.value: {
+        "title": "Directory Listing Playbook",
+        "workflow": (
+            "1) Run Auth Ladder if submission requires an account.\n"
+            "2) Open the Submit Tool / Add Listing form.\n"
+            "3) Adaptive mapping: fill ONLY fields present on this form (URL, name, description, email, tags). NEVER abort because optional fields like pricing_model, tagline, or screenshots are absent.\n"
+            "4) Select the Free / Community tier if asked (never pay or accept forced reciprocal links) and click Submit."
+        ),
+        "stop_condition": "Submission confirmation banner or live listing URL is shown. Call complete_task(result_url=listing_or_current_url, backlink_placed=True).",
+    },
+    SiteType.CONTACT_FORM.value: {
+        "title": "Contact / Resource Suggestion Form Playbook",
+        "workflow": (
+            "1) No login required unless gated.\n"
+            "2) Locate the contact or 'Suggest a Resource' form on the page.\n"
+            "3) Fill Name (account_identity.full_name), Email (target_asset.support_email), Target URL (target_asset.target_url), and short_pitch.\n"
+            "4) Submit the form."
+        ),
+        "stop_condition": "Confirmation message or thank-you page is shown. Call complete_task(result_url=current_url, backlink_placed=False).",
+    },
+    SiteType.SOCIAL_POST.value: {
+        "title": "Social Post Playbook",
+        "workflow": (
+            "1) Run Auth Ladder (prefer existing_session or google_sso first).\n"
+            "2) Open the Post / Update composer.\n"
+            "3) Paste content.post_content.body_markdown plus cta_url and hashtags exactly as prepared (do not invent off-brand copy).\n"
+            "4) Click Publish / Post and open or copy the published post permalink."
+        ),
+        "stop_condition": "Published post permalink (result_url) is visible. Call complete_task(result_url=permalink, backlink_placed=True).",
+    },
+    SiteType.GUEST_POST.value: {
+        "title": "Guest Post / Canonical Article Playbook",
+        "workflow": (
+            "1) Run Auth Ladder.\n"
+            "2) Open the New Article / Post editor.\n"
+            "3) Populate Title, Body Markdown, Tags, and Canonical URL (when post_content.canonical_url is set).\n"
+            "4) Publish (or save draft if platform requires manual review) and capture the article URL."
+        ),
+        "stop_condition": "Published or draft article URL (result_url) is visible. Call complete_task(result_url=article_url, backlink_placed=True).",
+    },
+    SiteType.COMMENT_TIP.value: {
+        "title": "Listicle Comment / Update Tip Playbook",
+        "workflow": (
+            "1) Authenticate only if the comment/tip box requires login.\n"
+            "2) Locate the comment or 'Suggest an update' form.\n"
+            "3) Fill a factual, helpful comment referencing target_asset.target_url (using short_pitch if provided).\n"
+            "4) Submit the comment."
+        ),
+        "stop_condition": "Comment posted or awaiting moderation confirmation is visible. Call complete_task(result_url=current_url, backlink_placed=True).",
+    },
+    SiteType.PACKAGE_REGISTRY.value: {
+        "title": "Package Registry Publisher Playbook",
+        "workflow": (
+            "1) Run Auth Ladder (register/login + OTP verification). After registration or login, IMMEDIATELY call record_progress(stage='account_registered' or 'logged_in', ...).\n"
+            "2) Navigate to publisher/account settings (entry_urls.target_action_url) and add target_asset.target_url if a website/profile URL field exists.\n"
+            "3) NEVER fail over missing directory fields (pricing_model, tagline, screenshots).\n"
+            "4) If publishing requires uploading a package artifact/wheel/zip that is not available, FIRST call record_progress(stage='logged_in', ...) to save credentials/session, then set needs_human_action=true with human_reason='artifact_upload_required'."
+        ),
+        "stop_condition": "Account verified and profile_url saved (call complete_task), OR cleanly paused with artifact_upload_required AFTER saving login milestone.",
+    },
+}
+
+
+class MilestoneProgressTracker:
+    """Persists incremental browser milestones & completion state to temp_dir/progress.json."""
+
+    def __init__(self, progress_path: Path, auth_events: list[dict[str, Any]] | None = None) -> None:
+        self.progress_path = progress_path
+        self.auth_events = auth_events if auth_events is not None else []
+        self.completion_event = asyncio.Event()
+        self.state: dict[str, Any] = {
+            "stage": "started",
+            "completed": False,
+            "auth_method": None,
+            "username": None,
+            "profile_url": None,
+            "result_url": None,
+            "backlink_placed": False,
+            "summary": "",
+            "notes": None,
+            "milestones": [],
+        }
+
+    def _flush(self) -> None:
+        self.progress_path.parent.mkdir(parents=True, exist_ok=True)
+        self.progress_path.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
+
+    def record_progress(
+        self,
+        stage: str,
+        auth_method: str | None = None,
+        username: str | None = None,
+        profile_url: str | None = None,
+        result_url: str | None = None,
+        notes: str | None = None,
+    ) -> str:
+        clean_stage = str(stage or "").strip() or "progress"
+        entry = {
+            "ts": datetime.now(UTC).isoformat(),
+            "stage": clean_stage,
+            "auth_method": auth_method,
+            "username": username,
+            "profile_url": profile_url,
+            "result_url": result_url,
+            "notes": notes,
+        }
+        milestones = list(self.state.get("milestones") or [])
+        milestones.append(entry)
+        self.state["milestones"] = milestones[-50:]
+        self.state["stage"] = clean_stage
+        if auth_method:
+            self.state["auth_method"] = auth_method
+        if username:
+            self.state["username"] = username
+        if profile_url:
+            self.state["profile_url"] = profile_url
+        if result_url:
+            self.state["result_url"] = result_url
+        if notes:
+            self.state["notes"] = notes
+        self._flush()
+        self.auth_events.append({"event": f"milestone:{clean_stage}", "auth_method": auth_method})
+        return f"Progress checkpoint recorded: stage={clean_stage}"
+
+    def complete_task(
+        self,
+        result_url: str,
+        profile_url: str | None = None,
+        auth_method: str | None = None,
+        username: str | None = None,
+        backlink_placed: bool = True,
+        summary: str = "",
+    ) -> str:
+        clean_result = str(result_url or "").strip() or str(profile_url or "").strip()
+        clean_profile = str(profile_url or "").strip() or None
+        if auth_method:
+            self.state["auth_method"] = auth_method
+        if username:
+            self.state["username"] = username
+        if clean_profile:
+            self.state["profile_url"] = clean_profile
+        if clean_result:
+            self.state["result_url"] = clean_result
+        self.state["backlink_placed"] = bool(backlink_placed)
+        self.state["summary"] = str(summary or "").strip()
+        self.state["completed"] = True
+        self.record_progress(
+            stage="completed",
+            auth_method=self.state.get("auth_method"),
+            username=self.state.get("username"),
+            profile_url=self.state.get("profile_url"),
+            result_url=self.state.get("result_url"),
+            notes=summary or "Task completed via complete_task",
+        )
+        self.completion_event.set()
+        return (
+            "TASK_COMPLETED_AND_CHECKPOINTED: Do NOT perform any further browser actions, do NOT open OAS, "
+            "and do NOT update any external database. Immediately call finish(...) with submitted=true, "
+            f"extracted_url={clean_result!r}, profile_url={(clean_profile or clean_result)!r} and STOP."
+        )
+
+
+def compile_browser_task_prompt(
+    payload_v2: ActionPayloadV2 | dict[str, Any],
+    *,
+    dry_run: bool = False,
+    resuming_tab: bool = False,
+    resume_url: str | None = None,
+) -> str:
+    """Compile a deterministic browser-use prompt from ActionPayloadV2 (auth ladder + site_type playbook)."""
+    model = (
+        payload_v2
+        if isinstance(payload_v2, ActionPayloadV2)
+        else ActionPayloadV2.model_validate(payload_v2)
+    )
+    st_key = model.site_type.value
+    playbook = SITE_TYPE_PLAYBOOKS.get(st_key, SITE_TYPE_PLAYBOOKS[SiteType.DIRECTORY_LISTING.value])
+    auth = model.auth_plan
+    ident = auth.account_identity
+    asset = model.target_asset
+    content = model.content
+    entry = model.entry_urls
+
+    methods = [m.strip().lower() for m in auth.preferred_methods]
+    ladder_lines: list[str] = ["ORDERED AUTHENTICATION LADDER:"]
+    if auth.check_existing_session_first or "existing_session" in methods:
+        ladder_lines.append(
+            "  0) Check Existing Session FIRST: Inspect nav/page for avatar, Account Settings, Dashboard, or Log out. "
+            "If already signed in, skip auth immediately and call record_progress(stage='logged_in', auth_method='existing_session')."
+        )
+    if "google_sso" in methods:
+        sso_email = auth.google_sso_email or ident.email
+        ladder_lines.append(
+            f"  1) Google SSO: Look for 'Continue with Google' / 'Sign in with Google'. Click it, wait for accounts.google.com chooser, "
+            f"select '{sso_email}', and approve OAuth consent if shown, then call record_progress(stage='logged_in', auth_method='google_sso'). "
+            f"If Google prompts for a password or 2FA not saved in this browser, STOP immediately and call "
+            f"record_progress(stage='needs_google_login', auth_method='google_sso') and finish with needs_human_action=true, human_reason='google_sso_login_required'."
+        )
+    if "email_password_login" in methods:
+        ladder_lines.append(
+            "  2) Email + Password Login: If Vault credentials are supplied in sensitive_data (<secret:portal_email>, <secret:portal_password>), "
+            "sign in and call record_progress(stage='logged_in', auth_method='password')."
+        )
+    if "email_otp_or_magic_link" in methods and auth.otp_broker.enabled:
+        ladder_lines.append(
+            f"  3) Email OTP / Magic Link: Enter '{ident.email}', click Send Code / Continue, then call fetch_workspace_verification_otp(hint='{st_key}'). "
+            "Enter the retrieved OTP code or open the retrieved verification URL, then call record_progress(stage='otp_verified', auth_method='email_otp')."
+        )
+    if auth.allow_registration and "register_and_verify_otp" in methods:
+        pw_note = (
+            "use <secret:portal_password> from sensitive_data if a password field is required"
+            if auth.allow_password_signup
+            else "do not invent a password if passwordless is available"
+        )
+        ladder_lines.append(
+            f"  4) Register + Verify OTP: Open register URL ({entry.register_url or entry.start_url}), fill full_name='{ident.full_name}', "
+            f"email='{ident.email}', username='{ident.preferred_username}' (fallbacks: {', '.join(ident.fallback_usernames)}), {pw_note}, accept terms, "
+            "and EXPLICITLY CLICK the Register / Create Account submit button (unless CAPTCHA appears — if CAPTCHA appears, stop immediately with human_reason='captcha'). "
+            "Immediately after clicking Submit, call record_progress(stage='account_registered', username=...). "
+            f"If email verification is required, call fetch_workspace_verification_otp, verify, call record_progress(stage='otp_verified'), "
+            f"then navigate to '{entry.target_action_url or entry.start_url}'."
+        )
+
+    tab_banner = (
+        f"PERSISTENT TAB RESUME MODE: Continue in the ALREADY-OPEN persistent live browser tab at "
+        f"{resume_url or entry.start_url}. DO NOT call new_tab() (never open a new tab) and DO NOT reload unless blank.\n\n"
+        if resuming_tab
+        else f"START URL: {entry.start_url}\n"
+    )
+    mode_note = (
+        "DRY-RUN PREVIEW MODE: Fill out fields to validate requirements, capture state, and STOP BEFORE clicking final Publish/Submit (submitted=false)."
+        if dry_run
+        else "LIVE EXECUTION MODE: Complete authentication and target action, then call complete_task(...) and finish(...) immediately."
+    )
+
+    content_payload: dict[str, Any] = {
+        "brand_name": asset.brand_name,
+        "target_url": asset.target_url,
+        "anchor_text": asset.anchor_text,
+        "support_email": asset.support_email,
+        "github_url": asset.github_url,
+        "tagline": content.tagline,
+        "short_bio": content.short_bio,
+        "long_description": content.long_description,
+        "categories": content.categories,
+        "tags": content.tags,
+    }
+    if content.short_pitch:
+        content_payload["short_pitch"] = content.short_pitch
+    if content.post_content is not None:
+        content_payload["post_content"] = content.post_content.model_dump(mode="json")
+
+    return (
+        f"{tab_banner}"
+        f"SITE TYPE: {st_key} ({playbook['title']})\n"
+        f"OBJECTIVE: {model.objective}\n"
+        f"ENTRY URLS: {json.dumps(entry.model_dump(mode='json'))}\n"
+        f"MODE: {mode_note}\n\n"
+        + "\n".join(ladder_lines)
+        + "\n\n"
+        + f"PLAYBOOK ({st_key}):\n{playbook['workflow']}\n"
+        + f"STOP CONDITION: {playbook['stop_condition']}\n\n"
+        + "ADAPTIVE FIELD MAPPING POLICY (adaptive_best_effort):\n"
+        + "- Map ONLY fields that actually exist on the current page.\n"
+        + "- Ignore missing optional directory fields (such as pricing_model, tagline, screenshots, categories). NEVER abort because an optional field does not exist on this page.\n\n"
+        + f"PREPARED BRAND & CONTENT PAYLOAD:\n{json.dumps(content_payload, ensure_ascii=False)[:2600]}\n\n"
+        + "COMPLETION & INSTANT EXIT RULES:\n"
+        + "- NEVER try to open OAS, localhost, call OAS APIs, or update any database inside the browser.\n"
+        + "- Call record_progress(stage=...) immediately after login, registration, OTP verification, or saving a profile.\n"
+        + "- The moment completion criteria are satisfied on the target site, call complete_task(result_url=..., profile_url=..., auth_method=..., username=..., backlink_placed=..., summary=...) and immediately call finish(...) and STOP."
+    )
+
+
 def _build_strict_browser_guide(
     *,
     otp_enabled: bool,
@@ -190,34 +491,50 @@ def _build_strict_browser_guide(
     has_portal_password: bool,
     dry_run: bool,
     shared_browser: bool = False,
+    google_sso_enabled: bool = False,
+    google_sso_email: str | None = None,
+    site_type: str | None = None,
 ) -> str:
-    """Build strict operational guidance so the LLM handles OTP, registration & forms without spurious handoffs."""
+    """Build strict operational guidance so the LLM handles Auth Ladder, OTP, registration & instant exit."""
+    sso_line = (
+        f"   - GOOGLE SSO ENABLED: When 'Continue with Google' / 'Sign in with Google' is present, prefer clicking it and selecting '{google_sso_email or otp_email}'. "
+        "If Google asks for a password or 2FA not already logged into this browser, call record_progress(stage='needs_google_login', auth_method='google_sso') "
+        "and stop immediately with needs_human_action=true, human_reason='google_sso_login_required'.\n"
+        if google_sso_enabled
+        else ""
+    )
+
     auth_block = (
         f"""
-2. ACCOUNT REGISTRATION, LOGIN & GOOGLE WORKSPACE OTP PROTOCOL:
+2. ORDERED AUTHENTICATION LADDER & GOOGLE WORKSPACE OTP PROTOCOL:
    - Your Workspace email address for registration/login is: {otp_email or '<use support_email from prompt>'}.
-   - If the portal requires registration or sign-in:
-     a) Prefer email-based signup/login ('Continue with Email', 'Sign in with Email', 'Magic Link', 'Register', or standard email form).
-     b) {'A generated password secret is available in sensitive_data (portal_password); use it if the site requires setting or entering a password.' if has_portal_password else 'No password-signup secret was provided; prefer passwordless/email-OTP/magic-link flows. Only set needs_human_action=true (human_reason="password_signup_disabled") if the site strictly blocks submission without creating a brand-new password.'}
-     c) Immediately after submitting an email or clicking 'Send OTP' / 'Send Magic Link' / 'Verify Email' / 'Register', call the `fetch_workspace_verification_otp` tool with a short hint (e.g. the site name).
-     d) When `OTP code retrieved: <code>` is returned: enter that exact code into the verification box, submit/confirm, set auth_step='otp_verified', and proceed to complete the submission form.
-     e) When `Verification URL retrieved: <url>` is returned: navigate directly to that URL to confirm the account, set auth_step='logged_in', and then navigate back to the submission/profile URL to finish your task.
-     f) If no email arrived on the first call, look for a 'Resend Code' / 'Resend Email' button, click it ONCE, and call `fetch_workspace_verification_otp` again. NEVER invent or guess an OTP code.
-     g) If `STOP_OFF_DOMAIN_VERIFY_URL` is returned, stop immediately and set needs_human_action=true, human_reason='off_domain_verify_url'.
-     h) If the site ONLY allows Google/GitHub/social OAuth with NO email/OTP option and you are not already signed in via restored cookies, stop and set needs_human_action=true, human_reason='oauth_login'.
+   - Step 0: Check existing session first; if already logged in, skip login and call record_progress(stage='logged_in', auth_method='existing_session').
+{sso_line}   - If the portal requires email/password or OTP registration/sign-in:
+     a) Prefer existing credentials (<secret:portal_email>/<secret:portal_password>) or email-based signup/login ('Continue with Email', 'Magic Link', 'Register').
+     b) {'A generated password secret is available in sensitive_data (portal_password); use it if the site requires setting or entering a password.' if has_portal_password else 'No password-signup secret was provided; prefer Google SSO or passwordless/email-OTP/magic-link flows. Only set needs_human_action=true (human_reason="password_signup_disabled") if the site strictly blocks submission without creating a brand-new password.'}
+     c) When filling a registration form, EXPLICITLY CLICK the Register / Create Account submit button (unless CAPTCHA appears), then immediately call record_progress(stage='account_registered', ...).
+     d) Immediately after submitting an email or clicking 'Send OTP' / 'Send Magic Link' / 'Verify Email' / 'Register', call the `fetch_workspace_verification_otp` tool with a short hint (e.g. the site name).
+     e) When `OTP code retrieved: <code>` is returned: enter that exact code into the verification box, submit/confirm, call record_progress(stage='otp_verified'), set auth_step='otp_verified', and proceed to complete the target action.
+     f) When `Verification URL retrieved: <url>` is returned: navigate directly to that URL to confirm the account, call record_progress(stage='logged_in'), set auth_step='logged_in', and then navigate to target_action_url to finish your task.
+     g) If no email arrived on the first call, look for a 'Resend Code' / 'Resend Email' button, click it ONCE, and call `fetch_workspace_verification_otp` again. NEVER invent or guess an OTP code.
+     h) If `STOP_OFF_DOMAIN_VERIFY_URL` is returned, stop immediately and set needs_human_action=true, human_reason='off_domain_verify_url'.
+     i) If the site ONLY allows an unsupported social OAuth with NO Google SSO / email / OTP option and you are not already signed in, stop and set needs_human_action=true, human_reason='oauth_login'.
 """
         if otp_enabled
-        else """
+        else f"""
 2. LOGIN / REGISTRATION:
-   - If you are already logged in via restored cookies, proceed directly to the form.
-   - If an unauthenticated login or email verification wall blocks progress, stop and set needs_human_action=true, human_reason='oauth_login'.
+   - Step 0: If already logged in via restored cookies/profile, call record_progress(stage='logged_in', auth_method='existing_session') and proceed directly to the form.
+{sso_line}   - If an unauthenticated login or email verification wall blocks progress, stop and set needs_human_action=true, human_reason='oauth_login'.
 """
     )
 
     submit_rule = (
         "3. DRY-RUN PREVIEW MODE: Fill out all visible fields cleanly so requirements are verified, then STOP BEFORE clicking the final Publish/Submit button. Set submitted=false."
         if dry_run
-        else "3. LIVE SUBMISSION MODE: Complete all required steps, submit the form/profile, wait for confirmation, and record the resulting live/confirmation URL in extracted_url with submitted=true."
+        else (
+            "3. LIVE SUBMISSION & INSTANT-EXIT MODE: Complete all required steps, save/publish, call `complete_task(result_url=..., profile_url=..., auth_method=..., username=..., backlink_placed=..., summary=...)`, "
+            "then IMMEDIATELY call `finish(...)` with submitted=true and STOP. NEVER try to open OAS, localhost, or update any database inside the browser."
+        )
     )
 
     tab_rule = (
@@ -228,11 +545,15 @@ def _build_strict_browser_guide(
         else ""
     )
 
+    site_note = f"   - ACTIVE SITE PLAYBOOK: {site_type}. Adaptively map only fields present on the page; NEVER abort over missing optional directory fields.\n" if site_type else ""
+
     return (
         "STRICT BROWSER AUTOMATION OPERATING GUIDE:\n"
-        "1. AUTONOMOUS NAVIGATION & ZERO SPURIOUS HANDOFFS:\n"
+        "1. AUTONOMOUS NAVIGATION, ADAPTIVE MAPPING & ZERO SPURIOUS HANDOFFS:\n"
         f"{tab_rule}"
+        f"{site_note}"
         "   - Dismiss cookie banners, close promotional modals, expand multi-step wizards, select categories/tags, and scroll to locate forms autonomously.\n"
+        "   - NEVER abort because an optional directory field (tagline, pricing_model, screenshots) is missing on the page.\n"
         "   - NEVER trigger needs_human_action=true merely because a page has multiple steps, a signup/OTP gate, a dropdown, or an unfamiliar layout.\n"
         f"{auth_block}"
         f"{submit_rule}\n"
@@ -387,6 +708,54 @@ async def _run_agent_discover(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def register_milestone_tools(tools: Any, tracker: MilestoneProgressTracker) -> None:
+    """Register record_progress and complete_task on a browser_use.Tools registry."""
+    from browser_use import ActionResult
+
+    async def record_progress(
+        stage: str,
+        auth_method: str | None = None,
+        username: str | None = None,
+        profile_url: str | None = None,
+        result_url: str | None = None,
+        notes: str | None = None,
+    ) -> Any:
+        msg = tracker.record_progress(
+            stage=stage,
+            auth_method=auth_method,
+            username=username,
+            profile_url=profile_url,
+            result_url=result_url,
+            notes=notes,
+        )
+        return ActionResult(extracted_content=msg)
+
+    async def complete_task(
+        result_url: str,
+        profile_url: str | None = None,
+        auth_method: str | None = None,
+        username: str | None = None,
+        backlink_placed: bool = True,
+        summary: str = "",
+    ) -> Any:
+        msg = tracker.complete_task(
+            result_url=result_url,
+            profile_url=profile_url,
+            auth_method=auth_method,
+            username=username,
+            backlink_placed=backlink_placed,
+            summary=summary,
+        )
+        return ActionResult(extracted_content=msg, stop_signal=True)
+
+    tools.action(
+        "Persist an immediate progress checkpoint (e.g. logged_in, account_registered, otp_verified, profile_saved, needs_google_login) before navigating elsewhere"
+    )(record_progress)
+    tools.action(
+        "Persist final completed backlink/profile/post URLs and trigger immediate clean task exit"
+    )(complete_task)
+
+
 async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     action = str(spec.get("action") or "agent_task").strip().lower()
     if action in {"agent_discover", "discover"}:
@@ -442,7 +811,12 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     off_domain_flag = False
     off_domain_url: str | None = None
 
+    progress_raw = spec.get("progress_file_path")
+    progress_file_path = Path(str(progress_raw)) if progress_raw else (Path.cwd() / "progress.json")
+    tracker = MilestoneProgressTracker(progress_file_path, auth_events=auth_events)
+
     tools = Tools()
+    register_milestone_tools(tools, tracker)
     if otp_broker_url and otp_bearer_token:
         # Bind broker URL & token strictly inside this closure (never module globals)
         _broker_url = otp_broker_url
@@ -496,12 +870,43 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     cdp_url = str(spec.get("cdp_url") or "").strip() or None
     shared_browser = bool(spec.get("shared_browser", False)) and bool(cdp_url)
     preferred_tab_id = str(spec.get("tab_id") or "").strip() or None
+
+    raw_payload_v2 = spec.get("payload_v2")
+    payload_v2_obj: ActionPayloadV2 | None = None
+    if isinstance(raw_payload_v2, dict):
+        with contextlib.suppress(Exception):
+            payload_v2_obj = ActionPayloadV2.model_validate(raw_payload_v2)
+
+    google_sso_enabled = bool(
+        payload_v2_obj is not None
+        and "google_sso" in [m.strip().lower() for m in payload_v2_obj.auth_plan.preferred_methods]
+    )
+    google_sso_email = (
+        payload_v2_obj.auth_plan.google_sso_email or payload_v2_obj.auth_plan.account_identity.email
+        if payload_v2_obj is not None
+        else None
+    )
+    site_type_str = payload_v2_obj.site_type.value if payload_v2_obj is not None else None
+    effective_task = (
+        compile_browser_task_prompt(
+            payload_v2_obj,
+            dry_run=dry_run,
+            resuming_tab=bool(shared_browser or (initial_url and initial_url != target_url)),
+            resume_url=initial_url,
+        )
+        if payload_v2_obj is not None
+        else str(spec["task"])
+    )
+
     guide = _build_strict_browser_guide(
         otp_enabled=bool(otp_broker_url and otp_bearer_token),
         otp_email=otp_email,
         has_portal_password=sensitive_data is not None,
         dry_run=dry_run,
         shared_browser=shared_browser,
+        google_sso_enabled=google_sso_enabled,
+        google_sso_email=google_sso_email,
+        site_type=site_type_str,
     )
 
     llm = _build_llm(
@@ -617,11 +1022,12 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 await asyncio.sleep(0.4)
                 await restore_cdp_local_storage(browser, raw_state)
 
+        rescued_from_checkpoint = False
         for attempt in range(1 + max_retries):
             if attempt > 0:
                 retry_count += 1
             agent_kwargs: dict[str, Any] = {
-                "task": str(spec["task"]),
+                "task": effective_task,
                 "llm": llm,
                 "browser": browser,
                 "tools": tools,
@@ -633,33 +1039,91 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             if not use_vision:
                 agent_kwargs["use_vision"] = False
 
+            result: Any = None
             async with Agent(**agent_kwargs) as agent:
-                result = await agent.run(max_steps=max_steps, timeout=timeout_s)
+                run_coro = asyncio.create_task(agent.run(max_steps=max_steps, timeout=timeout_s))
+                comp_wait = asyncio.create_task(tracker.completion_event.wait())
+                done, _ = await asyncio.wait(
+                    {run_coro, comp_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if run_coro in done:
+                    comp_wait.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await comp_wait
+                    result = await run_coro
+                else:
+                    try:
+                        result = await asyncio.wait_for(run_coro, timeout=12.0)
+                    except TimeoutError:
+                        run_coro.cancel()
+                        with contextlib.suppress(BaseException):
+                            await run_coro
+                        result = None
+                        rescued_from_checkpoint = True
 
-            raw_structured = getattr(result, "structured_output", None)
             structured = {}
-            if raw_structured is not None:
-                if hasattr(raw_structured, "model_dump"):
-                    structured = raw_structured.model_dump(mode="json")
-                elif isinstance(raw_structured, dict):
-                    structured = raw_structured
+            if result is not None:
+                raw_structured = getattr(result, "structured_output", None)
+                if raw_structured is not None:
+                    if hasattr(raw_structured, "model_dump"):
+                        structured = raw_structured.model_dump(mode="json")
+                    elif isinstance(raw_structured, dict):
+                        structured = raw_structured
 
-            judgement = _serialize_judgement(getattr(result, "judgement", None))
-            run_error = getattr(result, "error", None)
-            final_text = str(getattr(result, "text", "") or "")
-            if not structured and final_text:
-                structured = _extract_structured_fallback(final_text, BrowserUseStructuredOutput)
+                judgement = _serialize_judgement(getattr(result, "judgement", None))
+                run_error = getattr(result, "error", None)
+                final_text = str(getattr(result, "text", "") or "")
+                if not structured and final_text:
+                    structured = _extract_structured_fallback(final_text, BrowserUseStructuredOutput)
 
-            if hasattr(result, "number_of_steps"):
-                steps_taken += int(result.number_of_steps() or 0)
-            elif hasattr(result, "history"):
-                steps_taken += len(result.history or [])
+                if hasattr(result, "number_of_steps"):
+                    steps_taken += int(result.number_of_steps() or 0)
+                elif hasattr(result, "history"):
+                    steps_taken += len(result.history or [])
 
-            usage = getattr(result, "usage", None)
-            if usage is not None and hasattr(usage, "total_cost"):
-                cost_usd += float(usage.total_cost or 0.0)
-            elif hasattr(result, "total_cost") and result.total_cost is not None:
-                cost_usd += float(result.total_cost or 0.0)
+                usage = getattr(result, "usage", None)
+                if usage is not None and hasattr(usage, "total_cost"):
+                    cost_usd += float(usage.total_cost or 0.0)
+                elif hasattr(result, "total_cost") and result.total_cost is not None:
+                    cost_usd += float(result.total_cost or 0.0)
+
+                result_status = str(getattr(result, "status", "completed") or "completed")
+                if result_status in {"timeout", "max_steps"} and not run_error:
+                    run_error = f"Agent stopped with status={result_status}"
+
+            cp_stage = str(tracker.state.get("stage") or "").strip().lower()
+            cp_completed = bool(tracker.state.get("completed"))
+            cp_url = tracker.state.get("result_url") or tracker.state.get("profile_url")
+            if cp_completed or (cp_stage == "profile_saved" and cp_url and not dry_run):
+                if result is None or run_error or not structured.get("submitted"):
+                    rescued_from_checkpoint = True
+                structured["submitted"] = True if not dry_run or cp_completed else bool(structured.get("submitted"))
+                structured["needs_human_action"] = False
+                structured["extracted_url"] = structured.get("extracted_url") or cp_url
+                structured["profile_url"] = (
+                    structured.get("profile_url")
+                    or tracker.state.get("profile_url")
+                    or structured.get("extracted_url")
+                )
+                structured["auth_method_used"] = structured.get("auth_method_used") or tracker.state.get("auth_method")
+                structured["username_used"] = structured.get("username_used") or tracker.state.get("username")
+                structured["backlink_placed"] = bool(
+                    structured.get("backlink_placed") or tracker.state.get("backlink_placed")
+                )
+                structured["summary"] = (
+                    structured.get("summary")
+                    or tracker.state.get("summary")
+                    or "Completed via checkpoint"
+                )
+                run_error = None
+            elif cp_stage == "needs_google_login" and not structured.get("human_reason"):
+                structured["needs_human_action"] = True
+                structured["human_reason"] = "google_sso_login_required"
+            elif tracker.state.get("auth_method") and not structured.get("auth_method_used"):
+                structured["auth_method_used"] = tracker.state.get("auth_method")
+            if tracker.state.get("username") and not structured.get("username_used"):
+                structured["username_used"] = tracker.state.get("username")
 
             captcha_now = bool((judgement or {}).get("captcha")) or bool(
                 structured.get("captcha_detected")
@@ -693,6 +1157,32 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                         captured_screenshot = str(screenshot_path)
     finally:
         await _export_cookies_cdp(browser, state_out_path)
+        if shared_browser:
+            with contextlib.suppress(Exception):
+                cdp_fn = browser._cdp()
+                targets_res = await asyncio.to_thread(cdp_fn, "Target.getTargets")
+                page_infos = [
+                    t
+                    for t in (targets_res or {}).get("targetInfos") or []
+                    if t.get("type") == "page" and t.get("targetId")
+                ]
+                baseline_tabs = {
+                    str(tid)
+                    for tid in (spec.get("pre_existing_tab_ids") or [])
+                    if tid
+                }
+                if preferred_tab_id:
+                    baseline_tabs.add(preferred_tab_id)
+                if baseline_tabs and len(page_infos) > 1:
+                    remaining_pages = len(page_infos)
+                    for info in page_infos:
+                        if remaining_pages <= 1:
+                            break
+                        tid = str(info["targetId"])
+                        if tid not in baseline_tabs:
+                            with contextlib.suppress(Exception):
+                                await asyncio.to_thread(cdp_fn, "Target.closeTarget", targetId=tid)
+                                remaining_pages -= 1
         with contextlib.suppress(Exception):
             await browser.stop()
 
@@ -730,6 +1220,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         and (True if dry_run and (structured or final_text) else submitted_flag)
     )
 
+    extracted_final = structured.get("extracted_url") or tracker.state.get("result_url") or tracker.state.get("profile_url")
+    profile_final = structured.get("profile_url") or tracker.state.get("profile_url")
     return {
         "available": True,
         "success": success_flag,
@@ -742,7 +1234,14 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "auth_events": auth_events,
         "otp_attempts_used": otp_attempts_used,
         "retry_count": retry_count,
-        "extracted_url": structured.get("extracted_url"),
+        "extracted_url": extracted_final,
+        "result_url": extracted_final,
+        "profile_url": profile_final,
+        "auth_method_used": structured.get("auth_method_used") or tracker.state.get("auth_method"),
+        "username_used": structured.get("username_used") or tracker.state.get("username"),
+        "backlink_placed": bool(structured.get("backlink_placed") or tracker.state.get("backlink_placed")),
+        "rescued_from_checkpoint": rescued_from_checkpoint,
+        "milestones": list(tracker.state.get("milestones") or []),
         "detected_fields": list(structured.get("detected_fields") or []),
         "requires_reciprocal_link": bool(structured.get("requires_reciprocal_link")),
         "summary": str(structured.get("summary") or final_text or ""),

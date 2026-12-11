@@ -136,6 +136,16 @@ class MariaDBCatalogAdapter:
             if item.get("slug") and item.get("is_indexable", True)
         }
 
+    def has_slug(self, slug: str) -> dict[str, Any] | bool | None:
+        """Synchronously check cached items for `slug`; returns None if cache is empty."""
+        clean = slug.strip("/").lower()
+        if not clean or not self._cached_items:
+            return None if not self._cached_items else False
+        for item in self._cached_items:
+            if str(item.get("slug") or "").strip("/").lower() == clean:
+                return item
+        return False
+
     async def get_catalog_summary(self) -> dict[str, Any]:
         stats = await self.get_crawl_budget_stats()
         ping = await self.ping()

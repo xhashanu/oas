@@ -23,6 +23,7 @@ from oas.domain.errors import (
     PolicyDeniedError,
     ProxyUnreachableError,
     SSRFBlockedError,
+    TabBudgetExhaustedError,
     TransientVerificationError,
     ValidationError,
     WorkspaceAuthError,
@@ -149,6 +150,9 @@ def create_app(
     _register_error_handler(ConflictError, status.HTTP_409_CONFLICT)
     _register_error_handler(
         BrowserBusyHumanError, status.HTTP_409_CONFLICT, code="BROWSER_BUSY_HUMAN"
+    )
+    _register_error_handler(
+        TabBudgetExhaustedError, status.HTTP_409_CONFLICT, code="TAB_BUDGET_EXHAUSTED"
     )
     _register_error_handler(PolicyDeniedError, status.HTTP_403_FORBIDDEN)
     _register_error_handler(ValidationError, status.HTTP_422_UNPROCESSABLE_CONTENT)

@@ -128,6 +128,9 @@ class TargetDomainRepository(BaseRepository):
         *,
         status: str | None = None,
         site_type: str | None = None,
+        auth_state: str | None = None,
+        auto_run_supported: bool | None = None,
+        include_blocked: bool = False,
         search: str | None = None,
         preset: str | None = None,
         limit: int = 50,
@@ -138,6 +141,18 @@ class TargetDomainRepository(BaseRepository):
             filters.append(TargetDomain.status == status)
         if site_type and site_type != "all":
             filters.append(TargetDomain.site_type == site_type)
+        if auth_state and auth_state != "all":
+            filters.append(TargetDomain.auth_state == auth_state)
+        if auto_run_supported is not None:
+            filters.append(TargetDomain.auto_run_supported.is_(bool(auto_run_supported)))
+        elif (
+            not include_blocked
+            and status != TargetDomainStatus.SUPPRESSED.value
+            and auth_state != "blocked"
+            and preset != "blocked"
+        ):
+            filters.append(TargetDomain.auth_state != "blocked")
+            filters.append(TargetDomain.status != TargetDomainStatus.SUPPRESSED.value)
         if search and search.strip():
             term = f"%{search.strip()}%"
             filters.append(
@@ -145,7 +160,19 @@ class TargetDomainRepository(BaseRepository):
                 | TargetDomain.display_name.ilike(term)
                 | TargetDomain.tags_json.ilike(term)
             )
-        if preset == "has_live_links":
+        if preset == "logged_in":
+            filters.append(TargetDomain.auth_state.in_(["logged_in", "public_supported"]))
+            filters.append(TargetDomain.auto_run_supported.is_(True))
+        elif preset == "needs_login":
+            filters.append(TargetDomain.auth_state.in_(["unclassified", "login_required"]))
+        elif preset == "blocked":
+            filters.append(
+                or_(
+                    TargetDomain.auth_state == "blocked",
+                    TargetDomain.status == TargetDomainStatus.SUPPRESSED.value,
+                )
+            )
+        elif preset == "has_live_links":
             filters.append(TargetDomain.links_live_count > 0)
         elif preset == "has_saved_profile":
             filters.append(TargetDomain.id.in_(select(PortalCredential.target_domain_id)))
@@ -314,7 +341,7 @@ class TargetDomainRepository(BaseRepository):
         for s_dom, storage_enc, logged_in, exp in s_rows:
             dom = canonical_domain(str(s_dom or ""))
             not_exp = exp is None or exp.replace(tzinfo=None) > now_naive
-            if dom and ((storage_enc and not_exp) or logged_in):
+            if dom and not_exp and (bool(storage_enc) or bool(logged_in)):
                 session_map[dom] = True
 
         intel_map = {str(r.domain): {"mx_provider": r.mx_provider, "is_catch_all": r.is_catch_all} for r in intel_rows}
@@ -421,10 +448,18 @@ class TargetDomainRepository(BaseRepository):
                 select(TargetDomain.status, func.count(TargetDomain.id)).group_by(TargetDomain.status)
             )
         ).all()
+        by_auth_rows = (
+            await self.session.execute(
+                select(TargetDomain.auth_state, func.count(TargetDomain.id)).group_by(
+                    TargetDomain.auth_state
+                )
+            )
+        ).all()
         return {
             "total_domains": total,
             "domains_with_live_links": with_live,
             "by_status": {str(st): int(cnt) for st, cnt in by_status_rows},
+            "by_auth_state": {str(st): int(cnt) for st, cnt in by_auth_rows},
         }
 
     @staticmethod

@@ -87,11 +87,42 @@ def test_backlink_guardrails_enforce_scope_spam_and_caps() -> None:
     )
     assert GuardrailPolicyEngine.evaluate("backlink_action.approve", ctx_t2_pr, cfg_t2).allowed
 
-    # Execution blocks at daily cap
+    # Unauthenticated/unclassified browser action cannot be auto-executed by worker
+    ctx_exec_unauth = PolicyContext(
+        actor_id="worker:1",
+        actor_scopes={"worker"},
+        target_domain="example.org",
+        backlink_funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+        backlink_action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
+        backlink_action_status=BacklinkActionStatus.APPROVED.value,
+        backlink_browser_used_today=0,
+    )
+    dec_unauth = GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx_exec_unauth, cfg)
+    assert not dec_unauth.allowed
+    assert dec_unauth.code == "SITE_LOGIN_CLASSIFICATION_REQUIRED"
+
+    # Non-browser actions (github_pr, api_syndicate) keep working even when domain is unclassified
+    ctx_gh_unauth = ctx_exec_unauth.model_copy(
+        update={
+            "backlink_funnel": BacklinkFunnel.GITHUB_AWESOME.value,
+            "backlink_action_type": BacklinkActionType.GITHUB_PR.value,
+        }
+    )
+    assert GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx_gh_unauth, cfg).allowed
+
+    # Blocked domains fail universally across BOTH browser and non-browser actions
+    ctx_blocked = ctx_gh_unauth.model_copy(update={"domain_auth_state": "blocked"})
+    dec_blocked = GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx_blocked, cfg)
+    assert not dec_blocked.allowed
+    assert dec_blocked.code == "DOMAIN_BLOCKED"
+
+    # Execution blocks at daily cap for logged-in supported domain
     ctx_exec_cap = PolicyContext(
         actor_id="worker:1",
         actor_scopes={"worker"},
         target_domain="example.org",
+        domain_auth_state="logged_in",
+        domain_auto_run_supported=True,
         backlink_funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
         backlink_action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
         backlink_action_status=BacklinkActionStatus.APPROVED.value,

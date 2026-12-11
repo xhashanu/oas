@@ -54,6 +54,7 @@ from oas.services.seo_audit_service import SeoAuditService
 from oas.services.shared_browser_service import SharedBrowserService
 from oas.services.suppression_service import SuppressionService
 from oas.services.sync_guard import SyncGuard
+from oas.services.system_update_service import SystemUpdateService
 from oas.services.updater_service import UpdaterService
 from oas.services.workspace_service import WorkspaceService
 from oas.services.workspace_sync_service import WorkspaceSyncService
@@ -107,6 +108,7 @@ class ServiceContainer:
     sync_guard: SyncGuard
     jobs: JobService
     health: HealthService
+    system_updates: SystemUpdateService
 
     async def close(self) -> None:
         await self.hermes_browser.close_all()
@@ -259,6 +261,7 @@ def build_container(
         uow_factory=uow_factory,
         discovery_service=discovery_svc,
         credential_service=credential_svc,
+        shared_browser=shared_browser_svc,
     )
     backlinks_svc = BacklinkFunnelService(
         settings=cfg,
@@ -366,6 +369,7 @@ def build_container(
         lychee=lychee_adapter,
         browser_use=browser_use_adapter,
     )
+    system_updates_svc = SystemUpdateService(uow_factory=uow_factory)
 
     return ServiceContainer(
         settings=cfg,
@@ -412,4 +416,5 @@ def build_container(
         sync_guard=sync_guard,
         jobs=job_svc,
         health=health_svc,
+        system_updates=system_updates_svc,
     )

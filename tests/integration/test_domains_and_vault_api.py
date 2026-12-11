@@ -9,21 +9,26 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import update
 
 from oas.config import Settings
 from oas.container import ServiceContainer
-from oas.db.models import BacklinkAction, Prospect, utcnow
+from oas.db.models import BacklinkAction, BacklinkBrowserSession, Draft, Prospect, utcnow
 from oas.domain.enums import (
     BacklinkActionStatus,
     BacklinkActionType,
     BacklinkFunnel,
+    DraftStatus,
     LinkStatus,
     ProspectStatus,
+    SiteAuthState,
     TargetDomainStatus,
 )
+from oas.domain.errors import PolicyDeniedError
+from oas.domain.guardrails import GuardrailPolicyEngine
 from oas.transport.api.app import create_app
 
 
@@ -456,3 +461,290 @@ async def test_portal_credentials_vault_security_autocapture_and_verify(
             assert domain_after.status_code == 200
             assert domain_after.json()["domain"]["links_live_count"] >= 1
             assert domain_after.json()["domain"]["dofollow_count"] >= 1
+
+
+def test_migration_0016_backfill_ignores_expired_sessions_and_reversible(
+    test_settings: Settings,
+) -> None:
+    cfg = _alembic_cfg(test_settings.database_url)
+    command.upgrade(cfg, "0015_prune_browser_runtime_settings")
+
+    db_path = test_settings.database_url.replace("sqlite+aiosqlite:///", "")
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO target_domains (domain, site_type, status, priority_score, links_live_count, dofollow_count, created_at, updated_at)
+            VALUES
+              ('suppressed-0016.org', 'website', 'active', 50, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+              ('active-sess.org', 'directory', 'active', 70, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+              ('expired-sess.org', 'directory', 'active', 70, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+              ('plain-unclassified.org', 'website', 'discovered', 40, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO suppression_list (entry_type, value, reason, created_at)
+            VALUES ('domain', 'suppressed-0016.org', 'ip_blocked', CURRENT_TIMESTAMP)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO backlink_browser_sessions (
+                target_domain, logged_in_confirmed, storage_state_enc, expires_at, created_at, updated_at
+            ) VALUES
+              ('active-sess.org', 1, 'enc_valid', datetime('now', '+1 day'), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+              ('expired-sess.org', 1, 'enc_old', datetime('now', '-1 day'), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    command.upgrade(cfg, "head")
+
+    con = sqlite3.connect(db_path)
+    try:
+        rows = {
+            r[0]: (r[1], r[2], r[3])
+            for r in con.execute(
+                "SELECT domain, auth_state, auto_run_supported, blocked_reason FROM target_domains"
+            ).fetchall()
+        }
+        assert rows["suppressed-0016.org"] == ("blocked", 0, "ip_blocked")
+        assert rows["active-sess.org"][:2] == ("logged_in", 1)
+        assert rows["expired-sess.org"][:2] == ("unclassified", 0)
+        assert rows["plain-unclassified.org"][:2] == ("unclassified", 0)
+    finally:
+        con.close()
+
+    command.downgrade(cfg, "0015_prune_browser_runtime_settings")
+    command.upgrade(cfg, "head")
+
+
+async def test_site_classification_lazy_expiry_omit_cascade_and_prospect_resolve_api(
+    container: ServiceContainer,
+    migrated_settings: Settings,
+) -> None:
+    app = create_app(migrated_settings, container=container)
+    agent_headers = {"Authorization": f"Bearer {migrated_settings.agent_key.get_secret_value()}"}
+
+    dom_exp = await container.domains.create_domain(
+        domain="expiring-dir.io",
+        actor_id="dashboard:owner",
+        actor_scope="domains:write",
+        correlation_id="test-dom-exp",
+    )
+    dom_exp_id = int(dom_exp["id"])
+    await container.domains.classify_domain(
+        dom_exp_id,
+        auth_state=SiteAuthState.LOGGED_IN.value,
+        auto_run_supported=True,
+        actor_id="dashboard:owner",
+        actor_scopes={"admin:*"},
+        correlation_id="test-dom-exp-classify",
+    )
+
+    dom_other = await container.domains.create_domain(
+        domain="first-filler.io",
+        actor_id="dashboard:owner",
+        actor_scope="domains:write",
+        correlation_id="test-dom-other",
+    )
+    _ = dom_other
+    dom_omit = await container.domains.create_domain(
+        domain="omit-me.org",
+        actor_id="dashboard:owner",
+        actor_scope="domains:write",
+        correlation_id="test-dom-omit",
+    )
+    dom_omit_id = int(dom_omit["id"])
+
+    async with container.uow_factory() as uow:
+        # Expired browser session on dom_exp triggers lazy downgrade from logged_in -> login_required
+        uow.session.add(
+            BacklinkBrowserSession(
+                target_domain="expiring-dir.io",
+                logged_in_confirmed=True,
+                storage_state_enc="enc_stale",
+                expires_at=utcnow() - timedelta(hours=2),
+            )
+        )
+        p_omit = Prospect(
+            domain="omit-me.org",
+            target_domain_id=dom_omit_id,
+            target_url="https://omit-me.org/resources",
+            status=ProspectStatus.DISCOVERED.value,
+        )
+        uow.session.add(p_omit)
+        await uow.session.flush()
+        p_omit_id = int(p_omit.id)
+
+        d_omit = Draft(
+            prospect_id=p_omit_id,
+            sender_domain="toolbox24.org",
+            subject="Hi",
+            body_text="Hello",
+            body_hash="hash-omit-test",
+            status=DraftStatus.PENDING.value,
+        )
+        uow.session.add(d_omit)
+        await uow.session.flush()
+        draft_omit_id = int(d_omit.id)
+
+        a_browser, _ = await uow.backlinks.create_or_get(
+            funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+            action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
+            target_url="https://expiring-dir.io/submit",
+            canonical_url_key="expiring-dir.io/submit",
+            target_domain="expiring-dir.io",
+            status=BacklinkActionStatus.APPROVED.value,
+        )
+        a_browser_id = int(a_browser["id"])
+
+        a_github, _ = await uow.backlinks.create_or_get(
+            funnel=BacklinkFunnel.GITHUB_AWESOME.value,
+            action_type=BacklinkActionType.GITHUB_PR.value,
+            target_url="https://expiring-dir.io/repo",
+            canonical_url_key="expiring-dir.io/repo",
+            target_domain="expiring-dir.io",
+            status=BacklinkActionStatus.APPROVED.value,
+        )
+        a_github_id = int(a_github["id"])
+
+        a_omit, _ = await uow.backlinks.create_or_get(
+            funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+            action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
+            target_url="https://omit-me.org/submit",
+            canonical_url_key="omit-me.org/submit",
+            target_domain="omit-me.org",
+            status=BacklinkActionStatus.APPROVED.value,
+        )
+        a_omit_id = int(a_omit["id"])
+
+        job_draft, _ = await uow.jobs.enqueue(
+            job_type="send_email",
+            payload_json=f'{{"draft_id": {draft_omit_id}}}',
+        )
+        job_act, _ = await uow.jobs.enqueue(
+            job_type="backlink_execute_action",
+            payload_json=f'{{"action_id": {a_omit_id}}}',
+        )
+        job_draft_id = int(job_draft["id"])
+        job_act_id = int(job_act["id"])
+
+        # Preview-gated unclassified action
+        a_unclass, _ = await uow.backlinks.create_or_get(
+            funnel=BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+            action_type=BacklinkActionType.DIRECTORY_SUBMIT.value,
+            target_url="https://omit-me.org/other-form",
+            canonical_url_key="omit-me.org/other-form",
+            target_domain="omit-me.org",
+            status=BacklinkActionStatus.PENDING_APPROVAL.value,
+        )
+        await uow.commit()
+
+    # 1. Lazy session-expiry blocks unattended browser execution on expiring-dir.io & persists downgrade
+    with pytest.raises(PolicyDeniedError) as exc_exp:
+        await container.backlinks.execute_action(
+            a_browser_id,
+            actor_id="worker:backlinks",
+            actor_scopes={"worker"},
+            correlation_id="exp-test",
+        )
+    assert exc_exp.value.code == "SITE_LOGIN_CLASSIFICATION_REQUIRED"
+
+    refreshed_dom = await container.domains.get_domain_360(dom_exp_id)
+    assert refreshed_dom["domain"]["auth_state"] == SiteAuthState.LOGIN_REQUIRED.value
+    assert refreshed_dom["domain"]["auto_run_supported"] is False
+
+    # Non-browser github_pr action is NOT blocked by expired browser session gate
+    ctx_gh = await container.backlinks._build_policy_context(
+        action=await container.backlinks.get_action(a_github_id),
+        actor_id="worker:backlinks",
+        actor_scopes={"worker"},
+    )
+    assert ctx_gh.domain_auth_state == SiteAuthState.LOGIN_REQUIRED.value
+    runtime_cfg = await container.config.get_runtime_config()
+    assert GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx_gh, runtime_cfg).allowed is True
+
+    # 2. run_automation_cycle skips preview execution on unclassified domains when logged_in_only=True
+    run_task_spy = AsyncMock()
+    with (
+        patch.object(
+            container.backlinks,
+            "discover_funnel",
+            new=AsyncMock(return_value={"created": 1, "deduplicated": 0, "actions": [a_unclass]}),
+        ),
+        patch.object(container.browser_use, "run_task", new=run_task_spy),
+    ):
+        cyc = await container.backlinks.run_automation_cycle(
+            funnels=[BacklinkFunnel.DIRECTORY_LAUNCHPAD.value],
+            seed_topic="unit tools",
+            execute_approved=False,
+            actor_id="worker:cycle",
+            actor_scopes={"worker"},
+            correlation_id="cyc-skip",
+        )
+    assert cyc["previewed"] == 0
+    assert cyc["errors"] == []
+    run_task_spy.assert_not_awaited()
+
+    # 3. REST tests: prospect->domain resolution, active bot cancel + omit cascade, owner-only restore
+    cancel_spy = AsyncMock(return_value=True)
+    close_tabs_spy = AsyncMock(return_value=["tab-omitted-1"])
+    with (
+        patch.object(container.shared_browser, "request_cancel_if_running", new=cancel_spy),
+        patch.object(container.shared_browser, "close_tabs_for_domain", new=close_tabs_spy),
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://oas.example.org",
+        ) as client:
+            login = await client.post(
+                "/api/v1/auth/login",
+                json={"api_key": migrated_settings.dashboard_key.get_secret_value()},
+            )
+            assert login.status_code == 200
+            dash_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+            # Prospect ID != target_domain_id resolution works cleanly
+            assert p_omit_id != dom_omit_id
+            resolved = await client.get(f"/api/v1/prospects/{p_omit_id}/domain", headers=dash_headers)
+            assert resolved.status_code == 200
+            assert resolved.json()["target_domain_id"] == dom_omit_id
+
+            # Omit cascades to suppression, prospect, draft, actions, queued jobs, bot cancel, and tabs
+            omitted = await client.post(
+                f"/api/v1/domains/{dom_omit_id}/omit",
+                headers=dash_headers,
+                json={"reason": "ip_blocked", "notes": "403 from server"},
+            )
+            assert omitted.status_code == 200
+            ob = omitted.json()
+            assert ob["domain"]["auth_state"] == "blocked"
+            assert ob["disqualified_prospects"] == 1
+            assert ob["cancelled_drafts"] == 1
+            assert ob["rejected_actions"] >= 1
+            assert ob["cancelled_jobs"] >= 2
+            assert ob["cancel_requested"] >= 1
+            assert ob["closed_tabs"] == ["tab-omitted-1"]
+
+            async with container.uow_factory() as uow:
+                j1 = await uow.jobs.get_by_id(job_draft_id)
+                j2 = await uow.jobs.get_by_id(job_act_id)
+                assert j1 is not None and j1["status"] == "cancelled"
+                assert j2 is not None and j2["status"] == "cancelled"
+
+            # Restore is owner-only (agent key gets 403; dashboard owner succeeds -> unclassified)
+            rest_agent = await client.post(
+                f"/api/v1/domains/{dom_omit_id}/restore", headers=agent_headers
+            )
+            assert rest_agent.status_code == 403
+
+            rest_owner = await client.post(
+                f"/api/v1/domains/{dom_omit_id}/restore", headers=dash_headers
+            )
+            assert rest_owner.status_code == 200
+            assert rest_owner.json()["domain"]["auth_state"] == "unclassified"
+            assert rest_owner.json()["suppression_removed"] is True

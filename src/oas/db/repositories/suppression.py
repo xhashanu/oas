@@ -30,6 +30,7 @@ class SuppressionRepository(BaseRepository):
         value: str,
         reason: str,
         source_ref: str | None = None,
+        update_existing_reason: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Idempotently add a suppression entry; returns (entry_dict, created)."""
         normalized = value.strip().lower()
@@ -39,6 +40,11 @@ class SuppressionRepository(BaseRepository):
             )
         ).scalar_one_or_none()
         if existing is not None:
+            if update_existing_reason and existing.reason != reason:
+                existing.reason = reason
+                if source_ref:
+                    existing.source_ref = source_ref
+                await self.session.flush()
             return self._model_to_dict(existing), False
 
         entry = SuppressionEntry(
@@ -73,6 +79,15 @@ class SuppressionRepository(BaseRepository):
     async def delete_by_id(self, entry_id: int) -> bool:
         res = await self.session.execute(
             delete(SuppressionEntry).where(SuppressionEntry.id == entry_id)
+        )
+        return int(getattr(res, "rowcount", 0) or 0) > 0
+
+    async def delete_by_value(self, value: str) -> bool:
+        normalized = value.strip().lower()
+        if not normalized:
+            return False
+        res = await self.session.execute(
+            delete(SuppressionEntry).where(SuppressionEntry.value == normalized)
         )
         return int(getattr(res, "rowcount", 0) or 0) > 0
 

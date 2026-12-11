@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -293,3 +296,71 @@ class ConfigRepository(BaseRepository):
             row.updated_by = actor_id
             row.updated_at = now
         await self.session.flush()
+
+    async def mutate_json_atomic(
+        self,
+        key: str,
+        mutator: Callable[[Any], Any],
+        *,
+        default: Any = None,
+        actor_id: str = "system:atomic",
+    ) -> Any:
+        """Atomically read-modify-write a JSON document in system_config via version CAS."""
+        bind = self.session.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+
+        for attempt in range(12):
+            now = utcnow()
+            stmt = select(SystemConfigEntry).where(SystemConfigEntry.key == key)
+            if is_pg:
+                stmt = stmt.with_for_update()
+            row = (await self.session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                base_val = copy.deepcopy(default)
+                new_val = mutator(base_val)
+                serialized = json.dumps(new_val)
+                try:
+                    async with self.session.begin_nested():
+                        self.session.add(
+                            SystemConfigEntry(
+                                key=key,
+                                value_json=serialized,
+                                version=1,
+                                updated_by=actor_id,
+                                updated_at=now,
+                            )
+                        )
+                        await self.session.flush()
+                    return new_val
+                except IntegrityError:
+                    await asyncio.sleep(0.005 * (attempt + 1))
+                    continue
+
+            expected_ver = int(row.version)
+            try:
+                current_val = json.loads(row.value_json)
+            except ValueError:
+                current_val = copy.deepcopy(default)
+            new_val = mutator(copy.deepcopy(current_val))
+            serialized = json.dumps(new_val)
+            upd = (
+                update(SystemConfigEntry)
+                .where(
+                    SystemConfigEntry.key == key,
+                    SystemConfigEntry.version == expected_ver,
+                )
+                .values(
+                    value_json=serialized,
+                    version=expected_ver + 1,
+                    updated_by=actor_id,
+                    updated_at=now,
+                )
+                .returning(SystemConfigEntry.key)
+            )
+            matched_key = (await self.session.execute(upd)).scalar_one_or_none()
+            if matched_key is not None:
+                return new_val
+            self.session.expire(row)
+            await asyncio.sleep(0.005 * (attempt + 1))
+
+        raise RuntimeError(f"Failed to atomically update system_config key '{key}' after retries")

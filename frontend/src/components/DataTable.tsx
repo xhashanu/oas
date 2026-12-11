@@ -193,7 +193,17 @@ export function DataTable<TData>({
               rows.map((row) => (
                 <TableRow
                   key={row.id}
-                  onClick={onRowClick ? () => onRowClick(row.original) : undefined}
+                  onClick={
+                    onRowClick
+                      ? (e) => {
+                          const target = e.target as HTMLElement | null;
+                          if (target?.closest("a, button, input, select, textarea, [role='button']")) {
+                            return;
+                          }
+                          onRowClick(row.original);
+                        }
+                      : undefined
+                  }
                   style={onRowClick ? { cursor: "pointer" } : undefined}
                 >
                   {row.getVisibleCells().map((cell) => (

@@ -1162,7 +1162,10 @@ class TargetDomain(Base):
     """Canonical target website aggregating multi-funnel opportunities, contacts, and credentials."""
 
     __tablename__ = "target_domains"
-    __table_args__ = (Index("idx_target_domains_status", "status", "priority_score"),)
+    __table_args__ = (
+        Index("idx_target_domains_status", "status", "priority_score"),
+        Index("idx_target_domains_auth_state", "auth_state", "auto_run_supported"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     domain: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
@@ -1173,6 +1176,14 @@ class TargetDomain(Base):
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="discovered", server_default="discovered"
     )
+    auth_state: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="unclassified", server_default="unclassified"
+    )
+    auto_run_supported: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    blocked_reason: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    auth_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     priority_score: Mapped[int] = mapped_column(
         Integer, nullable=False, default=50, server_default="50"
     )

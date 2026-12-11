@@ -19,6 +19,7 @@ from oas.domain.errors import (
     PolicyDeniedError,
     ProxyUnreachableError,
     QuietHoursError,
+    TabBudgetExhaustedError,
 )
 from oas.infra.site_adapters.git_updater import PatchPlan
 from oas.observability import (
@@ -103,6 +104,11 @@ class WorkerRuntime:
                 await self.reap_expired_leases()
             except Exception as exc:
                 logger.warning("lease_reaper_error", error=str(exc))
+            if self._c.settings.shared_browser_enabled:
+                try:
+                    await self._c.shared_browser.reconcile_tabs(actor_id=self._worker_id)
+                except Exception as exc:
+                    logger.warning("browser_tab_reaper_error", error=str(exc))
 
     async def reap_expired_leases(self) -> int:
         """Requeue or dead-letter jobs whose worker lease has expired."""
@@ -236,7 +242,7 @@ class WorkerRuntime:
                 )
                 await uow.outbox.emit("ws.broadcast", {"type": "job.updated", "payload": completed_job})
 
-        except (QuietHoursError, BrowserBusyHumanError, ProxyUnreachableError) as exc:
+        except (QuietHoursError, BrowserBusyHumanError, TabBudgetExhaustedError, ProxyUnreachableError) as exc:
             async with self._c.uow_factory() as uow:
                 resched_job = await uow.jobs.reschedule_without_penalty(
                     job_id,

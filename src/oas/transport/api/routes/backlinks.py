@@ -30,6 +30,12 @@ class PrepareActionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     prospect_id: int | None = None
     tool_slug: str | None = Field(default=None, max_length=120)
+    site_type: str | None = Field(default=None, max_length=64)
+    post_content: dict[str, Any] | None = None
+
+
+class UpdateActionPayloadRequest(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class RetryFailedBacklinksRequest(BaseModel):
@@ -166,11 +172,19 @@ async def prepare_backlink_action(
     principal: Principal = Depends(require_scope("prospects:write")),
     corr_id: str = Depends(get_correlation_id),
 ) -> dict[str, Any]:
+    merged_payload = dict(body.payload)
+    if body.site_type:
+        merged_payload["site_type"] = body.site_type
+    if body.post_content is not None:
+        raw_content = merged_payload.get("content")
+        content_block = dict(raw_content) if isinstance(raw_content, dict) else {}
+        content_block["post_content"] = dict(body.post_content)
+        merged_payload["content"] = content_block
     return await get_container(request).backlinks.create_manual_action(
         funnel=body.funnel,
         action_type=body.action_type,
         target_url=body.target_url,
-        payload=body.payload,
+        payload=merged_payload,
         prospect_id=body.prospect_id,
         tool_slug=body.tool_slug,
         actor_id=principal.sub,
@@ -186,6 +200,23 @@ async def get_backlink_action(
     _principal: Principal = Depends(require_scope("dashboard:read")),
 ) -> dict[str, Any]:
     return await get_container(request).backlinks.get_action(action_id)
+
+
+@router.patch("/actions/{action_id}/payload")
+async def update_backlink_action_payload(
+    action_id: int,
+    body: UpdateActionPayloadRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).backlinks.update_action_payload(
+        action_id,
+        body.payload,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
 
 
 @router.post("/actions/{action_id}/preview")

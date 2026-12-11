@@ -4,12 +4,27 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
 
+from oas.domain.errors import PolicyDeniedError
 from oas.services.auth_service import Principal
-from oas.transport.api.deps import get_container, require_scope
+from oas.transport.api.deps import get_container, get_correlation_id, require_scope
 
 router = APIRouter(prefix="/system", tags=["system"])
+
+
+class PullMainRequest(BaseModel):
+    run_migrations: bool = False
+
+
+def _require_owner_dashboard_write(principal: Principal) -> None:
+    if "agent:mcp" in principal.scopes and "admin:*" not in principal.scopes:
+        raise PolicyDeniedError(
+            "OWNER_SYSTEM_UPDATE_FORBIDDEN",
+            "System git fetch/pull is restricted to the dashboard owner.",
+            status_code=403,
+        )
 
 
 @router.get("/sync-status")
@@ -60,3 +75,44 @@ async def get_verifier_status(
         "cache_dir": str(c.settings.lychee_cache_dir),
     }
     return status
+
+
+@router.get("/updates")
+async def get_system_updates(
+    request: Request,
+    limit: int = Query(default=25, ge=1, le=100),
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    """Return active version, release history, git state, and update timeline (read-only)."""
+    c = get_container(request)
+    return await c.system_updates.get_update_status(fetch_remote=False, limit=limit)
+
+
+@router.post("/updates/check")
+async def check_system_updates(
+    request: Request,
+    limit: int = Query(default=25, ge=1, le=100),
+    principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    """Fetch origin/main tags and return refreshed update status (owner only)."""
+    _require_owner_dashboard_write(principal)
+    c = get_container(request)
+    return await c.system_updates.get_update_status(fetch_remote=True, limit=limit)
+
+
+@router.post("/pull-main")
+async def pull_main_branch(
+    request: Request,
+    body: PullMainRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    """Safely fast-forward pull origin/main into the local checkout (owner only)."""
+    _require_owner_dashboard_write(principal)
+    c = get_container(request)
+    return await c.system_updates.pull_main_branch(
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+        run_migrations=bool(body.run_migrations) if body else False,
+    )

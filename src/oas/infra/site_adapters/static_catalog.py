@@ -30,6 +30,7 @@ DEFAULT_CATALOG_ITEMS: list[dict[str, Any]] = [
     {"slug": "area-converter", "title": "Area Converter", "tags": ["area", "square", "hectare", "acre"]},
     {"slug": "density-converter", "title": "Density Converter", "tags": ["density", "kg/m3", "specific gravity"]},
     {"slug": "unit-converter", "title": "ISO 80000 Unit Converter", "tags": ["unit", "conversion", "converter", "calculator", "si", "metric"]},
+    {"slug": "avif-to-png", "title": "AVIF to PNG Converter", "tags": ["avif", "png", "image", "converter"]},
 ]
 
 
@@ -405,6 +406,16 @@ class StaticJsonCatalogAdapter:
             for item in self._items
             if "slug" in item and item["slug"] is not None and item.get("is_indexable", True)
         }
+
+    def has_slug(self, slug: str) -> dict[str, Any] | bool:
+        """Synchronously check whether a tool slug exists in the loaded catalog."""
+        clean = slug.strip("/").lower()
+        if not clean:
+            return False
+        for item in self._items:
+            if str(item.get("slug") or "").strip("/").lower() == clean:
+                return item
+        return False
 
     async def ping(self) -> dict[str, Any]:
         total = len(self._items)

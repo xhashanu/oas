@@ -15,6 +15,7 @@ import { CommandPalette, type PaletteQuickAction } from "./components/CommandPal
 import { ThemeProvider } from "./components/ThemeProvider";
 import { BacklinkStudioView, type BacklinkStudioSubtab } from "./views/BacklinkStudioView";
 import { DomainsView } from "./views/DomainsView";
+import type { OpenDomainTab } from "./views/DomainWorkspaceView";
 import { GoalsCodeView, type GoalsCodeSubtab } from "./views/GoalsCodeView";
 import { InboxView, type InboxSubtab } from "./views/InboxView";
 import { type LiveBrowserIntent } from "./views/LiveBrowserView";
@@ -37,37 +38,97 @@ const TABS = [
 
 type TabId = (typeof TABS)[number];
 
+const MAX_OPEN_DOMAIN_TABS = 8;
+const OPEN_DOMAIN_TABS_STORAGE_KEY = "oas.open_domain_tabs";
+
+function loadStoredOpenDomainTabs(): OpenDomainTab[] {
+  try {
+    const raw = window.sessionStorage.getItem(OPEN_DOMAIN_TABS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: OpenDomainTab[] = [];
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        typeof (entry as { id?: unknown }).id === "number" &&
+        Number.isFinite((entry as { id: number }).id) &&
+        typeof (entry as { domain?: unknown }).domain === "string"
+      ) {
+        const rec = entry as { id: number; domain: string; auth_state?: unknown };
+        out.push({
+          id: rec.id,
+          domain: rec.domain,
+          auth_state: typeof rec.auth_state === "string" ? rec.auth_state : undefined,
+        });
+      }
+    }
+    return out.slice(-MAX_OPEN_DOMAIN_TABS);
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredOpenDomainTabs(tabs: OpenDomainTab[]): void {
+  try {
+    window.sessionStorage.setItem(
+      OPEN_DOMAIN_TABS_STORAGE_KEY,
+      JSON.stringify(tabs.slice(-MAX_OPEN_DOMAIN_TABS))
+    );
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
 interface ParsedRoute {
   tab: TabId;
   subtab?: string;
   tile?: SettingsTileId;
   domainId?: number;
+  focusProspectId?: number;
+  resolveProspectId?: number;
   preset?: string;
   statusFilter?: string;
+}
+
+function parsePositiveInt(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
 function parseRouteString(rawInput: string): ParsedRoute {
   const cleaned = rawInput.replace(/^#\/?/, "");
   const [pathPartRaw, queryPart = ""] = cleaned.split("?");
-  const pathPart = pathPartRaw.trim().toLowerCase();
+  const pathSegments = pathPartRaw.trim().toLowerCase().split("/").filter(Boolean);
+  const pathHead = pathSegments[0] ?? "";
+  const pathTail = pathSegments[1];
   const params = new URLSearchParams(queryPart);
 
   const subtabParam = params.get("subtab") ?? undefined;
   const tileParam = (params.get("tile") as SettingsTileId | null) ?? undefined;
-  const domainIdRaw = params.get("domainId");
-  const domainId = domainIdRaw && Number.isFinite(Number(domainIdRaw)) ? Number(domainIdRaw) : undefined;
+  const domainId = parsePositiveInt(pathHead === "domains" ? pathTail : null) ?? parsePositiveInt(params.get("domainId"));
+  const focusProspectId = parsePositiveInt(params.get("prospect"));
+  const resolveProspectId =
+    pathHead === "prospects"
+      ? parsePositiveInt(pathTail) ?? focusProspectId ?? parsePositiveInt(params.get("id"))
+      : undefined;
   const preset = params.get("preset") ?? undefined;
   const statusFilter = params.get("status") ?? undefined;
 
   // Legacy hash route aliases preserved for seamless links and bookmarks
-  switch (pathPart) {
+  switch (pathHead) {
     case "":
     case "overview":
     case "dashboard":
       return { tab: "dashboard" };
     case "prospects":
+      return resolveProspectId
+        ? { tab: "domains", resolveProspectId }
+        : { tab: "domains" };
     case "domains":
-      return { tab: "domains", domainId };
+      return { tab: "domains", domainId, focusProspectId };
     case "mailbox":
       return { tab: "inbox", subtab: subtabParam ?? "mailbox" };
     case "replies":
@@ -103,7 +164,7 @@ function parseRouteString(rawInput: string): ParsedRoute {
     case "settings":
       return { tab: "settings", tile: tileParam };
     default: {
-      const matched = TABS.find((t) => t === pathPart);
+      const matched = TABS.find((t) => t === pathHead);
       return { tab: matched ?? "dashboard" };
     }
   }
@@ -129,9 +190,17 @@ function DashboardApp() {
   const [settingsTile, setSettingsTile] = useState<SettingsTileId | null>(
     initialParsed.tile ?? null
   );
-  const [domainIntentId, setDomainIntentId] = useState<number | null>(
+  const [activeDomainId, setActiveDomainId] = useState<number | null>(
     initialParsed.domainId ?? null
   );
+  const [focusProspectId, setFocusProspectId] = useState<number | null>(
+    initialParsed.focusProspectId ?? null
+  );
+  const [pendingResolveProspectId, setPendingResolveProspectId] = useState<number | null>(
+    initialParsed.resolveProspectId ?? null
+  );
+  const [openDomainTabs, setOpenDomainTabs] = useState<OpenDomainTab[]>(loadStoredOpenDomainTabs);
+  const domainTabUsageRef = useRef<Map<number, number>>(new Map());
   const [vaultStatusFilter, setVaultStatusFilter] = useState<string | null>(
     initialParsed.statusFilter ?? null
   );
@@ -165,33 +234,97 @@ function DashboardApp() {
     [showToast]
   );
 
-  const applyParsedRoute = useCallback((parsed: ParsedRoute) => {
-    setTab(parsed.tab);
-    if (parsed.tab === "inbox") {
-      setInboxSubtab((parsed.subtab as InboxSubtab | undefined) ?? "mailbox");
-    } else if (parsed.tab === "backlinks") {
-      setBacklinksSubtab((parsed.subtab as BacklinkStudioSubtab | undefined) ?? "pipeline");
-      if (parsed.preset) {
-        setBacklinkIntent({ preset: parsed.preset });
-      }
-    } else if (parsed.tab === "seo") {
-      setSeoSubtab((parsed.subtab as SeoAnalyticsSubtab | undefined) ?? "trends");
-    } else if (parsed.tab === "goals") {
-      setGoalsSubtab((parsed.subtab as GoalsCodeSubtab | undefined) ?? "goals");
-    } else if (parsed.tab === "settings") {
-      setSettingsTile(parsed.tile ?? null);
-    } else if (parsed.tab === "domains" && parsed.domainId) {
-      setDomainIntentId(parsed.domainId);
-    } else if (parsed.tab === "vault" && parsed.statusFilter) {
-      setVaultStatusFilter(parsed.statusFilter);
-    }
+  const touchDomainTabUsage = useCallback((id: number) => {
+    domainTabUsageRef.current.set(id, Date.now() + Math.random());
   }, []);
+
+  const upsertOpenDomainTab = useCallback(
+    (item: OpenDomainTab) => {
+      touchDomainTabUsage(item.id);
+      setOpenDomainTabs((prev) => {
+        const existingIdx = prev.findIndex((t) => t.id === item.id);
+        let next: OpenDomainTab[];
+        if (existingIdx >= 0) {
+          next = prev.map((t, idx) =>
+            idx === existingIdx
+              ? {
+                  id: item.id,
+                  domain: item.domain || t.domain,
+                  auth_state: item.auth_state ?? t.auth_state,
+                }
+              : t
+          );
+        } else if (prev.length >= MAX_OPEN_DOMAIN_TABS) {
+          let lruIdx = 0;
+          let lruScore = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < prev.length; i += 1) {
+            const candidateId = prev[i].id;
+            const score = domainTabUsageRef.current.get(candidateId) ?? i;
+            if (score < lruScore) {
+              lruScore = score;
+              lruIdx = i;
+            }
+          }
+          const pruned = prev.filter((_, i) => i !== lruIdx);
+          next = [...pruned, item];
+        } else {
+          next = [...prev, item];
+        }
+        saveStoredOpenDomainTabs(next);
+        return next;
+      });
+    },
+    [touchDomainTabUsage]
+  );
+
+  const applyParsedRoute = useCallback(
+    (parsed: ParsedRoute) => {
+      setTab(parsed.tab);
+      if (parsed.tab === "inbox") {
+        setInboxSubtab((parsed.subtab as InboxSubtab | undefined) ?? "mailbox");
+      } else if (parsed.tab === "backlinks") {
+        setBacklinksSubtab((parsed.subtab as BacklinkStudioSubtab | undefined) ?? "pipeline");
+        if (parsed.preset) {
+          setBacklinkIntent({ preset: parsed.preset });
+        }
+      } else if (parsed.tab === "seo") {
+        setSeoSubtab((parsed.subtab as SeoAnalyticsSubtab | undefined) ?? "trends");
+      } else if (parsed.tab === "goals") {
+        setGoalsSubtab((parsed.subtab as GoalsCodeSubtab | undefined) ?? "goals");
+      } else if (parsed.tab === "settings") {
+        setSettingsTile(parsed.tile ?? null);
+      } else if (parsed.tab === "domains") {
+        if (parsed.resolveProspectId) {
+          setPendingResolveProspectId(parsed.resolveProspectId);
+        } else {
+          setPendingResolveProspectId(null);
+          setActiveDomainId(parsed.domainId ?? null);
+          setFocusProspectId(parsed.focusProspectId ?? null);
+          if (parsed.domainId) {
+            touchDomainTabUsage(parsed.domainId);
+          }
+        }
+      } else if (parsed.tab === "vault" && parsed.statusFilter) {
+        setVaultStatusFilter(parsed.statusFilter);
+      }
+    },
+    [touchDomainTabUsage]
+  );
 
   const navigate = useCallback(
     (next: string) => {
       const parsed = parseRouteString(next);
       applyParsedRoute(parsed);
       const q = next.includes("?") ? `?${next.split("?")[1]}` : "";
+      if (parsed.resolveProspectId) {
+        window.location.hash = `#/prospects/${parsed.resolveProspectId}`;
+        return;
+      }
+      if (parsed.tab === "domains" && parsed.domainId) {
+        const pq = parsed.focusProspectId ? `?prospect=${parsed.focusProspectId}` : "";
+        window.location.hash = `#/domains/${parsed.domainId}${pq}`;
+        return;
+      }
       window.location.hash = `#/${parsed.tab}${
         parsed.tab === "settings" && parsed.tile && !q
           ? `?tile=${parsed.tile}`
@@ -202,6 +335,38 @@ function DashboardApp() {
     },
     [applyParsedRoute]
   );
+
+  useEffect(() => {
+    if (!authed || !pendingResolveProspectId) return;
+    let cancelled = false;
+    void api
+      .resolveProspectDomain(pendingResolveProspectId)
+      .then((res) => {
+        if (cancelled) return;
+        setPendingResolveProspectId(null);
+        setActiveDomainId(res.target_domain_id);
+        setFocusProspectId(res.prospect_id);
+        upsertOpenDomainTab({
+          id: res.target_domain_id,
+          domain: res.domain,
+        });
+        window.location.hash = `#/domains/${res.target_domain_id}?prospect=${res.prospect_id}`;
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPendingResolveProspectId(null);
+        setActiveDomainId(null);
+        setFocusProspectId(null);
+        notify(
+          err instanceof Error ? err.message : "Could not resolve prospect domain",
+          "error"
+        );
+        window.location.hash = "#/domains";
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authed, pendingResolveProspectId, notify, upsertOpenDomainTab]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -432,8 +597,33 @@ function DashboardApp() {
           <DomainsView
             onNotify={notify}
             onNavigate={navigate}
-            initialDomainId={domainIntentId}
-            onClearInitialDomainId={() => setDomainIntentId(null)}
+            activeDomainId={activeDomainId}
+            focusProspectId={focusProspectId}
+            openDomainTabs={openDomainTabs}
+            onOpenDomain={(item) => {
+              upsertOpenDomainTab(item);
+              navigate(`domains/${item.id}`);
+            }}
+            onSelectDomainTab={(domainId) => {
+              touchDomainTabUsage(domainId);
+              navigate(`domains/${domainId}`);
+            }}
+            onCloseDomainTab={(domainId) => {
+              const remaining = openDomainTabs.filter((t) => t.id !== domainId);
+              setOpenDomainTabs(remaining);
+              saveStoredOpenDomainTabs(remaining);
+              if (activeDomainId === domainId) {
+                const fallback = remaining[remaining.length - 1];
+                if (fallback) {
+                  touchDomainTabUsage(fallback.id);
+                  navigate(`domains/${fallback.id}`);
+                } else {
+                  navigate("domains");
+                }
+              }
+            }}
+            onBackToDomains={() => navigate("domains")}
+            onSyncDomainTabMeta={upsertOpenDomainTab}
             onOpenSeoAudit={(url) => {
               setSeoAuditUrl(url);
               navigate("seo?subtab=audit");

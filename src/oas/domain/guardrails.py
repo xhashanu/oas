@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from oas.domain.enums import (
+    BROWSER_DRIVEN_BACKLINK_ACTION_TYPES,
     TIER_MAX_PR_PAGES,
     AccountRole,
     AccountStatus,
@@ -12,6 +13,7 @@ from oas.domain.enums import (
     BacklinkFunnel,
     DraftStatus,
     EmailVerificationStatus,
+    SiteAuthState,
 )
 from oas.domain.models import PolicyContext, PolicyDecision, RuntimeConfig
 
@@ -94,6 +96,8 @@ class GuardrailPolicyEngine:
             return cls._eval_deploy_pr(ctx, cfg)
         if action == "workspace.tool_call":
             return cls._eval_workspace_tool(ctx)
+        if action == "backlink_action.preview":
+            return cls._eval_backlink_preview(ctx, cfg)
         if action == "backlink_action.approve":
             return cls._eval_backlink_approve(ctx, cfg)
         if action == "backlink_action.execute":
@@ -125,6 +129,12 @@ class GuardrailPolicyEngine:
                 allowed=False,
                 code="SUPPRESSED_TARGET",
                 reason=f"Target matched suppression entry '{match}'",
+            )
+        if ctx.domain_auth_state == SiteAuthState.BLOCKED.value:
+            return PolicyDecision(
+                allowed=False,
+                code="DOMAIN_BLOCKED",
+                reason=f"Domain '{ctx.target_domain}' is blocked/discarded by operator policy",
             )
         return PolicyDecision(allowed=True, code="OK", reason="Target clear of suppression list")
 
@@ -490,13 +500,74 @@ class GuardrailPolicyEngine:
 
         return PolicyDecision(allowed=True, code="OK", reason="Backlink action content compliant")
 
+    @staticmethod
+    def _is_browser_driven_operation(ctx: PolicyContext) -> bool:
+        return bool(ctx.backlink_is_preview) or (
+            str(ctx.backlink_action_type or "") in BROWSER_DRIVEN_BACKLINK_ACTION_TYPES
+        )
+
+    @staticmethod
+    def _is_owner_actor(ctx: PolicyContext) -> bool:
+        return bool(
+            {"admin:*", "outreach:approve", "dashboard:write"} & set(ctx.actor_scopes)
+        )
+
+    @staticmethod
+    def _is_owner_approved(ctx: PolicyContext) -> bool:
+        approver = (ctx.backlink_approved_by or "").strip().lower()
+        if not approver:
+            return False
+        return not approver.startswith(("worker:", "agent:", "tier", "system:auto"))
+
+    @classmethod
+    def _eval_site_auth_for_browser_auto(
+        cls, ctx: PolicyContext, cfg: RuntimeConfig
+    ) -> PolicyDecision:
+        if not cfg.funnel_auto_run_logged_in_only or not cls._is_browser_driven_operation(ctx):
+            return PolicyDecision(allowed=True, code="OK", reason="Site auth check not required")
+        state = str(ctx.domain_auth_state or SiteAuthState.UNCLASSIFIED.value)
+        if state == SiteAuthState.LOGGED_IN.value and ctx.domain_auto_run_supported:
+            return PolicyDecision(allowed=True, code="OK", reason="Site is logged_in and auto-run supported")
+        if (
+            state == SiteAuthState.PUBLIC_SUPPORTED.value
+            and ctx.domain_auto_run_supported
+            and cfg.funnel_allow_public_no_login_auto
+        ):
+            return PolicyDecision(allowed=True, code="OK", reason="Site is public_supported and auto-run enabled")
+        if state in {SiteAuthState.UNCLASSIFIED.value, SiteAuthState.LOGIN_REQUIRED.value}:
+            return PolicyDecision(
+                allowed=False,
+                code="SITE_LOGIN_CLASSIFICATION_REQUIRED",
+                reason=(
+                    f"Domain '{ctx.target_domain}' auth_state is '{state}'; classify as logged_in "
+                    f"(or public_supported) or approve manually in queue"
+                ),
+            )
+        return PolicyDecision(
+            allowed=False,
+            code="SITE_NOT_SUPPORTED_FOR_AUTO_RUN",
+            reason=(
+                f"Domain '{ctx.target_domain}' is not enabled for auto-run "
+                f"(auth_state='{state}', auto_run_supported={ctx.domain_auto_run_supported})"
+            ),
+        )
+
+    @classmethod
+    def _eval_backlink_preview(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        safety_decision = cls._eval_backlink_content_safety(ctx)
+        if not safety_decision.allowed:
+            return safety_decision
+
+        has_owner_scope = cls._is_owner_actor(ctx)
+        if ctx.backlink_is_auto_cycle or not has_owner_scope:
+            auth_decision = cls._eval_site_auth_for_browser_auto(ctx, cfg)
+            if not auth_decision.allowed:
+                return auth_decision
+        return PolicyDecision(allowed=True, code="OK", reason="Backlink browser preview allowed")
+
     @classmethod
     def _eval_backlink_approve(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
-        has_owner_scope = (
-            "admin:*" in ctx.actor_scopes
-            or "outreach:approve" in ctx.actor_scopes
-            or "dashboard:write" in ctx.actor_scopes
-        )
+        has_owner_scope = cls._is_owner_actor(ctx)
         tier2_auto_pr = (
             cfg.autonomy_tier in {AutonomyTier.TIER2, AutonomyTier.TIER3}
             and cfg.auto_execute_awesome_draft_prs
@@ -510,7 +581,7 @@ class GuardrailPolicyEngine:
             and ctx.backlink_funnel == BacklinkFunnel.SYNDICATION_RECLAIM.value
             and ctx.backlink_action_type == BacklinkActionType.API_SYNDICATE.value
         )
-        tier2_auto_safe_directory = (
+        tier2_auto_safe_directory_rule = (
             cfg.autonomy_tier in {AutonomyTier.TIER2, AutonomyTier.TIER3}
             and cfg.funnel_auto_approve_safe_directories
             and ctx.backlink_funnel
@@ -521,9 +592,17 @@ class GuardrailPolicyEngine:
             }
             and not ctx.backlink_requires_reciprocal
         )
+        site_auth_dec = (
+            cls._eval_site_auth_for_browser_auto(ctx, cfg)
+            if tier2_auto_safe_directory_rule and cls._is_browser_driven_operation(ctx)
+            else PolicyDecision(allowed=True, code="OK", reason="OK")
+        )
+        tier2_auto_safe_directory = tier2_auto_safe_directory_rule and site_auth_dec.allowed
         if not has_owner_scope and not (
             tier2_auto_pr or tier2_auto_syndicate or tier2_auto_safe_directory
         ):
+            if tier2_auto_safe_directory_rule and not site_auth_dec.allowed:
+                return site_auth_dec
             return PolicyDecision(
                 allowed=False,
                 code="OWNER_APPROVAL_REQUIRED",
@@ -557,6 +636,17 @@ class GuardrailPolicyEngine:
         safety_decision = cls._eval_backlink_content_safety(ctx)
         if not safety_decision.allowed:
             return safety_decision
+
+        is_browser = cls._is_browser_driven_operation(ctx)
+        if is_browser and cfg.funnel_auto_run_logged_in_only:
+            site_auth_dec = cls._eval_site_auth_for_browser_auto(ctx, cfg)
+            if not site_auth_dec.allowed:
+                allow_manual_override = (
+                    not ctx.backlink_is_auto_cycle
+                    and (cls._is_owner_actor(ctx) or cls._is_owner_approved(ctx))
+                )
+                if not allow_manual_override:
+                    return site_auth_dec
 
         if (
             cfg.browser_use_daily_limit > 0

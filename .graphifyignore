@@ -1,0 +1,5 @@
+# Third-party vendored browser libraries (1,190 files)
+vendor/
+
+# Large one-off response transcript at repo root
+frontmodelresponce.md

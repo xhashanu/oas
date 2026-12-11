@@ -55,6 +55,12 @@ class RuntimeConfig(BaseModel):
     funnel_auto_preview_enabled: bool = True
     funnel_auto_execute_approved: bool = True
     funnel_auto_approve_safe_directories: bool = False
+    funnel_auto_run_logged_in_only: bool = True
+    funnel_allow_public_no_login_auto: bool = True
+    shared_browser_max_bot_tabs: int = Field(default=3, ge=1, le=5)
+    shared_browser_max_human_tabs: int = Field(default=3, ge=1, le=10)
+    shared_browser_tab_idle_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    shared_browser_reuse_bot_tab: bool = True
     auto_execute_awesome_draft_prs: bool = False
     auto_execute_canonical_syndication_drafts: bool = False
 
@@ -148,6 +154,12 @@ class PolicyContext(BaseModel):
     backlink_gsc_indexed_days: int | None = None
     backlink_is_draft_pr: bool = False
     backlink_browser_used_today: int = 0
+    domain_auth_state: str = "unclassified"
+    domain_auto_run_supported: bool = False
+    has_active_browser_session: bool = False
+    backlink_is_preview: bool = False
+    backlink_is_auto_cycle: bool = False
+    backlink_approved_by: str | None = None
 
 
 class PolicyDecision(BaseModel):

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ColumnDef } from "@tanstack/react-table";
-import { Plus, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { Ban, Plus, RefreshCw, RotateCcw, Search, ShieldCheck } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
@@ -22,9 +23,15 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { api, ListDomainsResponse, TargetDomainItem } from "../api/client";
 import { DataTable } from "../components/DataTable";
 import { DataTableViewOptions } from "../components/DataTableViewOptions";
-import { Domain360Sheet } from "../components/Domain360Sheet";
-import { formatTime, LoadingState, StatusBadge } from "../components/ui";
+import {
+  formatAuthStateLabel,
+  formatTime,
+  LoadingState,
+  normalizeExternalHttpUrl,
+  StatusBadge,
+} from "../components/ui";
 import { useViewOptions } from "../hooks/useViewOptions";
+import { DomainWorkspaceView, type OpenDomainTab } from "./DomainWorkspaceView";
 
 const STATUS_OPTIONS = [
   { value: "all", label: "All Statuses" },
@@ -46,7 +53,25 @@ const SITE_TYPE_FILTER_OPTIONS = [
   { value: "website", label: "Website" },
 ];
 
+const AUTH_STATE_OPTIONS = [
+  { value: "all", label: "All Site Access" },
+  { value: "logged_in", label: "Logged-In" },
+  { value: "public_supported", label: "Public Supported" },
+  { value: "login_required", label: "Needs Login" },
+  { value: "unclassified", label: "Unclassified" },
+  { value: "blocked", label: "Blocked / Omitted" },
+];
+
+const OMIT_REASON_OPTIONS = [
+  { value: "ip_blocked", label: "IP Blocked (site blocks our IP / WAF)" },
+  { value: "discarded", label: "Discarded (funny / irrelevant / spam)" },
+  { value: "broken_site", label: "Broken Site (dead / invalid forms)" },
+];
+
 const DOMAIN_PRESETS = [
+  { id: "logged_in", label: "Logged-In & Auto-Ready" },
+  { id: "needs_login", label: "Needs Login / Queue" },
+  { id: "blocked", label: "Omitted / IP Blocked" },
   { id: "has_live_links", label: "Has Live Links" },
   { id: "needs_action", label: "Needs Action" },
   { id: "has_saved_profile", label: "Has Saved Profile" },
@@ -55,6 +80,7 @@ const DOMAIN_PRESETS = [
 
 const DOMAIN_COLUMNS_META = [
   { id: "domain", label: "Domain" },
+  { id: "auth_state", label: "Site Access" },
   { id: "site_type", label: "Type" },
   { id: "status", label: "Status" },
   { id: "links_live_count", label: "Live Links" },
@@ -62,34 +88,53 @@ const DOMAIN_COLUMNS_META = [
   { id: "best_contact", label: "Best Contact" },
   { id: "profiles", label: "Saved Profiles" },
   { id: "last_activity_at", label: "Last Activity" },
+  { id: "actions", label: "Actions" },
 ];
 
 export function DomainsView({
   onNotify,
   onNavigate,
-  initialDomainId,
-  onClearInitialDomainId,
+  activeDomainId,
+  focusProspectId,
+  openDomainTabs = [],
+  onOpenDomain,
+  onSelectDomainTab,
+  onCloseDomainTab,
+  onBackToDomains,
+  onSyncDomainTabMeta,
   onOpenSeoAudit,
   onOpenLiveBrowser,
   onOpenMailboxCompose,
 }: {
   onNotify: (msg: string, kind?: "info" | "error") => void;
   onNavigate: (tab: string) => void;
-  initialDomainId?: number | null;
-  onClearInitialDomainId?: () => void;
+  activeDomainId?: number | null;
+  focusProspectId?: number | null;
+  openDomainTabs?: OpenDomainTab[];
+  onOpenDomain: (item: OpenDomainTab) => void;
+  onSelectDomainTab: (domainId: number) => void;
+  onCloseDomainTab: (domainId: number) => void;
+  onBackToDomains: () => void;
+  onSyncDomainTabMeta?: (tab: OpenDomainTab) => void;
   onOpenSeoAudit?: (url: string) => void;
-  onOpenLiveBrowser: (url: string, actionId?: number) => void;
+  onOpenLiveBrowser: (url?: string, actionId?: number) => void;
   onOpenMailboxCompose?: (email: string) => void;
 }) {
   const [data, setData] = useState<ListDomainsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState("all");
   const [siteTypeFilter, setSiteTypeFilter] = useState("all");
+  const [authStateFilter, setAuthStateFilter] = useState("all");
+  const [showBlocked, setShowBlocked] = useState(false);
   const [search, setSearch] = useState("");
-  const [selectedDomainId, setSelectedDomainId] = useState<number | null>(
-    initialDomainId ?? null
-  );
   const [batchVerifying, setBatchVerifying] = useState(false);
+  const [restoringId, setRestoringId] = useState<number | null>(null);
+
+  // Omit domain confirmation dialog
+  const [omitTarget, setOmitTarget] = useState<TargetDomainItem | null>(null);
+  const [omitReason, setOmitReason] = useState("ip_blocked");
+  const [omitNotes, setOmitNotes] = useState("");
+  const [omitting, setOmitting] = useState(false);
 
   // Create Domain dialog
   const [showCreate, setShowCreate] = useState(false);
@@ -105,12 +150,12 @@ export function DomainsView({
     layout: "table",
   });
 
-  useEffect(() => {
-    if (initialDomainId) {
-      setSelectedDomainId(initialDomainId);
-      onClearInitialDomainId?.();
-    }
-  }, [initialDomainId, onClearInitialDomainId]);
+  const activePreset = viewOpts.options.activePreset;
+  const includeBlocked =
+    showBlocked ||
+    authStateFilter === "blocked" ||
+    statusFilter === "suppressed" ||
+    activePreset === "blocked";
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -118,10 +163,9 @@ export function DomainsView({
       const res = await api.listDomains({
         status: statusFilter !== "all" ? statusFilter : undefined,
         site_type: siteTypeFilter !== "all" ? siteTypeFilter : undefined,
-        preset:
-          viewOpts.options.activePreset && viewOpts.options.activePreset !== "all"
-            ? viewOpts.options.activePreset
-            : undefined,
+        auth_state: authStateFilter !== "all" ? authStateFilter : undefined,
+        include_blocked: includeBlocked,
+        preset: activePreset && activePreset !== "all" ? activePreset : undefined,
         search: search.trim() || undefined,
         limit: 100,
       });
@@ -131,7 +175,7 @@ export function DomainsView({
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, siteTypeFilter, viewOpts.options.activePreset, search, onNotify]);
+  }, [statusFilter, siteTypeFilter, authStateFilter, includeBlocked, activePreset, search, onNotify]);
 
   useEffect(() => {
     void load();
@@ -171,14 +215,55 @@ export function DomainsView({
       setNewDisplayName("");
       setNewNotes("");
       setShowCreate(false);
-      setSelectedDomainId(created.id);
       await load();
+      onOpenDomain({
+        id: created.id,
+        domain: created.domain,
+        auth_state: created.auth_state,
+      });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to create domain", "error");
     } finally {
       setCreating(false);
     }
   };
+
+  const handleOmitConfirm = async () => {
+    if (!omitTarget) return;
+    setOmitting(true);
+    try {
+      const res = await api.omitDomain(omitTarget.id, {
+        reason: omitReason,
+        notes: omitNotes.trim() || undefined,
+      });
+      onNotify(
+        `Omitted ${res.domain.domain} (${res.rejected_actions} actions, ${res.cancelled_drafts} drafts cancelled, ${res.closed_tabs.length} tab(s) closed)`
+      );
+      setOmitTarget(null);
+      setOmitNotes("");
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to omit domain", "error");
+    } finally {
+      setOmitting(false);
+    }
+  };
+
+  const handleRestoreDomain = useCallback(
+    async (item: TargetDomainItem) => {
+      setRestoringId(item.id);
+      try {
+        await api.restoreDomain(item.id);
+        onNotify(`Restored ${item.domain} to Unclassified (requires review)`);
+        await load();
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Failed to restore domain", "error");
+      } finally {
+        setRestoringId(null);
+      }
+    },
+    [load, onNotify]
+  );
 
   const columns = useMemo<ColumnDef<TargetDomainItem, unknown>[]>(
     () => [
@@ -188,6 +273,7 @@ export function DomainsView({
         header: "Target Website",
         cell: ({ row }) => {
           const item = row.original;
+          const externalUrl = normalizeExternalHttpUrl(`https://${item.domain}`);
           return (
             <VStack gap={0.5}>
               <HStack gap={1.5} align="center" wrap="wrap">
@@ -195,10 +281,41 @@ export function DomainsView({
                 {(item.needs_attention_count ?? 0) > 0 && (
                   <Badge variant="warning" label={`${item.needs_attention_count} attention`} />
                 )}
+                {externalUrl && (
+                  <Link href={externalUrl} isExternalLink target="_blank" rel="noopener noreferrer">
+                    Open ↗
+                  </Link>
+                )}
               </HStack>
               {item.display_name && item.display_name !== item.domain && (
                 <Text type="supporting" color="secondary">
                   {item.display_name}
+                </Text>
+              )}
+            </VStack>
+          );
+        },
+      },
+      {
+        id: "auth_state",
+        accessorKey: "auth_state",
+        header: "Site Access",
+        cell: ({ row }) => {
+          const item = row.original;
+          const authState = item.auth_state || "unclassified";
+          return (
+            <VStack gap={0.5}>
+              <HStack gap={1} align="center" wrap="wrap">
+                <StatusBadge status={authState} />
+                {item.auto_run_supported && <Badge variant="success" label="Auto" />}
+              </HStack>
+              {item.blocked_reason ? (
+                <Text type="supporting" color="secondary">
+                  {item.blocked_reason}
+                </Text>
+              ) : (
+                <Text type="supporting" color="secondary">
+                  {formatAuthStateLabel(authState)}
                 </Text>
               )}
             </VStack>
@@ -316,12 +433,85 @@ export function DomainsView({
           </Text>
         ),
       },
+      {
+        id: "actions",
+        header: "Actions",
+        cell: ({ row }) => {
+          const item = row.original;
+          const isBlocked = item.auth_state === "blocked" || item.status === "suppressed";
+          return (
+            <HStack gap={1.5} align="center">
+              <Button
+                variant="secondary"
+                size="sm"
+                label="Open"
+                onClick={() =>
+                  onOpenDomain({
+                    id: item.id,
+                    domain: item.domain,
+                    auth_state: item.auth_state,
+                  })
+                }
+              />
+              {isBlocked ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Icon icon={RotateCcw} size="xsm" />}
+                  label="Restore"
+                  isLoading={restoringId === item.id}
+                  onClick={() => void handleRestoreDomain(item)}
+                />
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<Icon icon={Ban} size="xsm" />}
+                  label="Omit"
+                  onClick={() => {
+                    setOmitTarget(item);
+                    setOmitReason("ip_blocked");
+                    setOmitNotes("");
+                  }}
+                />
+              )}
+            </HStack>
+          );
+        },
+      },
     ],
-    []
+    [onOpenDomain, restoringId, handleRestoreDomain]
   );
 
   const summary = data?.summary;
   const rows = data?.domains ?? [];
+  const loggedInCount =
+    (summary?.by_auth_state?.logged_in ?? 0) +
+    (summary?.by_auth_state?.public_supported ?? 0);
+  const needsLoginCount =
+    (summary?.by_auth_state?.login_required ?? 0) +
+    (summary?.by_auth_state?.unclassified ?? 0);
+  const blockedCount = summary?.by_auth_state?.blocked ?? 0;
+
+  if (activeDomainId != null) {
+    return (
+      <DomainWorkspaceView
+        domainId={activeDomainId}
+        focusProspectId={focusProspectId}
+        openTabs={openDomainTabs}
+        onSelectTabDomain={onSelectDomainTab}
+        onCloseTabDomain={onCloseDomainTab}
+        onBackToDirectory={onBackToDomains}
+        onDomainUpdated={() => void load()}
+        onDomainSyncTabMeta={(tabMeta) => onSyncDomainTabMeta?.(tabMeta)}
+        onNavigate={onNavigate}
+        onOpenSeoAudit={onOpenSeoAudit}
+        onOpenLiveBrowser={onOpenLiveBrowser}
+        onOpenMailboxCompose={onOpenMailboxCompose}
+        onNotify={onNotify}
+      />
+    );
+  }
 
   return (
     <>
@@ -370,39 +560,66 @@ export function DomainsView({
                   <Text type="display-2" weight="bold" hasTabularNumbers>
                     {summary?.total_domains ?? 0}
                   </Text>
+                  <Text type="supporting" color="secondary">
+                    Live links on {summary?.domains_with_live_links ?? 0} domains
+                  </Text>
                 </VStack>
               </Card>
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Domains With Live Links
+                    Logged-In & Auto-Ready
                   </Text>
                   <Text type="display-2" weight="bold" color="primary" hasTabularNumbers>
-                    {summary?.domains_with_live_links ?? 0}
+                    {loggedInCount}
                   </Text>
                 </VStack>
               </Card>
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Link Won / Active
+                    Needs Login / Queue
                   </Text>
                   <Text type="display-2" weight="bold" hasTabularNumbers>
-                    {(summary?.by_status?.won ?? 0) + (summary?.by_status?.active ?? 0)}
+                    {needsLoginCount}
                   </Text>
                 </VStack>
               </Card>
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Email Verifier Rules
+                    Omitted / IP Blocked
                   </Text>
-                  <Link onClick={() => onNavigate("settings?tile=deliverability")}>
-                    Configure in Settings →
-                  </Link>
+                  <HStack justify="between" align="center">
+                    <Text type="display-2" weight="bold" hasTabularNumbers>
+                      {blockedCount}
+                    </Text>
+                    <Link onClick={() => onNavigate("settings?tile=deliverability")}>
+                      Rules →
+                    </Link>
+                  </HStack>
                 </VStack>
               </Card>
             </Grid>
+
+            {openDomainTabs.length > 0 && (
+              <Card padding={3} elevation="low">
+                <HStack gap={2} align="center" wrap="wrap">
+                  <Text type="supporting" color="secondary" weight="semibold">
+                    Open Workspace Tabs:
+                  </Text>
+                  {openDomainTabs.map((t) => (
+                    <Button
+                      key={t.id}
+                      variant="secondary"
+                      size="sm"
+                      label={t.domain}
+                      onClick={() => onSelectDomainTab(t.id)}
+                    />
+                  ))}
+                </HStack>
+              </Card>
+            )}
 
             {/* Filter & View Bar */}
             <Card padding={4} elevation="low">
@@ -418,6 +635,13 @@ export function DomainsView({
                     hasClear
                   />
                   <Selector
+                    label="Site Access"
+                    size="sm"
+                    options={AUTH_STATE_OPTIONS}
+                    value={authStateFilter}
+                    onChange={(v) => setAuthStateFilter(v || "all")}
+                  />
+                  <Selector
                     label="Status"
                     size="sm"
                     options={STATUS_OPTIONS}
@@ -430,6 +654,12 @@ export function DomainsView({
                     options={SITE_TYPE_FILTER_OPTIONS}
                     value={siteTypeFilter}
                     onChange={(v) => setSiteTypeFilter(v || "all")}
+                  />
+                  <CheckboxInput
+                    label="Include Omitted / Blocked"
+                    size="sm"
+                    value={showBlocked}
+                    onChange={setShowBlocked}
                   />
                   <Button
                     variant="secondary"
@@ -480,7 +710,13 @@ export function DomainsView({
                 columnVisibility={viewOpts.options.columnVisibility}
                 onColumnVisibilityChange={viewOpts.setColumnVisibility}
                 emptyMessage="No matching domains found."
-                onRowClick={(item) => setSelectedDomainId(item.id)}
+                onRowClick={(item) =>
+                  onOpenDomain({
+                    id: item.id,
+                    domain: item.domain,
+                    auth_state: item.auth_state,
+                  })
+                }
               />
             )}
           </VStack>
@@ -561,17 +797,70 @@ export function DomainsView({
         />
       </Dialog>
 
-      {/* Domain 360 Hub Sheet */}
-      <Domain360Sheet
-        domainId={selectedDomainId}
-        onClose={() => setSelectedDomainId(null)}
-        onUpdated={() => void load()}
-        onNavigate={onNavigate}
-        onOpenSeoAudit={onOpenSeoAudit}
-        onOpenLiveBrowser={onOpenLiveBrowser}
-        onOpenMailboxCompose={onOpenMailboxCompose}
-        onNotify={onNotify}
-      />
+      {/* Omit & Discard Domain Dialog */}
+      <Dialog
+        isOpen={Boolean(omitTarget)}
+        onOpenChange={(open) => {
+          if (!open) setOmitTarget(null);
+        }}
+      >
+        <Layout
+          height="auto"
+          padding={0}
+          header={
+            <DialogHeader
+              title={`Omit & Discard ${omitTarget?.domain ?? ""}`}
+              onOpenChange={(open) => {
+                if (!open) setOmitTarget(null);
+              }}
+              hasDivider
+            />
+          }
+          content={
+            <LayoutContent padding={4}>
+              <VStack gap={3}>
+                <Text type="body">
+                  Suppressed sites are excluded from discovery, outreach, browser previews, and
+                  bot auto-runs. Pending drafts, actions, queued jobs, and open browser tabs
+                  for this domain will be cancelled and closed immediately.
+                </Text>
+                <Selector
+                  label="Reason"
+                  options={OMIT_REASON_OPTIONS}
+                  value={omitReason}
+                  onChange={(v) => setOmitReason(v || "ip_blocked")}
+                />
+                <TextArea
+                  label="Notes (optional)"
+                  value={omitNotes}
+                  onChange={setOmitNotes}
+                  placeholder="e.g. Cloudflare WAF 403 from server IP, or broken/spammy directory"
+                  rows={2}
+                />
+              </VStack>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack justify="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  label="Cancel"
+                  onClick={() => setOmitTarget(null)}
+                />
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  isLoading={omitting}
+                  label="Omit & Discard Site"
+                  onClick={() => void handleOmitConfirm()}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
     </>
   );
 }

@@ -82,6 +82,15 @@ class BacklinkActionType(StrEnum):
     HUMAN_CHECKLIST = "human_checklist"
 
 
+BROWSER_DRIVEN_BACKLINK_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        BacklinkActionType.BROWSER_FORM.value,
+        BacklinkActionType.DIRECTORY_SUBMIT.value,
+        BacklinkActionType.PROFILE_CREATE.value,
+    }
+)
+
+
 class BacklinkActionStatus(StrEnum):
     DISCOVERED = "discovered"
     PENDING_APPROVAL = "pending_approval"
@@ -158,6 +167,9 @@ class SuppressionReason(StrEnum):
     INVALID_VERIFICATION = "invalid_verification"
     POLICY = "policy"
     MANUAL = "manual"
+    IP_BLOCKED = "ip_blocked"
+    DISCARDED = "discarded"
+    BROKEN_SITE = "broken_site"
     COMPLAINT = "complaint"
 
 
@@ -259,6 +271,14 @@ class TargetDomainStatus(StrEnum):
     ENGAGED = "engaged"
     WON = "won"
     SUPPRESSED = "suppressed"
+
+
+class SiteAuthState(StrEnum):
+    UNCLASSIFIED = "unclassified"
+    LOGGED_IN = "logged_in"
+    PUBLIC_SUPPORTED = "public_supported"
+    LOGIN_REQUIRED = "login_required"
+    BLOCKED = "blocked"
 
 
 class CredentialAuthMethod(StrEnum):

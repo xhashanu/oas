@@ -20,6 +20,7 @@ from oas.domain.enums import (
     BacklinkActionStatus,
     CredentialAuthMethod,
     CredentialVerificationStatus,
+    SiteAuthState,
     TargetDomainSiteType,
 )
 from oas.domain.errors import (
@@ -27,6 +28,7 @@ from oas.domain.errors import (
     ConflictError,
     NotFoundError,
     ProxyUnreachableError,
+    TabBudgetExhaustedError,
     ValidationError,
 )
 from oas.domain.urls import canonical_domain
@@ -83,6 +85,7 @@ class SharedBrowserService:
         self._vault = vault
         self._cancel_events: dict[int, asyncio.Event] = {}
         self._lease_listeners: set[Callable[[dict[str, Any]], Any]] = set()
+        self._tab_bindings_lock = asyncio.Lock()
 
     @property
     def manager(self) -> SharedBrowserManager:
@@ -389,8 +392,7 @@ class SharedBrowserService:
         return {**res, "tested_at": tested_at, "mode": "upstream" if probe_cfg.enabled else "direct"}
 
     @staticmethod
-    async def _load_tab_bindings_in_uow(uow: Any) -> dict[str, dict[str, Any]]:
-        raw = await uow.config.get_json(_TAB_BINDINGS_KEY, default={})
+    def _sanitize_tab_bindings(raw: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(raw, dict):
             return {}
         out: dict[str, dict[str, Any]] = {}
@@ -399,14 +401,57 @@ class SharedBrowserService:
                 out[tid] = dict(item)
         return out
 
-    @staticmethod
+    @classmethod
+    async def _load_tab_bindings_in_uow(cls, uow: Any) -> dict[str, dict[str, Any]]:
+        raw = await uow.config.get_json(_TAB_BINDINGS_KEY, default={})
+        return cls._sanitize_tab_bindings(raw)
+
+    @classmethod
     async def _save_tab_bindings_in_uow(
+        cls,
         uow: Any,
         bindings: dict[str, dict[str, Any]],
         *,
         actor_id: str = "system:shared_browser",
-    ) -> None:
-        await uow.config.set_json(_TAB_BINDINGS_KEY, bindings, actor_id=actor_id)
+    ) -> dict[str, dict[str, Any]]:
+        clean = cls._sanitize_tab_bindings(bindings)
+        await uow.config.mutate_json_atomic(
+            _TAB_BINDINGS_KEY,
+            lambda _cur: dict(clean),
+            default={},
+            actor_id=actor_id,
+        )
+        return clean
+
+    async def _mutate_tab_bindings_in_uow(
+        self,
+        uow: Any,
+        mutator: Callable[[dict[str, dict[str, Any]]], None],
+        *,
+        actor_id: str = "system:shared_browser",
+    ) -> dict[str, dict[str, Any]]:
+        def _wrapped(cur: Any) -> dict[str, dict[str, Any]]:
+            clean = self._sanitize_tab_bindings(cur)
+            mutator(clean)
+            return self._sanitize_tab_bindings(clean)
+
+        result = await uow.config.mutate_json_atomic(
+            _TAB_BINDINGS_KEY,
+            _wrapped,
+            default={},
+            actor_id=actor_id,
+        )
+        return self._sanitize_tab_bindings(result)
+
+    async def _mutate_tab_bindings(
+        self,
+        mutator: Callable[[dict[str, dict[str, Any]]], None],
+        *,
+        actor_id: str = "system:shared_browser",
+    ) -> dict[str, dict[str, Any]]:
+        async with self._tab_bindings_lock:
+            async with self._uow_factory() as uow:
+                return await self._mutate_tab_bindings_in_uow(uow, mutator, actor_id=actor_id)
 
     @staticmethod
     def _upsert_tab_binding_dict(
@@ -489,6 +534,21 @@ class SharedBrowserService:
             if entry.get("action_id") is not None and int(entry["action_id"]) != int(action_id)
         }
 
+    async def get_human_bound_tab_ids(self) -> set[str]:
+        """Return tab IDs currently assigned to human handoff / awaiting_human / failed resume."""
+        async with self._uow_factory() as uow:
+            bindings = await self._load_tab_bindings_in_uow(uow)
+            lease = await uow.shared_browser.get_state(auto_reclaim=False)
+        human_states = {"awaiting_human", "enqueued", "verified"}
+        ids = {
+            tid
+            for tid, entry in bindings.items()
+            if str(entry.get("queue_state") or "") in human_states
+        }
+        if lease.get("lease_state") == "human_control" and lease.get("active_tab_id"):
+            ids.add(str(lease["active_tab_id"]))
+        return ids
+
     async def bind_action_tab(
         self,
         *,
@@ -498,18 +558,20 @@ class SharedBrowserService:
         launch_url: str | None = None,
         actor_id: str = "worker:backlinks",
     ) -> dict[str, Any]:
-        """Persist the single persistent tab binding for an action."""
-        async with self._uow_factory() as uow:
-            bindings = await self._load_tab_bindings_in_uow(uow)
-            entry = self._upsert_tab_binding_dict(
+        """Atomically persist the single persistent tab binding for an action."""
+        holder: dict[str, dict[str, Any]] = {}
+
+        def _apply(bindings: dict[str, dict[str, Any]]) -> None:
+            holder["entry"] = self._upsert_tab_binding_dict(
                 bindings,
                 tab_id=tab_id,
                 action=action,
                 queue_state=queue_state,
                 launch_url=launch_url,
             )
-            await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
-        return entry
+
+        await self._mutate_tab_bindings(_apply, actor_id=actor_id)
+        return holder["entry"]
 
     async def prepare_bot_tab_for_action(
         self,
@@ -518,15 +580,16 @@ class SharedBrowserService:
         preferred_tab_id: str | None = None,
         actor_id: str = "worker:backlinks",
     ) -> dict[str, Any]:
-        """Prepare or reuse the persistent tab for action, excluding other actions' bound tabs."""
+        """Prepare or reuse a persistent tab for action within the configured 3-bot tab budget."""
         action_id = int(action["id"])
         async with self._uow_factory() as uow:
             bindings = await self._load_tab_bindings_in_uow(uow)
+            lease = await uow.shared_browser.get_state(auto_reclaim=False)
 
         eff_preferred = preferred_tab_id
+        tabs = await self._manager.list_tabs()
+        live_ids = {str(t["id"]) for t in tabs if t.get("id")}
         if eff_preferred is None:
-            tabs = await self._manager.list_tabs()
-            live_ids = {str(t["id"]) for t in tabs if t.get("id")}
             for tid, entry in bindings.items():
                 if int(entry.get("action_id") or 0) == action_id and tid in live_ids:
                     eff_preferred = tid
@@ -537,6 +600,26 @@ class SharedBrowserService:
             for tid, entry in bindings.items()
             if entry.get("action_id") is not None and int(entry["action_id"]) != action_id
         }
+        human_states = {"awaiting_human", "enqueued", "verified"}
+        human_ids = {
+            tid
+            for tid, entry in bindings.items()
+            if str(entry.get("queue_state") or "") in human_states and tid != eff_preferred
+        }
+        if lease.get("lease_state") == "human_control" and lease.get("active_tab_id"):
+            if str(lease["active_tab_id"]) != eff_preferred:
+                human_ids.add(str(lease["active_tab_id"]))
+        active_bot_ids = {
+            tid
+            for tid, entry in bindings.items()
+            if str(entry.get("queue_state") or "") == "bot_running"
+            and entry.get("action_id") is not None
+            and int(entry["action_id"]) != action_id
+        }
+        if lease.get("lease_state") == "bot_control" and lease.get("active_tab_id"):
+            if str(lease["active_tab_id"]) != eff_preferred:
+                active_bot_ids.add(str(lease["active_tab_id"]))
+
         sig = inspect.signature(self._manager.prepare_bot_tab)
         kwargs: dict[str, Any] = {
             "target_url": str(action["target_url"]),
@@ -545,6 +628,14 @@ class SharedBrowserService:
         }
         if "excluded_tab_ids" in sig.parameters:
             kwargs["excluded_tab_ids"] = excluded
+        if "max_bot_tabs" in sig.parameters:
+            kwargs["max_bot_tabs"] = int(self._settings.shared_browser_max_bot_tabs)
+        if "human_tab_ids" in sig.parameters:
+            kwargs["human_tab_ids"] = human_ids
+        if "active_bot_tab_ids" in sig.parameters:
+            kwargs["active_bot_tab_ids"] = active_bot_ids
+        if "reuse_bot_tab" in sig.parameters:
+            kwargs["reuse_bot_tab"] = bool(self._settings.shared_browser_reuse_bot_tab)
 
         bot_tab = await self._manager.prepare_bot_tab(**kwargs)
         bot_tab_id = str(bot_tab.get("id") or bot_tab.get("tab_id") or "").strip()
@@ -559,31 +650,198 @@ class SharedBrowserService:
             return {"id": bot_tab_id, "tab_id": bot_tab_id, **bot_tab}
         return bot_tab
 
+    async def _release_unlinked_tab(self, tid: str, *, close_if_surplus: bool = False) -> None:
+        """Close duplicate/surplus unlinked tabs or recycle single last tab to about:blank."""
+        if not self._settings.shared_browser_enabled:
+            return
+        tabs = await self._manager.list_tabs()
+        if not any(str(t.get("id") or "") == tid for t in tabs):
+            return
+        other_blank_exists = any(
+            str(t.get("id") or "") != tid and str(t.get("url") or "") in _BLANK_TAB_URLS
+            for t in tabs
+        )
+        if len(tabs) > 1 and (close_if_surplus or other_blank_exists):
+            with contextlib.suppress(Exception):
+                await self._manager.close_tab(tid)
+                return
+        with contextlib.suppress(Exception):
+            await self._manager.recycle_tab_to_blank(tid)
+
+    async def release_bot_tab(
+        self,
+        tab_id: str,
+        *,
+        close_if_surplus: bool = True,
+        actor_id: str = "system:shared_browser",
+    ) -> None:
+        """Release a non-action bot tab (e.g. Hermes standalone session) safely without killing Chromium."""
+        _ = actor_id
+        async with self._uow_factory() as uow:
+            bindings = await self._load_tab_bindings_in_uow(uow)
+            lease = await uow.shared_browser.get_state(auto_reclaim=False)
+        if tab_id in bindings:
+            return
+        if lease.get("lease_state") == "human_control" and lease.get("active_tab_id") == tab_id:
+            return
+        await self._release_unlinked_tab(tab_id, close_if_surplus=close_if_surplus)
+
     async def clear_tab_binding(
         self,
         *,
         tab_id: str | None = None,
         action_id: int | None = None,
         new_queue_state: str | None = None,
+        close_if_surplus: bool = False,
         actor_id: str = "worker:backlinks",
     ) -> None:
-        """Remove or update a tab<->action binding after execution completes or pauses."""
-        async with self._uow_factory() as uow:
-            bindings = await self._load_tab_bindings_in_uow(uow)
-            changed = False
+        """Atomically update or remove a tab<->action binding and recycle/close disposable tabs."""
+        removed_tids: list[str] = []
+
+        def _mutate(bindings: dict[str, dict[str, Any]]) -> None:
             for tid in list(bindings.keys()):
                 entry = bindings[tid]
                 matches_tab = bool(tab_id and tid == tab_id)
-                matches_action = bool(action_id is not None and int(entry.get("action_id") or 0) == int(action_id))
+                matches_action = bool(
+                    action_id is not None and int(entry.get("action_id") or 0) == int(action_id)
+                )
                 if not (matches_tab or matches_action):
                     continue
                 if new_queue_state is not None:
                     entry["queue_state"] = new_queue_state
                 else:
                     bindings.pop(tid, None)
-                changed = True
-            if changed:
-                await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
+                    removed_tids.append(tid)
+
+        await self._mutate_tab_bindings(_mutate, actor_id=actor_id)
+        if new_queue_state is None:
+            for removed_tid in removed_tids:
+                await self._release_unlinked_tab(removed_tid, close_if_surplus=close_if_surplus)
+
+    async def request_cancel_if_running(
+        self,
+        *,
+        action_ids: set[int] | None = None,
+        domain: str | None = None,
+    ) -> int:
+        """Signal cooperative cancellation if bot_control lease matches omitted domain or action IDs."""
+        clean_dom = canonical_domain(domain or "")
+        aids = {int(x) for x in (action_ids or set())}
+        async with self._uow_factory() as uow:
+            lease = await uow.shared_browser.get_state(auto_reclaim=False)
+        if lease.get("lease_state") != "bot_control":
+            return 0
+        lease_aid = lease.get("action_id")
+        lease_dom = canonical_domain(str(lease.get("current_url") or ""))
+        matches_aid = lease_aid is not None and int(lease_aid) in aids
+        matches_dom = bool(clean_dom and lease_dom == clean_dom)
+        if not (matches_aid or matches_dom):
+            return 0
+        if lease_aid is not None and int(lease_aid) in self._cancel_events:
+            self._cancel_events[int(lease_aid)].set()
+        async with self._uow_factory() as uow:
+            await uow.shared_browser.request_cancel(
+                action_id=int(lease_aid) if lease_aid is not None else None
+            )
+        return 1
+
+    async def close_tabs_for_domain(
+        self,
+        domain: str,
+        *,
+        actor_id: str = "dashboard:owner",
+    ) -> list[str]:
+        """Unbind and close/recycle all open Chromium tabs associated with an omitted domain."""
+        clean_dom = canonical_domain(domain)
+        if not clean_dom:
+            return []
+        unbound_tids: list[str] = []
+
+        def _drop_domain(bindings: dict[str, dict[str, Any]]) -> None:
+            for tid, entry in list(bindings.items()):
+                entry_dom = canonical_domain(str(entry.get("target_domain") or entry.get("target_url") or ""))
+                if entry_dom == clean_dom:
+                    bindings.pop(tid, None)
+                    unbound_tids.append(tid)
+
+        await self._mutate_tab_bindings(_drop_domain, actor_id=actor_id)
+        closed_ids: list[str] = []
+        if self._settings.shared_browser_enabled:
+            for tid in unbound_tids:
+                with contextlib.suppress(Exception):
+                    await self._manager.close_tab(tid)
+                    closed_ids.append(tid)
+            with contextlib.suppress(Exception):
+                extra_closed = await self._manager.close_tabs_matching_domain(clean_dom)
+                for tid in extra_closed:
+                    if tid not in closed_ids:
+                        closed_ids.append(tid)
+        return closed_ids
+
+    async def reconcile_tabs(self, *, actor_id: str = "system:reaper") -> dict[str, Any]:
+        """Prune stale/terminal tab bindings and excess blank/idle tabs while protecting active human sessions."""
+        if not self._settings.shared_browser_enabled:
+            return {"closed_ids": [], "recycled_ids": [], "remaining_count": 0}
+        version_info = await self._manager.probe_cdp_version()
+        if version_info is None:
+            return {"closed_ids": [], "recycled_ids": [], "remaining_count": 0}
+        tabs = await self._manager.list_tabs()
+        live_ids = {str(t["id"]) for t in tabs if t.get("id")}
+
+        async with self._uow_factory() as uow:
+            lease = await uow.shared_browser.get_state(auto_reclaim=True)
+            bindings_snapshot = await self._load_tab_bindings_in_uow(uow)
+            terminal_action_ids: set[int] = set()
+            for entry in bindings_snapshot.values():
+                aid = entry.get("action_id")
+                if aid is None:
+                    continue
+                act = await uow.backlinks.get_by_id(int(aid))
+                if act is None or str(act.get("status") or "") in _TERMINAL_ACTION_STATUSES:
+                    terminal_action_ids.add(int(aid))
+
+        def _prune_bindings(cur: dict[str, dict[str, Any]]) -> None:
+            for tid in list(cur.keys()):
+                if live_ids and tid not in live_ids:
+                    cur.pop(tid, None)
+                    continue
+                aid = cur[tid].get("action_id")
+                if aid is not None and int(aid) in terminal_action_ids:
+                    cur.pop(tid, None)
+
+        bindings_after = await self._mutate_tab_bindings(_prune_bindings, actor_id=actor_id)
+        human_states = {"awaiting_human", "enqueued", "verified"}
+        human_tab_ids = {
+            tid
+            for tid, entry in bindings_after.items()
+            if str(entry.get("queue_state") or "") in human_states
+        }
+        active_bot_tab_ids = {
+            tid
+            for tid, entry in bindings_after.items()
+            if str(entry.get("queue_state") or "") == "bot_running"
+        }
+        protected_tab_ids: set[str] = set()
+        if lease.get("active_tab_id"):
+            protected_tab_ids.add(str(lease["active_tab_id"]))
+        human_active = lease.get("lease_state") == "human_control"
+        if human_active:
+            protected_tab_ids |= human_tab_ids
+            # Preserve any extra manually opened OAuth/login popups while human_control is active
+            for t in tabs:
+                tid = str(t.get("id") or "")
+                if tid and tid not in active_bot_tab_ids:
+                    protected_tab_ids.add(tid)
+
+        reconciled = await self._manager.reconcile_page_tabs(
+            protected_tab_ids=protected_tab_ids | active_bot_tab_ids,
+            human_tab_ids=human_tab_ids,
+            active_bot_tab_ids=active_bot_tab_ids,
+            max_bot_tabs=int(self._settings.shared_browser_max_bot_tabs),
+            max_human_tabs=int(self._settings.shared_browser_max_human_tabs),
+            human_control_active=human_active,
+        )
+        return {**reconciled, "human_control_active": human_active}
 
     async def get_status(self, *, _version_info: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return browser health, lease state, countdown, tabs, bindings, logged-in domains, and proxy summary."""
@@ -603,28 +861,41 @@ class SharedBrowserService:
         async with self._uow_factory() as uow:
             lease = await uow.shared_browser.get_state(auto_reclaim=True)
             session_map = await uow.backlink_sessions.list_summaries()
-            bindings = await self._load_tab_bindings_in_uow(uow)
-            bindings_changed = False
+            bindings_raw = await self._load_tab_bindings_in_uow(uow)
+            stale_tids: set[str] = set()
+            action_updates: dict[str, tuple[str | None, str | None]] = {}
             if version_info is not None and live_tab_ids:
-                for tid in list(bindings.keys()):
+                for tid in list(bindings_raw.keys()):
                     if tid not in live_tab_ids:
-                        bindings.pop(tid, None)
-                        bindings_changed = True
-            for tid, entry in list(bindings.items()):
+                        stale_tids.add(tid)
+            for tid, entry in list(bindings_raw.items()):
+                if tid in stale_tids:
+                    continue
                 aid = entry.get("action_id")
                 if aid is None:
                     continue
                 act = await uow.backlinks.get_by_id(int(aid))
                 if act is None or str(act.get("status") or "") in _TERMINAL_ACTION_STATUSES:
-                    bindings.pop(tid, None)
-                    bindings_changed = True
+                    stale_tids.add(tid)
                     continue
                 if entry.get("status") != act.get("status") or entry.get("needs_human_reason") != act.get("needs_human_reason"):
-                    entry["status"] = act.get("status")
-                    entry["needs_human_reason"] = act.get("needs_human_reason")
-                    bindings_changed = True
-            if bindings_changed:
-                await self._save_tab_bindings_in_uow(uow, bindings)
+                    action_updates[tid] = (
+                        str(act.get("status") or "") or None,
+                        str(act.get("needs_human_reason") or "") or None,
+                    )
+
+        if stale_tids or action_updates:
+            def _sync_status_bindings(cur: dict[str, dict[str, Any]]) -> None:
+                for stid in stale_tids:
+                    cur.pop(stid, None)
+                for utid, (st_val, nh_reason) in action_updates.items():
+                    if utid in cur:
+                        cur[utid]["status"] = st_val
+                        cur[utid]["needs_human_reason"] = nh_reason
+
+            bindings = await self._mutate_tab_bindings(_sync_status_bindings, actor_id="system:shared_browser")
+        else:
+            bindings = bindings_raw
 
         now = utcnow().replace(tzinfo=None)
         exp = lease.get("expires_at")
@@ -649,6 +920,30 @@ class SharedBrowserService:
             if summary.get("logged_in_confirmed") or summary.get("has_storage_state")
         ]
 
+        human_states = {"awaiting_human", "enqueued", "verified"}
+        human_bound_ids = {
+            tid for tid, entry in bindings.items() if str(entry.get("queue_state") or "") in human_states
+        }
+        if lease.get("lease_state") == "human_control" and active_tab and active_tab.get("id"):
+            if str(bindings.get(str(active_tab["id"]), {}).get("queue_state") or "") != "bot_running":
+                human_bound_ids.add(str(active_tab["id"]))
+        active_bot_ids = {
+            tid for tid, entry in bindings.items() if str(entry.get("queue_state") or "") == "bot_running"
+        }
+        bot_tabs_open = sum(
+            1
+            for t in tabs
+            if t.get("id")
+            and str(t["id"]) not in human_bound_ids
+            and not (
+                len(tabs) == 1
+                and str(t.get("url") or "") in _BLANK_TAB_URLS
+                and str(t["id"]) not in active_bot_ids
+            )
+            and (str(t.get("url") or "") not in _BLANK_TAB_URLS or str(t["id"]) in active_bot_ids)
+        )
+        human_tabs_open = sum(1 for t in tabs if t.get("id") and str(t["id"]) in human_bound_ids)
+
         return {
             "enabled": self._settings.shared_browser_enabled,
             "mode": self._settings.shared_browser_mode,
@@ -661,6 +956,13 @@ class SharedBrowserService:
             "tabs": [{k: v for k, v in t.items() if k != "ws_url"} for t in tabs],
             "active_tab": {k: v for k, v in active_tab.items() if k != "ws_url"} if active_tab else None,
             "tab_bindings": bindings,
+            "tab_budget": {
+                "bot_tabs_open": bot_tabs_open,
+                "human_tabs_open": human_tabs_open,
+                "max_bot_tabs": int(self._settings.shared_browser_max_bot_tabs),
+                "max_human_tabs": int(self._settings.shared_browser_max_human_tabs),
+                "total_tabs_open": len(tabs),
+            },
             "logged_in_domains": logged_in_domains,
             "proxy": proxy_summary,
         }
@@ -810,6 +1112,18 @@ class SharedBrowserService:
                 if blank_tab is not None:
                     res_tab_id = str(blank_tab["id"])
                 else:
+                    max_human = max(1, int(self._settings.shared_browser_max_human_tabs))
+                    bot_ids = {
+                        tid
+                        for tid, entry in bindings.items()
+                        if str(entry.get("queue_state") or "") == "bot_running"
+                    }
+                    human_open = [t for t in tabs if t.get("id") and str(t["id"]) not in bot_ids]
+                    if len(human_open) >= max_human:
+                        raise TabBudgetExhaustedError(
+                            f"Human browser tab limit ({max_human}) reached; close a tab or select an existing tab.",
+                            next_eligible_at=utcnow() + timedelta(seconds=15),
+                        )
                     opened = await self._manager.open_tab("about:blank")
                     res_tab_id = str(opened["id"])
                 await self._manager.activate_tab(res_tab_id)
@@ -830,8 +1144,8 @@ class SharedBrowserService:
                     current_url=res_url,
                     active_tab_id=res_tab_id,
                 ) or lease
-                if action_row is not None and res_tab_id:
-                    fresh_bindings = await self._load_tab_bindings_in_uow(uow)
+            if action_row is not None and res_tab_id:
+                def _attach_human_binding(fresh_bindings: dict[str, dict[str, Any]]) -> None:
                     self._upsert_tab_binding_dict(
                         fresh_bindings,
                         tab_id=res_tab_id,
@@ -839,7 +1153,8 @@ class SharedBrowserService:
                         queue_state="awaiting_human",
                         launch_url=res_url,
                     )
-                    await self._save_tab_bindings_in_uow(uow, fresh_bindings, actor_id=actor_id)
+
+                await self._mutate_tab_bindings(_attach_human_binding, actor_id=actor_id)
 
         async with self._uow_factory() as uow:
             await uow.audit.record(
@@ -896,10 +1211,20 @@ class SharedBrowserService:
                         target_domain=active_domain,
                         workspace_account_id=None,
                         storage_state_enc=state_enc,
+                        logged_in_confirmed=True,
                         profile_synced_at=now,
                         expires_at=now + timedelta(hours=self._settings.browser_use_session_ttl_hours),
                         last_used_at=now,
                     )
+                    td_rel = await ensure_target_domain_in_uow(uow, active_domain, activity_at=now)
+                    if td_rel is not None and td_rel.get("status") != "suppressed":
+                        await uow.target_domains.update_fields(
+                            int(td_rel["id"]),
+                            auth_state=SiteAuthState.LOGGED_IN.value,
+                            auto_run_supported=True,
+                            blocked_reason=None,
+                            auth_checked_at=now,
+                        )
 
         enqueued_job: dict[str, Any] | None = None
         async with self._uow_factory() as uow:
@@ -939,16 +1264,6 @@ class SharedBrowserService:
                     priority=30,
                     idempotency_key=f"browser_handoff:{handoff_action_id}:{utcnow().strftime('%Y%m%d%H%M%S')}",
                 )
-                bindings = await self._load_tab_bindings_in_uow(uow)
-                if active_tab and active_tab.get("id"):
-                    self._upsert_tab_binding_dict(
-                        bindings,
-                        tab_id=str(active_tab["id"]),
-                        action={**action, "status": BacklinkActionStatus.APPROVED.value, "needs_human_reason": None},
-                        queue_state="enqueued",
-                        launch_url=str(active_url) if active_url else None,
-                    )
-                    await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
             await uow.jobs.wake_deferred_jobs("backlink_execute_action")
             await uow.audit.record(
                 correlation_id=correlation_id,
@@ -960,6 +1275,25 @@ class SharedBrowserService:
                 after={"handoff_action_id": handoff_action_id},
             )
             await uow.outbox.emit("ws.broadcast", {"type": "browser.lease_updated", "payload": released})
+
+        if handoff_action_id is not None and action is not None and active_tab and active_tab.get("id"):
+            handoff_tid = str(active_tab["id"])
+            handoff_action = {
+                **action,
+                "status": BacklinkActionStatus.APPROVED.value,
+                "needs_human_reason": None,
+            }
+
+            def _upsert_handoff_rel(cur: dict[str, dict[str, Any]]) -> None:
+                self._upsert_tab_binding_dict(
+                    cur,
+                    tab_id=handoff_tid,
+                    action=handoff_action,
+                    queue_state="enqueued",
+                    launch_url=str(active_url) if active_url else None,
+                )
+
+            await self._mutate_tab_bindings(_upsert_handoff_rel, actor_id=actor_id)
 
         await self._notify_lease_changed(released)
         status = await self.get_status()
@@ -981,7 +1315,8 @@ class SharedBrowserService:
         allowed_statuses = [str(s).strip() for s in statuses if str(s).strip()] or [
             BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
         ]
-        bound_limit = max(1, min(25, int(limit)))
+        max_human_tabs = max(1, int(self._settings.shared_browser_max_human_tabs))
+        bound_limit = max(1, min(max_human_tabs, int(limit)))
 
         candidates: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
@@ -1028,16 +1363,27 @@ class SharedBrowserService:
                 bindings.pop(tid, None)
 
         used_tab_ids: set[str] = set()
+        human_states = {"awaiting_human", "enqueued", "verified"}
+        existing_human_tids = {
+            tid
+            for tid, entry in bindings.items()
+            if tid in live_by_id and str(entry.get("queue_state") or "") in human_states
+        }
         blank_tabs = [
             t
             for t in tabs
-            if t.get("id") and t.get("url") in {"about:blank", "chrome://newtab/", "chrome://new-tab-page/"}
+            if t.get("id") and t.get("url") in _BLANK_TAB_URLS
         ]
         loaded_items: list[dict[str, Any]] = []
 
         for act in candidates:
             aid = int(act["id"])
             dom = str(act.get("target_domain") or canonical_domain(str(act["target_url"])))
+            already_bound = any(
+                int(b.get("action_id") or 0) == aid and tid in live_by_id for tid, b in bindings.items()
+            )
+            if not already_bound and len(existing_human_tids | used_tab_ids) >= max_human_tabs:
+                break
             launch_url = str(act.get("last_paused_url") or act["target_url"]).strip()
             try:
                 safe_launch = await self._manager.validate_navigation_url(launch_url)
@@ -1121,8 +1467,22 @@ class SharedBrowserService:
         first_item = loaded_items[0] if loaded_items else None
         if first_item is not None:
             await self._manager.activate_tab(first_item["tab_id"])
+        loaded_entries_by_tid = {str(item["tab_id"]): dict(item) for item in loaded_items}
+        stale_missing_tids = {tid for tid in list(bindings.keys()) if tid not in live_by_id}
+
+        def _commit_loaded(cur: dict[str, dict[str, Any]]) -> None:
+            for stid in stale_missing_tids:
+                cur.pop(stid, None)
+            for tid, entry in loaded_entries_by_tid.items():
+                aid = int(entry["action_id"])
+                for old_tid in [
+                    k for k, v in cur.items() if int(v.get("action_id") or 0) == aid and k != tid
+                ]:
+                    cur.pop(old_tid, None)
+                cur[tid] = entry
+
+        await self._mutate_tab_bindings(_commit_loaded, actor_id=actor_id)
         async with self._uow_factory() as uow:
-            await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
             lease_after = None
             if first_item is not None:
                 lease_after = await uow.shared_browser.heartbeat(
@@ -1202,10 +1562,20 @@ class SharedBrowserService:
                         target_domain=target_domain,
                         workspace_account_id=None,
                         storage_state_enc=state_enc,
+                        logged_in_confirmed=True,
                         profile_synced_at=now,
                         expires_at=now + timedelta(hours=self._settings.browser_use_session_ttl_hours),
                         last_used_at=now,
                     )
+                    td_row = await ensure_target_domain_in_uow(uow, target_domain, activity_at=now)
+                    if td_row is not None and td_row.get("status") != "suppressed":
+                        await uow.target_domains.update_fields(
+                            int(td_row["id"]),
+                            auth_state=SiteAuthState.LOGGED_IN.value,
+                            auto_run_supported=True,
+                            blocked_reason=None,
+                            auth_checked_at=now,
+                        )
 
         eff_paused_url = (
             safe_tab_url
@@ -1246,7 +1616,7 @@ class SharedBrowserService:
                     priority=30,
                     idempotency_key=f"browser_tab_handoff:{eff_action_id}:{tab_id}:{now.strftime('%Y%m%d%H%M%S')}",
                 )
-            bindings[tab_id] = {
+            new_binding_entry = {
                 **(binding or {}),
                 "tab_id": tab_id,
                 "action_id": eff_action_id,
@@ -1259,7 +1629,6 @@ class SharedBrowserService:
                 "status": str(updated_action.get("status") or BacklinkActionStatus.APPROVED.value),
                 "queue_state": "enqueued" if enqueue_execution else "verified",
             }
-            await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
             await uow.audit.record(
                 correlation_id=correlation_id,
                 actor_id=actor_id,
@@ -1273,6 +1642,11 @@ class SharedBrowserService:
                 "ws.broadcast",
                 {"type": "backlink_action.updated", "payload": updated_action},
             )
+
+        bindings = await self._mutate_tab_bindings(
+            lambda cur: cur.__setitem__(tab_id, new_binding_entry),
+            actor_id=actor_id,
+        )
 
         remaining = [
             b
@@ -1342,6 +1716,21 @@ class SharedBrowserService:
             eff_tab_id = result["tab_id"]
             eff_url = result["url"]
         elif action == "new_tab":
+            tabs = await self._manager.list_tabs()
+            async with self._uow_factory() as uow:
+                bindings = await self._load_tab_bindings_in_uow(uow)
+            bot_running_ids = {
+                tid
+                for tid, entry in bindings.items()
+                if str(entry.get("queue_state") or "") == "bot_running"
+            }
+            human_open = [t for t in tabs if t.get("id") and str(t["id"]) not in bot_running_ids]
+            max_human = max(1, int(self._settings.shared_browser_max_human_tabs))
+            if len(human_open) >= max_human:
+                raise TabBudgetExhaustedError(
+                    f"Human browser tab limit ({max_human}) reached; close a tab before opening another.",
+                    next_eligible_at=utcnow() + timedelta(seconds=15),
+                )
             tab = await self._manager.open_tab(url.strip() if url else None)
             if tab["id"]:
                 await self._manager.activate_tab(tab["id"])
@@ -1364,11 +1753,10 @@ class SharedBrowserService:
             tabs = await self._manager.list_tabs()
             eff_tab_id = tabs[0]["id"] if tabs else None
             eff_url = tabs[0]["url"] if tabs else None
-            async with self._uow_factory() as uow:
-                bindings = await self._load_tab_bindings_in_uow(uow)
-                if tab_id in bindings:
-                    bindings.pop(tab_id, None)
-                    await self._save_tab_bindings_in_uow(uow, bindings, actor_id=actor_id)
+            def _drop_closed_tab(cur: dict[str, dict[str, Any]]) -> None:
+                cur.pop(tab_id, None)
+
+            await self._mutate_tab_bindings(_drop_closed_tab, actor_id=actor_id)
         elif action == "back":
             result = await self._manager.go_back(tab_id=eff_tab_id)
             tabs = await self._manager.list_tabs()
@@ -1477,6 +1865,14 @@ class SharedBrowserService:
                 activity_at=now,
             )
             assert td is not None
+            if td.get("status") != "suppressed":
+                await uow.target_domains.update_fields(
+                    int(td["id"]),
+                    auth_state=SiteAuthState.LOGGED_IN.value,
+                    auto_run_supported=True,
+                    blocked_reason=None,
+                    auth_checked_at=now,
+                )
             saved_cred, _ = await uow.portal_credentials.upsert_credential(
                 target_domain_id=int(td["id"]),
                 domain=target_domain,

@@ -3,6 +3,7 @@ import RFB from "@novnc/novnc";
 import {
   ArrowLeft,
   ArrowRight,
+  Ban,
   Bot,
   Check,
   ClipboardCopy,
@@ -18,6 +19,7 @@ import {
   RotateCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Wifi,
   WifiOff,
   X,
@@ -505,6 +507,48 @@ export function LiveBrowserView({
     }
   };
 
+  const handlePruneTabs = async () => {
+    setBusy(true);
+    try {
+      const res = await api.pruneBrowserTabs();
+      setStatus(res.status);
+      const rec = res.reconciled as { closed_ids?: string[]; recycled_ids?: string[] };
+      const closedCount = rec.closed_ids?.length ?? 0;
+      const recycledCount = rec.recycled_ids?.length ?? 0;
+      onNotify(
+        `Pruned ${closedCount} idle/excess tab(s)${recycledCount > 0 ? `, recycled ${recycledCount} sentinel tab` : ""}`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to prune idle tabs", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOmitActiveSite = async () => {
+    const rawDomain = (context?.domain || activeUrl || "").trim();
+    if (!rawDomain || rawDomain === "about:blank") {
+      onNotify("No active domain loaded to omit", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.omitDomainByName({
+        domain_or_url: rawDomain,
+        reason: "ip_blocked",
+        notes: "Omitted from Live Browser Workspace",
+      });
+      onNotify(
+        `Omitted ${res.domain.domain} (${res.rejected_actions} actions cancelled, ${res.closed_tabs.length} tab(s) closed)`
+      );
+      await loadStatus();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to omit active domain", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const openVaultCaptureModal = () => {
     setVaultPlatform(context?.domain || "");
     setVaultEmail(context?.brand_kit?.support_email || "");
@@ -660,6 +704,17 @@ export function LiveBrowserView({
                     variant={streamConnected ? "success" : "neutral"}
                     label={streamConnected ? `Stream Live (${browserMode})` : "Stream Disconnected"}
                   />
+                  {status?.tab_budget && (
+                    <Badge
+                      variant={
+                        status.tab_budget.bot_tabs_open >= status.tab_budget.max_bot_tabs ||
+                        status.tab_budget.human_tabs_open >= status.tab_budget.max_human_tabs
+                          ? "warning"
+                          : "info"
+                      }
+                      label={`Tabs: Bot ${status.tab_budget.bot_tabs_open}/${status.tab_budget.max_bot_tabs} · Human ${status.tab_budget.human_tabs_open}/${status.tab_budget.max_human_tabs}`}
+                    />
+                  )}
                 </HStack>
                 <Text type="supporting" color="secondary">
                   Persistent authenticated Chromium shared between you and browser-use (no cold sessions)
@@ -696,6 +751,17 @@ export function LiveBrowserView({
                     variant={streamConnected ? "success" : "neutral"}
                     label={streamConnected ? `Stream Live (${browserMode})` : "Stream Disconnected"}
                   />
+                  {status?.tab_budget && (
+                    <Badge
+                      variant={
+                        status.tab_budget.bot_tabs_open >= status.tab_budget.max_bot_tabs ||
+                        status.tab_budget.human_tabs_open >= status.tab_budget.max_human_tabs
+                          ? "warning"
+                          : "info"
+                      }
+                      label={`Tabs: Bot ${status.tab_budget.bot_tabs_open}/${status.tab_budget.max_bot_tabs} · Human ${status.tab_budget.human_tabs_open}/${status.tab_budget.max_human_tabs}`}
+                    />
+                  )}
                 </HStack>
                 {browserActions}
               </HStack>
@@ -814,6 +880,24 @@ export function LiveBrowserView({
                     )}
                     {isHumanControl && (
                       <>
+                        {(context?.domain || (activeUrl && activeUrl !== "about:blank")) && (
+                          <Button
+                            variant="destructive"
+                            size="sm"
+                            isDisabled={busy}
+                            icon={<Ban className="w-3.5 h-3.5" />}
+                            label="Omit Active Site"
+                            onClick={() => void handleOmitActiveSite()}
+                          />
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          isLoading={busy}
+                          icon={<Trash2 className="w-3.5 h-3.5" />}
+                          label="Prune Idle Tabs"
+                          onClick={() => void handlePruneTabs()}
+                        />
                         {activeBinding && activeBinding.queue_state === "awaiting_human" && (
                           <Button
                             variant="primary"
@@ -912,6 +996,12 @@ export function LiveBrowserView({
                       </HStack>
                     );
                   })}
+                  {status?.tab_budget && (
+                    <Badge
+                      variant="neutral"
+                      label={`Bot ${status.tab_budget.bot_tabs_open}/${status.tab_budget.max_bot_tabs} · Human ${status.tab_budget.human_tabs_open}/${status.tab_budget.max_human_tabs}`}
+                    />
+                  )}
                   {isHumanControl && (
                     <Button
                       variant="ghost"

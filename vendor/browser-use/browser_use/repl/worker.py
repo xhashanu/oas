@@ -578,7 +578,12 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				)
 
 	helpers._send = send
-	helpers.new_tab = _quiet_new_tab(helpers.new_tab)
+	if os.environ.get('OAS_SINGLE_TAB_MODE') == '1':
+		def _disabled_new_tab(*_args, **_kwargs):
+			raise PermissionError('new_tab() is disabled in OAS shared single-tab mode; navigate inside this tab with goto_url(url).')
+		helpers.new_tab = _disabled_new_tab
+	else:
+		helpers.new_tab = _quiet_new_tab(helpers.new_tab)
 	raw_cdp = helpers.cdp
 	with contextlib.suppress(Exception):  # no daemon yet
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']

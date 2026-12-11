@@ -253,9 +253,11 @@ Source verified against `src/oas/transport/mcp/server.py`. On startup or schema 
 - `replies_list(classification="all", status="new", limit=50)` — List inbound replies.
 - `reply_handle(reply_id, action, notes=None, operations=None, branch_name=None)` — Triage reply (`suppress`, `log_win`, `invoke_updater`, `draft_human_reply`, `ignore`); `invoke_updater` is always `dry_run=True`.
 
-### Domains & 11+1 Backlink Funnels (10)
-- `domains_list(status="all", site_type="all", search=None, preset=None, limit=50, offset=0)` — List canonical `target_domains` with funnel/link counts.
+### Domains & 11+1 Backlink Funnels (12)
+- `domains_list(status="all", site_type="all", auth_state="all", include_blocked=False, search=None, preset=None, limit=50, offset=0)` — List canonical `target_domains` with `auth_state`, funnel/link counts.
 - `domain_360(domain_id)` — Read full Domain 360° telemetry, Next Best Plays, wins, opportunities, contacts, and timeline.
+- `domain_classify(domain_id, auth_state=None, site_type=None, notes=None)` — Flag/downgrade a domain (`login_required` / `unclassified`); owner dashboard required to mark `logged_in` / enable auto-run.
+- `domain_omit(domain_or_url, reason="ip_blocked", notes=None)` — Suppress and discard an IP-blocked or broken domain (owner-only restore).
 - `credentials_list(verification_status="all", domain=None, search=None, limit=50, offset=0)` — List saved portal profiles (no plaintext passwords).
 - `backlinks_funnel_stats()` — Return 11-funnel counts, automation flags, daily caps, and browser-use quota.
 - `backlinks_discover_funnel(funnel="directory_launchpad", seed_topic="online converter utilities", limit=8, tool_slug=None, discovery_source="auto")` — Discover targets for `brand_profile`, `directory_launchpad`, `contact_form`, `github_awesome`, `listicle_roundup`, `embed_widget`, `digital_pr`, `syndication_reclaim`, `dev_marketplace`, `wiki_citation`, or `dataset_magnet`.

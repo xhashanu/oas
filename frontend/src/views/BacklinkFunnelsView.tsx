@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
+  Ban,
   Bot,
   Camera,
   Check,
+  CheckCircle2,
   ClipboardCopy,
   Compass,
   ExternalLink,
@@ -50,10 +52,16 @@ import {
   BacklinkFunnelSummary,
   BacklinkStatsResponse,
 } from "../api/client";
+import { ActionPayloadInspector } from "../components/ActionPayloadInspector";
 import { DataTable } from "../components/DataTable";
 import { DataTableViewOptions } from "../components/DataTableViewOptions";
 import { Sheet } from "../components/Sheet";
-import { formatTime, LoadingState, StatusBadge } from "../components/ui";
+import {
+  formatAuthStateLabel,
+  formatTime,
+  LoadingState,
+  StatusBadge,
+} from "../components/ui";
 import { useViewOptions } from "../hooks/useViewOptions";
 
 const STATUS_OPTIONS = [
@@ -70,6 +78,7 @@ const STATUS_OPTIONS = [
 const FUNNEL_COLUMNS_META = [
   { id: "funnel", label: "Funnel" },
   { id: "target_domain", label: "Target" },
+  { id: "site_access", label: "Site Access" },
   { id: "action_type", label: "Action Type" },
   { id: "status", label: "Status" },
   { id: "rel_attribute", label: "Rel" },
@@ -77,8 +86,11 @@ const FUNNEL_COLUMNS_META = [
 ];
 
 const FUNNEL_PRESETS = [
+  { id: "auto_ready", label: "Auto-Ready (Logged-In)" },
+  { id: "human_queue", label: "Human Approval Queue" },
   { id: "needs_human", label: "Needs Human Action" },
   { id: "pending_approval", label: "Pending Approval" },
+  { id: "ip_suspected", label: "IP Block Suspected" },
   { id: "verified_live", label: "Verified Live" },
   { id: "failed_lost", label: "Failed / Lost Links" },
 ];
@@ -221,9 +233,70 @@ export function BacklinkFunnelsView({
     setDrawerTab(row.status === "needs_human_action" ? "handoff" : "payload");
   };
 
+  const isIpSuspected = (a: BacklinkActionItem): boolean =>
+    Boolean(a.payload?.ip_block_suspected);
+
+  const autoReadyCount = useMemo(
+    () =>
+      actions.filter(
+        (a) =>
+          (a.domain_auth_state === "logged_in" ||
+            a.domain_auth_state === "public_supported") &&
+          !isIpSuspected(a)
+      ).length,
+    [actions]
+  );
+
+  const humanQueueCount = useMemo(
+    () =>
+      actions.filter(
+        (a) =>
+          a.status === "pending_approval" ||
+          a.status === "needs_human_action" ||
+          a.domain_auth_state === "unclassified" ||
+          a.domain_auth_state === "login_required"
+      ).length,
+    [actions]
+  );
+
+  const needsHumanCount = useMemo(
+    () => actions.filter((a) => a.status === "needs_human_action").length,
+    [actions]
+  );
+
+  const ipSuspectedCount = useMemo(
+    () =>
+      actions.filter(
+        (a) => isIpSuspected(a) || a.domain_auth_state === "blocked"
+      ).length,
+    [actions]
+  );
+
   const displayedActions = useMemo(() => {
     const preset = viewOpts.options.activePreset;
     if (!preset) return actions;
+    if (preset === "auto_ready") {
+      return actions.filter(
+        (a) =>
+          (a.domain_auth_state === "logged_in" ||
+            a.domain_auth_state === "public_supported") &&
+          !isIpSuspected(a)
+      );
+    }
+    if (preset === "human_queue") {
+      return actions.filter(
+        (a) =>
+          a.status === "pending_approval" ||
+          a.status === "needs_human_action" ||
+          a.domain_auth_state === "unclassified" ||
+          a.domain_auth_state === "login_required"
+      );
+    }
+    if (preset === "ip_suspected") {
+      return actions.filter(
+        (a) => isIpSuspected(a) || a.domain_auth_state === "blocked"
+      );
+    }
     if (preset === "needs_human") {
       return actions.filter((a) => a.status === "needs_human_action");
     }
@@ -409,10 +482,27 @@ export function BacklinkFunnelsView({
         enqueue_execution: true,
       });
       setSelectedAction(res.action);
+      setPayloadDraft(JSON.stringify(res.action.payload ?? {}, null, 2));
       onNotify(`Approved action #${action.id} and queued execution`);
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Approval failed", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSavePayload = async (parsedPayload: Record<string, unknown>) => {
+    if (!selectedAction) return;
+    setBusyId(selectedAction.id);
+    try {
+      const updated = await api.updateBacklinkActionPayload(selectedAction.id, parsedPayload);
+      setSelectedAction(updated);
+      setPayloadDraft(JSON.stringify(updated.payload ?? {}, null, 2));
+      onNotify(`Saved v2 payload for action #${updated.id}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save payload", "error");
     } finally {
       setBusyId(null);
     }
@@ -564,6 +654,61 @@ export function BacklinkFunnelsView({
     }
   };
 
+  const handleMarkLoggedIn = async (action: BacklinkActionItem) => {
+    if (!action.domain_id) {
+      onNotify("No canonical TargetDomain linked for this action yet", "error");
+      return;
+    }
+    setBusyId(action.id);
+    try {
+      await api.classifyDomain(action.domain_id, {
+        auth_state: "logged_in",
+        auto_run_supported: true,
+        notes: "Classified Logged-In & Supported from Backlink Funnels",
+      });
+      onNotify(`Marked ${action.target_domain} as Logged-In & Auto-Supported`);
+      await load();
+      const fresh = await api.getBacklinkAction(action.id).catch(() => null);
+      if (fresh) {
+        setSelectedAction((prev) => (prev?.id === fresh.id ? fresh : prev));
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to classify domain", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOmitActionDomain = async (
+    action: BacklinkActionItem,
+    reason: "ip_blocked" | "discarded" = "ip_blocked"
+  ) => {
+    setBusyId(action.id);
+    try {
+      const res = action.domain_id
+        ? await api.omitDomain(action.domain_id, {
+            reason,
+            notes: `Omitted from Backlink Action #${action.id}`,
+          })
+        : await api.omitDomainByName({
+            domain_or_url: action.target_domain,
+            reason,
+            notes: `Omitted from Backlink Action #${action.id}`,
+          });
+      onNotify(
+        `Omitted ${res.domain.domain} (${res.rejected_actions} actions, ${res.closed_tabs.length} tab(s) closed)`
+      );
+      if (selectedAction?.id === action.id) {
+        setSelectedAction(null);
+      }
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to omit domain", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleBulk = async (
     rows: BacklinkActionItem[],
     operation: "approve" | "reject" | "verify" | "retry",
@@ -622,6 +767,24 @@ export function BacklinkFunnelsView({
             </Text>
           </VStack>
         ),
+      },
+      {
+        id: "site_access",
+        header: "Site Access",
+        cell: ({ row }) => {
+          const authState = row.original.domain_auth_state || "unclassified";
+          return (
+            <HStack gap={1} align="center" wrap="wrap">
+              <StatusBadge value={authState} />
+              {row.original.domain_auto_run_supported && (
+                <Badge variant="success" label="Auto" />
+              )}
+              {Boolean(row.original.payload?.ip_block_suspected) && (
+                <Badge variant="error" label="IP Block Suspected" />
+              )}
+            </HStack>
+          );
+        },
       },
       {
         accessorKey: "action_type",
@@ -987,7 +1150,21 @@ export function BacklinkFunnelsView({
             <Card padding={5} elevation="low">
               <VStack gap={3}>
                 <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                  <Heading level={3}>Backlink Action Queue ({displayedActions.length})</Heading>
+                  <VStack gap={1}>
+                    <Heading level={3}>Backlink Action Queue ({displayedActions.length})</Heading>
+                    <SegmentedControl
+                      label="Queue Segment"
+                      size="sm"
+                      value={viewOpts.options.activePreset || "all"}
+                      onChange={(val) => viewOpts.setActivePreset(val === "all" ? null : val)}
+                    >
+                      <SegmentedControlItem value="all" label={`All (${actions.length})`} />
+                      <SegmentedControlItem value="auto_ready" label={`Auto-Ready (${autoReadyCount})`} />
+                      <SegmentedControlItem value="human_queue" label={`Human Queue (${humanQueueCount})`} />
+                      <SegmentedControlItem value="needs_human" label={`Needs Human (${needsHumanCount})`} />
+                      <SegmentedControlItem value="ip_suspected" label={`IP Blocked (${ipSuspectedCount})`} />
+                    </SegmentedControl>
+                  </VStack>
                   <HStack gap={2} align="center" wrap="wrap">
                     <Selector
                       label="Funnel"
@@ -1276,7 +1453,7 @@ export function BacklinkFunnelsView({
                 : "Backlink Action"
             }
             subtitle={selectedAction?.target_url}
-            widthClass="sm:max-w-3xl"
+            widthClass="sm:max-w-4xl"
           >
             {selectedAction && (
               <VStack gap={4}>
@@ -1284,6 +1461,17 @@ export function BacklinkFunnelsView({
                   <HStack gap={1.5} align="center" wrap="wrap">
                     <Badge variant="info" label={selectedAction.funnel} />
                     <StatusBadge value={selectedAction.status} />
+                    {selectedAction.domain_auth_state && (
+                      <StatusBadge
+                        value={selectedAction.domain_auth_state}
+                      />
+                    )}
+                    {selectedAction.domain_auto_run_supported && (
+                      <Badge variant="success" label="Auto-Run Supported" />
+                    )}
+                    {Boolean(selectedAction.payload?.ip_block_suspected) && (
+                      <Badge variant="error" label="IP Block Suspected" />
+                    )}
                     {selectedAction.rel_attribute && (
                       <StatusBadge value={selectedAction.rel_attribute} />
                     )}
@@ -1301,6 +1489,36 @@ export function BacklinkFunnelsView({
                     )}
                   </HStack>
                   <HStack gap={1.5} align="center" wrap="wrap">
+                    {selectedAction.domain_id && onNavigate && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<ExternalLink className="w-3.5 h-3.5" />}
+                        label="Open Workspace"
+                        onClick={() => onNavigate(`domains/${selectedAction.domain_id}`)}
+                      />
+                    )}
+                    {selectedAction.domain_id &&
+                      selectedAction.domain_auth_state !== "logged_in" && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          isLoading={busyId === selectedAction.id}
+                          icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                          label={`Mark Logged-In (${formatAuthStateLabel(selectedAction.domain_auth_state)})`}
+                          onClick={() => void handleMarkLoggedIn(selectedAction)}
+                        />
+                      )}
+                    {selectedAction.domain_auth_state !== "blocked" && (
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        isLoading={busyId === selectedAction.id}
+                        icon={<Ban className="w-3.5 h-3.5" />}
+                        label="Omit / IP Blocked"
+                        onClick={() => void handleOmitActionDomain(selectedAction, "ip_blocked")}
+                      />
+                    )}
                     {(selectedAction.action_type === "browser_form" ||
                       selectedAction.action_type === "directory_submit" ||
                       selectedAction.action_type === "profile_create") && (
@@ -1369,28 +1587,13 @@ export function BacklinkFunnelsView({
                 </TabList>
 
                 {drawerTab === "payload" && (
-                  <VStack gap={3}>
-                    <HStack gap={1.5} wrap="wrap">
-                      <Badge
-                        variant={
-                          selectedAction.payload.requires_reciprocal_link ? "error" : "success"
-                        }
-                        label={
-                          selectedAction.payload.requires_reciprocal_link
-                            ? "Reciprocal Link Required (Blocked)"
-                            : "No Reciprocal Trap"
-                        }
-                      />
-                      <Badge variant="neutral" label={`Type: ${selectedAction.action_type}`} />
-                    </HStack>
-
-                    <TextArea
-                      label="Editable Action Payload (JSON)"
-                      rows={14}
-                      value={payloadDraft}
-                      onChange={(val) => setPayloadDraft(val)}
-                    />
-                  </VStack>
+                  <ActionPayloadInspector
+                    action={selectedAction}
+                    payloadDraft={payloadDraft}
+                    onPayloadDraftChange={setPayloadDraft}
+                    onSavePayload={handleSavePayload}
+                    isSaving={busyId === selectedAction.id}
+                  />
                 )}
 
                 {drawerTab === "proof" && (

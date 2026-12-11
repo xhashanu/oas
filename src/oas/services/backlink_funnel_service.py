@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import secrets
@@ -10,20 +11,33 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import select
 
 from oas.config import Settings
-from oas.db.models import utcnow
+from oas.db.models import TargetDomain, utcnow
 from oas.db.uow import UoWFactory
+from oas.domain.backlink_payload import (
+    ActionPayloadV2,
+    SiteType,
+    _is_bogus_slug,
+    normalize_and_upgrade_payload,
+)
 from oas.domain.enums import (
     BacklinkActionStatus,
     BacklinkActionType,
     BacklinkFunnel,
     CodebasePrSource,
+    CredentialAuthMethod,
+    CredentialVerificationStatus,
+    SiteAuthState,
+    TargetDomainStatus,
 )
 from oas.domain.errors import ConflictError, NotFoundError, PolicyDeniedError, ValidationError
 from oas.domain.guardrails import GuardrailPolicyEngine
 from oas.domain.models import PolicyContext, RuntimeConfig
 from oas.domain.urls import canonical_domain, canonical_url_key, clean_url
+from oas.infra._browser_use_runner import compile_browser_task_prompt
 from oas.infra.browser_use_adapter import BrowserActionResult, BrowserUseAdapter
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
@@ -54,6 +68,25 @@ _BRAND_KIT_CONFIG_KEY = "backlinks:brand_kit"
 _ALLOWED_ASSET_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg"})
 _MAX_ASSET_BYTES = 2 * 1024 * 1024  # 2 MiB
 _GITHUB_REPO_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_LOGIN_WALL_REASONS = frozenset(
+    {
+        "oauth_login",
+        "login_required",
+        "password_required",
+        "magic_link_required",
+        "otp_required",
+        "password_signup_disabled",
+    }
+)
+_IP_BLOCK_PATTERNS = (
+    "403 forbidden",
+    "error 1020",
+    "you have been blocked",
+    "attention required! | cloudflare",
+    "sorry, you have been blocked",
+    "access denied",
+    "ip has been blocked",
+)
 
 _BROWSER_ACTION_TYPES = frozenset(
     {
@@ -522,20 +555,118 @@ class BacklinkFunnelService:
             },
         }
 
+    async def _resolve_default_auth_email(
+        self,
+        kit: dict[str, Any] | None = None,
+        cfg: RuntimeConfig | None = None,
+    ) -> str:
+        """Resolve active Workspace OTP / Google SSO email, falling back to BrandKit/owner email."""
+        eff_kit = kit or await self.get_brand_kit()
+        support = str(eff_kit.get("support_email") or "").strip() or None
+        if self._otp_broker is not None:
+            try:
+                eff_cfg = cfg or await self._config_service.get_runtime_config()
+                otp_acct = await self._otp_broker.resolve_otp_account(
+                    preferred_label=eff_cfg.browser_use_otp_account_label,
+                    support_email=support,
+                )
+                if otp_acct is not None and otp_acct.email_address:
+                    return str(otp_acct.email_address).strip().lower()
+            except Exception:
+                pass
+        return (support or self._settings.owner_email or "owner@toolbox24.org").strip().lower()
+
+    async def _normalize_action_payload(
+        self,
+        raw_payload: dict[str, Any] | None,
+        *,
+        funnel: str,
+        target_url: str,
+        action_type: str | None = None,
+        tool_slug: str | None = None,
+        kit: dict[str, Any] | None = None,
+        default_email: str | None = None,
+    ) -> ActionPayloadV2:
+        eff_kit = kit or await self.get_brand_kit()
+        eff_email = default_email or await self._resolve_default_auth_email(eff_kit)
+        payload_in = dict(raw_payload or {})
+        if tool_slug and not payload_in.get("tool_slug"):
+            payload_in["tool_slug"] = tool_slug
+        try:
+            return normalize_and_upgrade_payload(
+                payload_in,
+                funnel=funnel,
+                target_url=target_url,
+                brand_kit=eff_kit,
+                catalog=self._catalog,
+                default_email=eff_email,
+                action_type=action_type,
+                allow_password_signup=True,
+            )
+        except PydanticValidationError as exc:
+            raise ValidationError(f"Invalid ActionPayloadV2 payload: {exc}") from exc
+
     async def _enrich_actions(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not items:
             return items
-        domains = [str(item.get("target_domain") or "") for item in items]
+        needs_upcast = any(
+            not isinstance(it.get("payload"), dict)
+            or it["payload"].get("schema_version") != 2
+            for it in items
+        )
+        kit: dict[str, Any] | None = None
+        default_email: str | None = None
+        if needs_upcast:
+            kit = await self.get_brand_kit()
+            default_email = await self._resolve_default_auth_email(kit)
+
+        domains = [canonical_domain(str(item.get("target_domain") or "")) for item in items]
+        clean_domains = sorted({d for d in domains if d})
+        td_by_domain: dict[str, dict[str, Any]] = {}
         async with self._uow_factory() as uow:
             summaries = await uow.backlink_sessions.list_summaries(domains)
+            if clean_domains:
+                td_rows = (
+                    await uow.session.execute(
+                        select(TargetDomain).where(TargetDomain.domain.in_(clean_domains))
+                    )
+                ).scalars().all()
+                td_by_domain = {
+                    str(r.domain): {
+                        "id": int(r.id),
+                        "auth_state": str(r.auth_state),
+                        "auto_run_supported": bool(r.auto_run_supported),
+                        "blocked_reason": r.blocked_reason,
+                    }
+                    for r in td_rows
+                }
         handoff_avail = self._browser_use.is_interactive_handoff_available()
         enriched: list[dict[str, Any]] = []
         for item in items:
-            dom = str(item.get("target_domain") or "").strip().lower()
+            dom = canonical_domain(str(item.get("target_domain") or ""))
+            td_info = td_by_domain.get(dom)
             aid = int(item["id"])
+            raw_p = item.get("payload")
+            if not isinstance(raw_p, dict) or raw_p.get("schema_version") != 2:
+                upgraded_p = normalize_and_upgrade_payload(
+                    raw_p if isinstance(raw_p, dict) else {},
+                    funnel=str(item.get("funnel") or "directory_launchpad"),
+                    target_url=str(item.get("target_url") or ""),
+                    brand_kit=kit,
+                    catalog=self._catalog,
+                    default_email=default_email,
+                    action_type=str(item.get("action_type") or ""),
+                ).model_dump(mode="json")
+            else:
+                upgraded_p = raw_p
             enriched.append(
                 {
                     **item,
+                    "payload": upgraded_p,
+                    "domain_id": item.get("target_domain_id") or (td_info["id"] if td_info else None),
+                    "domain_auth_state": td_info["auth_state"] if td_info else SiteAuthState.UNCLASSIFIED.value,
+                    "domain_auto_run_supported": bool(td_info["auto_run_supported"]) if td_info else False,
+                    "domain_blocked_reason": td_info.get("blocked_reason") if td_info else None,
                     "domain_session": summaries.get(dom),
                     "interactive_handoff_available": handoff_avail,
                     "interactive_handoff_active": self._browser_use.is_handoff_active(aid),
@@ -598,7 +729,7 @@ class BacklinkFunnelService:
         actor_scope: str = "agent",
         correlation_id: str = "backlink-prepare",
     ) -> dict[str, Any]:
-        """Validate URL, deduplicate by (funnel, canonical_url_key), and persist a BacklinkAction."""
+        """Validate URL, normalize payload into ActionPayloadV2, deduplicate, and persist a BacklinkAction."""
         try:
             BacklinkFunnel(funnel)
             BacklinkActionType(action_type)
@@ -617,13 +748,23 @@ class BacklinkFunnelService:
 
         cleaned = clean_url(norm_url)
         canon_key = canonical_url_key(cleaned)
-        clean_tool_slug = (tool_slug or "").strip().strip("/").lower()
+
+        kit = await self.get_brand_kit()
+        default_email = await self._resolve_default_auth_email(kit)
+        payload_v2 = await self._normalize_action_payload(
+            payload,
+            funnel=funnel,
+            target_url=cleaned,
+            action_type=action_type,
+            tool_slug=tool_slug,
+            kit=kit,
+            default_email=default_email,
+        )
+        clean_tool_slug = (payload_v2.target_asset.tool_slug or "").strip().strip("/").lower()
         if clean_tool_slug:
             canon_key = f"{canon_key}#tool={clean_tool_slug}"[:510]
 
-        merged_payload = dict(payload or {})
-        if clean_tool_slug and "tool_slug" not in merged_payload:
-            merged_payload["tool_slug"] = clean_tool_slug
+        merged_payload = payload_v2.model_dump(mode="json")
 
         async with self._uow_factory() as uow:
             suppressed = await uow.suppression.find_matching_values(domain)
@@ -634,7 +775,7 @@ class BacklinkFunnelService:
                 uow,
                 domain,
                 funnel=funnel,
-                display_name=str(merged_payload.get("platform_name") or merged_payload.get("directory_name") or "") or None,
+                display_name=str(payload_v2.platform_name or "") or None,
             )
             created_row, created = await uow.backlinks.create_or_get(
                 funnel=funnel,
@@ -646,7 +787,7 @@ class BacklinkFunnelService:
                 prospect_id=prospect_id,
                 status=status,
                 payload=merged_payload,
-                execution_log=[{"event": "prepared", "actor": actor_id}],
+                execution_log=[{"event": "prepared", "actor": actor_id, "site_type": payload_v2.site_type.value}],
             )
             await uow.audit.record(
                 correlation_id=correlation_id,
@@ -662,6 +803,68 @@ class BacklinkFunnelService:
                 {"type": "backlink_action.updated", "payload": created_row},
             )
         return {"action": created_row, "created": created}
+
+    async def update_action_payload(
+        self,
+        action_id: int,
+        payload: dict[str, Any],
+        *,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Validate and persist updated ActionPayloadV2 JSON for an action."""
+        action = await self.get_action(action_id)
+        if not isinstance(payload, dict):
+            raise ValidationError("payload must be a JSON object")
+
+        if payload.get("schema_version") == 2:
+            merged_in = dict(payload)
+            if not isinstance(merged_in.get("entry_urls"), dict):
+                merged_in["entry_urls"] = {"start_url": str(action["target_url"])}
+            try:
+                ActionPayloadV2.model_validate(merged_in)
+            except PydanticValidationError as exc:
+                raise ValidationError(f"Invalid ActionPayloadV2: {exc}") from exc
+
+        kit = await self.get_brand_kit()
+        default_email = await self._resolve_default_auth_email(kit)
+        payload_v2 = await self._normalize_action_payload(
+            payload,
+            funnel=str(action["funnel"]),
+            target_url=str(action["target_url"]),
+            action_type=str(action["action_type"]),
+            kit=kit,
+            default_email=default_email,
+        )
+        dumped = payload_v2.model_dump(mode="json")
+        async with self._uow_factory() as uow:
+            updated = await uow.backlinks.update_fields(
+                action_id,
+                payload_json=json.dumps(dumped),
+            )
+            await uow.backlinks.append_log(
+                action_id,
+                {
+                    "event": "payload_updated",
+                    "actor": actor_id,
+                    "site_type": payload_v2.site_type.value,
+                },
+            )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="backlink_action.payload_updated",
+                entity_type="backlink_action",
+                entity_id=action_id,
+                after={"site_type": payload_v2.site_type.value},
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "backlink_action.updated", "payload": updated},
+            )
+        return (await self._enrich_actions([updated]))[0] if updated else action
 
     async def create_contact_form_from_prospect(
         self,
@@ -730,45 +933,49 @@ class BacklinkFunnelService:
         return res
 
     async def _resolve_tool_target(self, tool_slug: str | None, kit: dict[str, Any]) -> dict[str, str]:
-        """Resolve an optional catalog tool_slug into submission target metadata."""
-        clean_slug = (tool_slug or "").strip().strip("/")
+        """Resolve an optional catalog tool_slug into submission target metadata, rejecting bogus slugs."""
+        clean_slug = (tool_slug or "").strip().strip("/").lower()
+        base_name = str(kit.get("site_name") or self._settings.site_name)
         base_url = str(kit.get("site_url") or self._settings.site_base_url).rstrip("/")
-        if not clean_slug:
-            return {
-                "tool_slug": "",
-                "tool_name": str(kit.get("site_name") or self._settings.site_name),
-                "tool_url": str(kit.get("site_url") or self._settings.site_base_url),
-            }
-        # Look up exact slug or top BM25 match from SiteCatalogAdapter
-        title = clean_slug.replace("-", " ").title()
-        url = f"{base_url}/{clean_slug}"
-        if hasattr(self._catalog, "list_routes"):
+        fallback = {
+            "tool_slug": "",
+            "tool_name": base_name,
+            "tool_url": base_url,
+        }
+        if not clean_slug or _is_bogus_slug(clean_slug):
+            return fallback
+
+        matched_title: str | None = None
+        matched_url: str | None = None
+        if hasattr(self._catalog, "has_slug"):
+            found = self._catalog.has_slug(clean_slug)
+            if isinstance(found, dict):
+                matched_title = str(found.get("title") or "").strip() or None
+                matched_url = f"{base_url}/{clean_slug}"
+            elif found is False:
+                return fallback
+
+        if matched_url is None and hasattr(self._catalog, "list_routes"):
             try:
-                res = await self._catalog.list_routes(q=clean_slug, limit=10, offset=0)
+                res = await self._catalog.list_routes(q=clean_slug, limit=25, offset=0)
                 for item in res.get("items") or []:
-                    if str(item.get("slug") or "").strip("/") == clean_slug:
-                        title = str(item.get("title") or title)
-                        url = str(item.get("url") or url)
+                    if str(item.get("slug") or "").strip("/").lower() == clean_slug:
+                        matched_title = str(item.get("title") or "").strip() or None
+                        matched_url = str(item.get("url") or f"{base_url}/{clean_slug}")
                         break
+                if matched_url is None:
+                    return fallback
             except Exception:
                 pass
-        if title == clean_slug.replace("-", " ").title():
-            try:
-                matches = await self._catalog.search(
-                    anchor_text=clean_slug.replace("-", " "),
-                    page_section=None,
-                    broken_url=None,
-                    limit=1,
-                )
-                if matches and matches[0].slug.strip("/") == clean_slug:
-                    title = matches[0].title
-                    url = matches[0].url
-            except Exception:
-                pass
+
+        if matched_url is None:
+            return fallback
+
+        title = matched_title or clean_slug.replace("-", " ").title()
         return {
             "tool_slug": clean_slug,
-            "tool_name": f"{kit['site_name']} — {title}",
-            "tool_url": url,
+            "tool_name": f"{base_name} — {title}",
+            "tool_url": matched_url,
         }
 
     async def _discover_urls(
@@ -1359,13 +1566,51 @@ class BacklinkFunnelService:
         action: dict[str, Any],
         actor_id: str,
         actor_scopes: set[str],
+        is_preview: bool = False,
+        is_auto_cycle: bool = False,
     ) -> PolicyContext:
         day_pt = current_pacific_date_str()
         payload = dict(action.get("payload") or {})
-        domain = str(action["target_domain"])
+        domain = canonical_domain(str(action["target_domain"])) or str(action["target_domain"])
+        now_naive = utcnow().replace(tzinfo=None)
+        has_active_session = False
+        domain_auth_state = SiteAuthState.UNCLASSIFIED.value
+        domain_auto_run_supported = False
         async with self._uow_factory() as uow:
             suppressed = await uow.suppression.find_matching_values(domain)
             browser_used = await uow.config.get_counter(f"browser_use_quota:{day_pt}")
+            td = await uow.target_domains.get_by_domain(domain)
+            sess = await uow.backlink_sessions.get_latest_for_domain(domain)
+
+            session_expired = False
+            if sess is not None:
+                exp = sess.get("expires_at")
+                session_expired = bool(exp is not None and exp.replace(tzinfo=None) <= now_naive)
+                if bool(sess.get("logged_in_confirmed")) and not session_expired:
+                    has_active_session = True
+
+            if td is not None:
+                domain_auth_state = str(td.get("auth_state") or SiteAuthState.UNCLASSIFIED.value)
+                domain_auto_run_supported = bool(td.get("auto_run_supported", False))
+                # Lazily downgrade logged_in -> login_required if stored session expired or lost confirmation
+                if (
+                    domain_auth_state == SiteAuthState.LOGGED_IN.value
+                    and sess is not None
+                    and (session_expired or not has_active_session)
+                ):
+                    await uow.target_domains.update_fields(
+                        int(td["id"]),
+                        auth_state=SiteAuthState.LOGIN_REQUIRED.value,
+                        auto_run_supported=False,
+                        auth_checked_at=now_naive,
+                    )
+                    domain_auth_state = SiteAuthState.LOGIN_REQUIRED.value
+                    domain_auto_run_supported = False
+
+            if suppressed or (td is not None and td.get("status") == "suppressed"):
+                domain_auth_state = SiteAuthState.BLOCKED.value
+                domain_auto_run_supported = False
+
         embed_html = str(payload.get("embed_html") or "")
         return PolicyContext(
             actor_id=actor_id,
@@ -1384,17 +1629,413 @@ class BacklinkFunnelService:
             backlink_gsc_indexed_days=payload.get("gsc_indexed_days"),
             backlink_is_draft_pr=bool(payload.get("draft", True)),
             backlink_browser_used_today=browser_used,
+            domain_auth_state=domain_auth_state,
+            domain_auto_run_supported=domain_auto_run_supported,
+            has_active_browser_session=has_active_session,
+            backlink_is_preview=is_preview,
+            backlink_is_auto_cycle=is_auto_cycle,
+            backlink_approved_by=str(action.get("approved_by") or "") or None,
             now_local_hour=None,
         )
 
     @staticmethod
+    def _is_suspected_ip_block(res: BrowserActionResult) -> bool:
+        hay = f"{res.error or ''} {res.summary or ''} {res.human_reason or ''}".lower()
+        return any(tok in hay for tok in _IP_BLOCK_PATTERNS)
+
+    async def _sync_domain_auth_after_browser_outcome(
+        self,
+        *,
+        domain: str,
+        res: BrowserActionResult,
+    ) -> None:
+        clean_dom = canonical_domain(domain)
+        if not clean_dom:
+            return
+        reason_str = str(res.human_reason or "").strip().lower()
+        if not (res.needs_human_action and reason_str in _LOGIN_WALL_REASONS):
+            return
+        now_naive = utcnow()
+        async with self._uow_factory() as uow:
+            td = await uow.target_domains.get_by_domain(clean_dom)
+            if td is not None and td.get("auth_state") != SiteAuthState.BLOCKED.value:
+                await uow.target_domains.update_fields(
+                    int(td["id"]),
+                    auth_state=SiteAuthState.LOGIN_REQUIRED.value,
+                    auto_run_supported=False,
+                    auth_checked_at=now_naive,
+                )
+
+    @staticmethod
     def _build_browser_form_data(payload: dict[str, Any], kit: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("schema_version") == 2:
+            asset = dict(payload.get("target_asset") or {})
+            content = dict(payload.get("content") or {})
+            auth = dict(payload.get("auth_plan") or {})
+            ident = dict(auth.get("account_identity") or {})
+            return {
+                "schema_version": 2,
+                "site_type": payload.get("site_type"),
+                "site_name": asset.get("brand_name") or kit.get("site_name"),
+                "site_url": asset.get("target_url") or kit.get("site_url"),
+                "brand_name": asset.get("brand_name") or kit.get("site_name"),
+                "target_url": asset.get("target_url") or kit.get("site_url"),
+                "tool_slug": asset.get("tool_slug"),
+                "anchor_text": asset.get("anchor_text") or kit.get("site_name"),
+                "support_email": ident.get("email")
+                or asset.get("support_email")
+                or kit.get("support_email"),
+                "google_sso_email": auth.get("google_sso_email") or ident.get("email"),
+                "handle": ident.get("preferred_username") or kit.get("handle"),
+                "founder_name": ident.get("full_name") or kit.get("founder_name"),
+                "tagline": content.get("tagline") or kit.get("tagline"),
+                "short_description": content.get("short_bio") or kit.get("short_description"),
+                "long_description": content.get("long_description") or kit.get("long_description"),
+                "categories": content.get("categories") or kit.get("categories"),
+                "tags": content.get("tags") or [],
+                "short_pitch": content.get("short_pitch"),
+                "post_content": content.get("post_content"),
+                "github_url": asset.get("github_url") or kit.get("github_url"),
+                "platform_name": payload.get("platform_name"),
+            }
         return {
             **kit,
             **payload,
             "site_name": payload.get("tool_name") or payload.get("site_name") or kit.get("site_name"),
             "site_url": payload.get("tool_url") or payload.get("site_url") or kit.get("site_url"),
         }
+
+    @staticmethod
+    def _normalize_credential_auth_method(
+        raw_method: str | None,
+        *,
+        has_password: bool,
+    ) -> str:
+        norm = (raw_method or "").strip().lower()
+        if norm in {"google_sso", "oauth"}:
+            return CredentialAuthMethod.OAUTH.value
+        if norm in {"password", "email_password_login"}:
+            return CredentialAuthMethod.PASSWORD.value
+        if norm in {"magic_link"}:
+            return CredentialAuthMethod.MAGIC_LINK.value
+        if norm in {"email_otp", "email_otp_or_magic_link", "otp_verified"}:
+            return CredentialAuthMethod.EMAIL_OTP.value
+        return CredentialAuthMethod.PASSWORD.value if has_password else CredentialAuthMethod.EMAIL_OTP.value
+
+    async def _commit_browser_outcome(
+        self,
+        action: dict[str, Any],
+        payload_v2: ActionPayloadV2 | dict[str, Any],
+        res: BrowserActionResult,
+        *,
+        auth_events: list[dict[str, Any]] | None = None,
+        otp_polls: int = 0,
+        capture_info: dict[str, Any] | None = None,
+        dry_run: bool = False,
+        actor_id: str = "worker:backlinks",
+        actor_scope: str = "worker",
+        correlation_id: str = "backlink-commit",
+    ) -> dict[str, Any]:
+        """Atomically persist BacklinkAction, browser session, Vault credentials, TargetDomain & link_verify jobs."""
+        action_id = int(action["id"])
+        clean_dom = canonical_domain(str(action.get("target_domain") or action.get("target_url") or ""))
+        now = utcnow()
+        v2 = (
+            payload_v2
+            if isinstance(payload_v2, ActionPayloadV2)
+            else ActionPayloadV2.model_validate(payload_v2)
+        )
+        cap = dict(capture_info or {})
+        events_list = list(auth_events or res.auth_events or [])
+        milestones = list(res.milestones or [])
+        stages_seen = {
+            str(m.get("stage") or "").strip().lower()
+            for m in milestones
+            if isinstance(m, dict) and m.get("stage")
+        }
+        last_stage = (
+            str(milestones[-1].get("stage") or "").strip().lower()
+            if milestones and isinstance(milestones[-1], dict)
+            else (v2.last_stage or "")
+        )
+        if res.rescued_from_checkpoint and not stages_seen and res.submitted:
+            stages_seen.add("completed")
+
+        resolved_result_url = res.result_url or res.extracted_url or res.profile_url
+        resolved_profile_url = res.profile_url or (
+            resolved_result_url
+            if v2.site_type
+            in {
+                SiteType.PROFILE_BACKLINK,
+                SiteType.PROFILE_CREATION,
+                SiteType.PACKAGE_REGISTRY,
+            }
+            else None
+        )
+        is_completed = (not dry_run) and (
+            bool(res.submitted)
+            or (
+                bool(res.rescued_from_checkpoint)
+                and bool(resolved_result_url)
+                and bool(stages_seen & {"completed", "profile_saved"})
+            )
+        )
+        has_auth_milestone = bool(
+            stages_seen & {"logged_in", "account_registered", "otp_verified", "profile_saved", "completed"}
+        )
+        reason_str = str(res.human_reason or "").strip().lower()
+        auth_confirmed = (is_completed or has_auth_milestone) and reason_str != "google_sso_login_required"
+
+        if res.requires_reciprocal_link:
+            new_status = BacklinkActionStatus.REJECTED.value
+            reason_val: str | None = "reciprocal_link_required"
+        elif is_completed:
+            new_status = BacklinkActionStatus.SUBMITTED.value
+            reason_val = None
+        elif res.needs_human_action:
+            new_status = BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
+            reason_val = (res.human_reason or "manual_verification")[:80]
+        elif dry_run:
+            new_status = str(action["status"])
+            reason_val = res.human_reason
+        else:
+            new_status = BacklinkActionStatus.FAILED.value
+            reason_val = res.error[:80] if res.error else "execution_incomplete"
+
+        if res.requires_reciprocal_link:
+            v2.requires_reciprocal_link = True
+        if self._is_suspected_ip_block(res):
+            v2.ip_block_suspected = True
+        if res.rescued_from_checkpoint:
+            v2.rescued_from_timeout = True
+        if milestones:
+            existing_ms = list(v2.milestones or [])
+            seen_ts = {(m.get("ts"), m.get("stage")) for m in existing_ms if isinstance(m, dict)}
+            for m in milestones:
+                if isinstance(m, dict) and (m.get("ts"), m.get("stage")) not in seen_ts:
+                    existing_ms.append(m)
+            v2.milestones = existing_ms[-50:]
+        if last_stage:
+            v2.last_stage = last_stage
+        eff_auth_raw = res.auth_method_used or cap.get("raw_auth_method") or cap.get("auth_method")
+        if eff_auth_raw:
+            v2.auth_method_used = str(eff_auth_raw)
+        eff_username = res.username_used or cap.get("username") or v2.auth_plan.account_identity.preferred_username
+        if eff_username:
+            v2.username_used = str(eff_username)
+        if resolved_profile_url:
+            v2.profile_url = resolved_profile_url
+
+        login_email = (
+            str(
+                cap.get("login_email")
+                or v2.auth_plan.account_identity.email
+                or v2.target_asset.support_email
+                or self._settings.owner_email
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        password_val = str(cap.get("password") or "") or None
+        cred_auth_method = self._normalize_credential_auth_method(
+            str(eff_auth_raw or "") or None,
+            has_password=bool(password_val),
+        )
+        acct_id = cap.get("workspace_account_id")
+
+        state_enc: str | None = None
+        creds_enc: str | None = None
+        pw_enc: bytes | None = None
+        if self._vault is not None:
+            if res.storage_state_json and res.storage_state_json.strip():
+                state_enc = self._vault.encrypt_json({"storage_state": res.storage_state_json}).decode("ascii")
+            if password_val:
+                creds_enc = self._vault.encrypt_json(
+                    {"username": eff_username or login_email, "password": password_val}
+                ).decode("ascii")
+                pw_enc = self._vault.encrypt_json({"value": password_val})
+
+        updated_action: dict[str, Any] | None = None
+        async with self._uow_factory() as uow:
+            final_result_url = action.get("result_url")
+            if not dry_run:
+                if new_status == BacklinkActionStatus.SUBMITTED.value:
+                    final_result_url = resolved_result_url or action.get("result_url") or action["target_url"]
+                elif resolved_result_url:
+                    final_result_url = resolved_result_url
+
+            updated_action = await uow.backlinks.update_fields(
+                action_id,
+                status=new_status,
+                payload_json=json.dumps(v2.model_dump(mode="json")),
+                screenshot_path=res.screenshot_path or action.get("screenshot_path"),
+                judgement_json=json.dumps(res.judgement) if res.judgement else action.get("judgement_json"),
+                result_url=final_result_url,
+                needs_human_reason=reason_val,
+                last_paused_url=(
+                    res.last_paused_url or action.get("last_paused_url")
+                    if new_status
+                    in {
+                        BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                        BacklinkActionStatus.FAILED.value,
+                    }
+                    else None
+                ),
+                otp_attempts_used=int(action.get("otp_attempts_used") or 0) + otp_polls,
+                retry_count=int(action.get("retry_count") or 0) + res.retry_count,
+                submitted_at=(
+                    now
+                    if new_status == BacklinkActionStatus.SUBMITTED.value
+                    else action.get("submitted_at")
+                ),
+                steps_taken=int(action.get("steps_taken") or 0) + res.steps_taken,
+                cost_usd=round(float(action.get("cost_usd") or 0.0) + res.cost_usd, 6),
+            )
+            for ev in events_list:
+                await uow.backlinks.append_log(action_id, ev)
+            await uow.backlinks.append_log(
+                action_id,
+                {
+                    "event": "browser_preview" if dry_run else "browser_execute",
+                    "status": new_status,
+                    "needs_human_reason": reason_val,
+                    "detected_fields": res.detected_fields,
+                    "extracted_url": resolved_result_url,
+                    "profile_url": resolved_profile_url,
+                    "auth_method_used": v2.auth_method_used,
+                    "username_used": v2.username_used,
+                    "rescued_from_checkpoint": res.rescued_from_checkpoint,
+                    "milestones": milestones,
+                    "summary": res.summary,
+                    "error": res.error,
+                },
+            )
+
+            if clean_dom and auth_confirmed:
+                if v2.db_commit_plan.mark_domain_logged_in:
+                    await uow.backlink_sessions.upsert_session(
+                        target_domain=clean_dom,
+                        workspace_account_id=acct_id,
+                        storage_state_enc=state_enc,
+                        portal_username=eff_username or login_email or None,
+                        portal_creds_enc=creds_enc,
+                        platform_name=v2.platform_name,
+                        profile_url=resolved_profile_url,
+                        logged_in_confirmed=True,
+                        profile_synced_at=now if (is_completed or resolved_profile_url) else None,
+                        expires_at=now + timedelta(hours=max(1, self._settings.browser_use_session_ttl_hours)),
+                        last_used_at=now,
+                    )
+                    td = await ensure_target_domain_in_uow(
+                        uow,
+                        clean_dom,
+                        funnel=str(action["funnel"]),
+                        display_name=v2.platform_name,
+                    )
+                    if td is not None and td.get("auth_state") != SiteAuthState.BLOCKED.value:
+                        td_updates: dict[str, Any] = {
+                            "auth_state": SiteAuthState.LOGGED_IN.value,
+                            "auto_run_supported": True,
+                            "auth_checked_at": now,
+                            "last_activity_at": now,
+                        }
+                        if is_completed and td.get("status") in {
+                            TargetDomainStatus.DISCOVERED.value,
+                            TargetDomainStatus.ACTIVE.value,
+                        }:
+                            td_updates["status"] = TargetDomainStatus.ENGAGED.value
+                        await uow.target_domains.update_fields(int(td["id"]), **td_updates)
+                if v2.db_commit_plan.save_credential_to_vault and login_email and not dry_run:
+                    td_cred = await ensure_target_domain_in_uow(
+                        uow,
+                        clean_dom,
+                        funnel=str(action["funnel"]),
+                        display_name=v2.platform_name,
+                    )
+                    if td_cred is not None:
+                        existing_cred = await uow.portal_credentials.find_by_domain_and_email(
+                            clean_dom, login_email
+                        )
+                        eff_platform = (
+                            v2.platform_name
+                            or (str(existing_cred.get("platform_name") or "") if existing_cred else "")
+                            or str(td_cred.get("display_name") or "")
+                            or clean_dom
+                        )[:120]
+                        saved_cred, _ = await uow.portal_credentials.upsert_credential(
+                            target_domain_id=int(td_cred["id"]),
+                            backlink_action_id=action_id,
+                            workspace_account_id=acct_id,
+                            domain=clean_dom,
+                            platform_name=eff_platform,
+                            portal_url=str(action["target_url"]),
+                            login_url=v2.entry_urls.login_url or str(action.get("last_paused_url") or action["target_url"]),
+                            profile_url=resolved_profile_url,
+                            auth_method=cred_auth_method,
+                            login_email=login_email,
+                            username=eff_username,
+                            password_enc=pw_enc,
+                            extra_meta={
+                                "funnel": action.get("funnel"),
+                                "action_id": action_id,
+                                "site_type": v2.site_type.value,
+                                "rescued_from_checkpoint": res.rescued_from_checkpoint,
+                            },
+                            verification_status=CredentialVerificationStatus.UNVERIFIED.value,
+                        )
+                        await uow.outbox.emit(
+                            "ws.broadcast",
+                            {"type": "credential.updated", "payload": saved_cred},
+                        )
+            elif clean_dom and res.needs_human_action and reason_str in _LOGIN_WALL_REASONS:
+                td = await uow.target_domains.get_by_domain(clean_dom)
+                if td is not None and td.get("auth_state") != SiteAuthState.BLOCKED.value:
+                    await uow.target_domains.update_fields(
+                        int(td["id"]),
+                        auth_state=SiteAuthState.LOGIN_REQUIRED.value,
+                        auto_run_supported=False,
+                        auth_checked_at=now,
+                    )
+
+            if new_status == BacklinkActionStatus.SUBMITTED.value:
+                await schedule_backlink_action_checks_in_uow(
+                    uow,
+                    action_id=action_id,
+                    submitted_at=now,
+                    days=v2.db_commit_plan.schedule_link_verify_days,
+                )
+            elif new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
+                await uow.outbox.emit(
+                    "telegram.alert",
+                    {
+                        "severity": "info",
+                        "title": f"Human Handoff Needed ({action['funnel']}): {action['target_domain']}",
+                        "details": (
+                            f"Action #{action_id} paused for '{reason_val}'. "
+                            "Open OAS Dashboard -> Backlink Funnels to finish."
+                        ),
+                    },
+                )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="backlink_action.previewed" if dry_run else "backlink_action.executed",
+                entity_type="backlink_action",
+                entity_id=action_id,
+                after={
+                    "status": new_status,
+                    "needs_human_reason": reason_val,
+                    "rescued_from_checkpoint": res.rescued_from_checkpoint,
+                },
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "backlink_action.updated", "payload": updated_action},
+            )
+
+        return updated_action or action
 
     async def _load_domain_session(
         self,
@@ -1488,6 +2129,7 @@ class BacklinkFunnelService:
         task_prompt: str,
         form_data: dict[str, Any],
         dry_run: bool,
+        payload_v2: ActionPayloadV2 | None = None,
         cdp_url: str | None = None,
         preferred_tab_id: str | None = None,
         capture_info: dict[str, Any] | None = None,
@@ -1496,11 +2138,20 @@ class BacklinkFunnelService:
         action_id = int(action["id"])
         target_domain = str(action["target_domain"])
         effective_cdp = cdp_url or self._browser_use.get_active_handoff_cdp_url(action_id)
+        otp_enabled_for_action = cfg.browser_use_otp_enabled and (
+            payload_v2.auth_plan.otp_broker.enabled if payload_v2 is not None else True
+        )
+        preferred_support_email = (
+            payload_v2.auth_plan.otp_broker.mailbox
+            or payload_v2.auth_plan.account_identity.email
+            if payload_v2 is not None
+            else str(form_data.get("support_email") or "")
+        )
         otp_account = None
-        if cfg.browser_use_otp_enabled and self._otp_broker is not None:
+        if otp_enabled_for_action and self._otp_broker is not None:
             otp_account = await self._otp_broker.resolve_otp_account(
                 preferred_label=cfg.browser_use_otp_account_label,
-                support_email=str(form_data.get("support_email") or "") or None,
+                support_email=preferred_support_email or None,
             )
 
         acct_id = otp_account.account_id if otp_account is not None else None
@@ -1516,7 +2167,12 @@ class BacklinkFunnelService:
         sensitive_data: dict[str, Any] | None = None
         new_portal_password: str | None = None
         new_portal_user: str | None = None
-        if not dry_run and cfg.browser_use_allow_password_signup:
+        allow_pw_signup = (
+            bool(payload_v2.auth_plan.allow_password_signup or cfg.browser_use_allow_password_signup)
+            if payload_v2 is not None
+            else cfg.browser_use_allow_password_signup
+        )
+        if not dry_run and allow_pw_signup:
             email_val = str(effective_form_data.get("support_email") or "").strip()
             if not portal_password and email_val and self._vault is not None:
                 portal_user = email_val
@@ -1546,11 +2202,17 @@ class BacklinkFunnelService:
             await self._shared_browser.acquire_bot_lease(
                 worker_id=bot_lease_worker_id, action_id=action_id
             )
-            bot_tab = await self._shared_browser.prepare_bot_tab_for_action(
-                action=action,
-                preferred_tab_id=preferred_tab_id,
-                actor_id="worker:backlinks",
-            )
+            try:
+                bot_tab = await self._shared_browser.prepare_bot_tab_for_action(
+                    action=action,
+                    preferred_tab_id=preferred_tab_id,
+                    actor_id="worker:backlinks",
+                )
+            except Exception:
+                await self._shared_browser.release_bot_lease(
+                    worker_id=bot_lease_worker_id, action_id=action_id
+                )
+                raise
             if isinstance(bot_tab, dict) and (bot_tab.get("id") or bot_tab.get("tab_id")):
                 bot_tab_id = str(bot_tab.get("id") or bot_tab.get("tab_id"))
                 if capture_info is not None:
@@ -1564,7 +2226,7 @@ class BacklinkFunnelService:
             cancel_cb = _cancel_check
 
         try:
-            if otp_account is not None and self._otp_broker is not None and cfg.browser_use_otp_enabled:
+            if otp_account is not None and self._otp_broker is not None and otp_enabled_for_action:
                 async with self._otp_broker.run_session(
                     action_id=action_id,
                     account=otp_account,
@@ -1582,6 +2244,7 @@ class BacklinkFunnelService:
                         enabled=cfg.browser_use_enabled,
                         headless=cfg.browser_use_headless,
                         form_data=effective_form_data,
+                        payload_v2=payload_v2,
                         storage_state_json=storage_state_json,
                         otp_broker_url=broker_url,
                         otp_bearer_token=bearer_token,
@@ -1606,6 +2269,7 @@ class BacklinkFunnelService:
                     enabled=cfg.browser_use_enabled,
                     headless=cfg.browser_use_headless,
                     form_data=effective_form_data,
+                    payload_v2=payload_v2,
                     storage_state_json=storage_state_json,
                     sensitive_data=sensitive_data,
                     cdp_url=effective_cdp,
@@ -1625,17 +2289,25 @@ class BacklinkFunnelService:
             workspace_account_id=acct_id,
             ttl_hours=self._settings.browser_use_session_ttl_hours,
             storage_state_json=res.storage_state_json,
-            portal_username=new_portal_user or portal_user,
+            portal_username=res.username_used or new_portal_user or portal_user,
             portal_password=new_portal_password,
         )
         if capture_info is not None:
+            pw_eff = new_portal_password or portal_password
             capture_info.update(
                 {
                     "login_email": str(effective_form_data.get("support_email") or "").strip()
                     or (otp_account.email_address if otp_account else self._settings.owner_email),
-                    "username": new_portal_user or portal_user or str(effective_form_data.get("handle") or "") or None,
-                    "password": new_portal_password or portal_password,
-                    "auth_method": "password" if (new_portal_password or portal_password) else "email_otp",
+                    "username": res.username_used
+                    or new_portal_user
+                    or portal_user
+                    or str(effective_form_data.get("handle") or "")
+                    or None,
+                    "password": pw_eff,
+                    "raw_auth_method": res.auth_method_used,
+                    "auth_method": self._normalize_credential_auth_method(
+                        res.auth_method_used, has_password=bool(pw_eff)
+                    ),
                     "workspace_account_id": acct_id,
                 }
             )
@@ -1660,6 +2332,7 @@ class BacklinkFunnelService:
         preferred_tab_id: str | None,
         action_verb: str,
         dry_run: bool,
+        payload_v2: ActionPayloadV2 | None = None,
     ) -> tuple[str | None, str]:
         """Resolve any existing bound persistent tab and build a non-destructive task prompt."""
         action_id = int(action["id"])
@@ -1680,12 +2353,20 @@ class BacklinkFunnelService:
         resuming_open_tab = bool(
             active_cdp or effective_preferred_tab_id or action.get("last_paused_url") or non_blank_bound
         )
-        if resuming_open_tab:
-            resume_at = (
-                (bound_url if non_blank_bound else None)
-                or action.get("last_paused_url")
-                or action["target_url"]
+        resume_at = (
+            (bound_url if non_blank_bound else None)
+            or action.get("last_paused_url")
+            or action["target_url"]
+        )
+        if payload_v2 is not None:
+            task = compile_browser_task_prompt(
+                payload_v2,
+                dry_run=dry_run,
+                resuming_tab=resuming_open_tab,
+                resume_url=str(resume_at),
             )
+            return effective_preferred_tab_id, task
+        if resuming_open_tab:
             mode_note = "preview/inspect without clicking final submit" if dry_run else action_verb
             task = (
                 f"Continue in the ALREADY-OPEN persistent live browser tab at {resume_at} "
@@ -1713,6 +2394,8 @@ class BacklinkFunnelService:
         *,
         actor_id: str = "dashboard:owner",
         actor_scope: str = "dashboard:write",
+        actor_scopes: set[str] | None = None,
+        is_auto_cycle: bool = False,
         correlation_id: str = "backlink-preview",
     ) -> dict[str, Any]:
         """Run sandboxed browser-use in dry_run mode to inspect form fields & capture screenshot."""
@@ -1723,6 +2406,17 @@ class BacklinkFunnelService:
             )
 
         cfg = await self._config_service.get_runtime_config()
+        eff_scopes = actor_scopes or {s.strip() for s in actor_scope.split(",") if s.strip()}
+        ctx = await self._build_policy_context(
+            action=action,
+            actor_id=actor_id,
+            actor_scopes=eff_scopes,
+            is_preview=True,
+            is_auto_cycle=is_auto_cycle,
+        )
+        preview_dec = GuardrailPolicyEngine.evaluate("backlink_action.preview", ctx, cfg)
+        if not preview_dec.allowed:
+            raise PolicyDeniedError(preview_dec.code, preview_dec.reason)
         if not cfg.browser_use_enabled:
             raise PolicyDeniedError(
                 "BROWSER_USE_DISABLED",
@@ -1780,8 +2474,14 @@ class BacklinkFunnelService:
             raise ValidationError("browser-use is not installed (`pip install 'oas[browser]'`)")
 
         kit = await self.get_brand_kit()
-        payload = dict(action.get("payload") or {})
-        form_data = self._build_browser_form_data(payload, kit)
+        payload_v2 = await self._normalize_action_payload(
+            dict(action.get("payload") or {}),
+            funnel=str(action["funnel"]),
+            target_url=str(action["target_url"]),
+            action_type=str(action["action_type"]),
+            kit=kit,
+        )
+        form_data = self._build_browser_form_data(payload_v2.model_dump(mode="json"), kit)
         preview_tab_id, task = await self._resolve_tab_and_prompt(
             action=action,
             form_data=form_data,
@@ -1789,69 +2489,43 @@ class BacklinkFunnelService:
             preferred_tab_id=None,
             action_verb="inspect and fill form fields",
             dry_run=True,
+            payload_v2=payload_v2,
         )
-        res, auth_events, otp_polls = await self._run_browser_with_session(
-            action=action,
-            cfg=cfg,
-            task_prompt=task,
-            form_data=form_data,
+        capture_info_preview: dict[str, Any] = {}
+        try:
+            res, auth_events, otp_polls = await self._run_browser_with_session(
+                action=action,
+                cfg=cfg,
+                task_prompt=task,
+                form_data=form_data,
+                dry_run=True,
+                payload_v2=payload_v2,
+                preferred_tab_id=preview_tab_id,
+                capture_info=capture_info_preview,
+            )
+        finally:
+            if self._shared_browser is not None:
+                resolved_preview_tab = str(capture_info_preview.get("bot_tab_id") or "") or preview_tab_id
+                with contextlib.suppress(Exception):
+                    await self._shared_browser.clear_tab_binding(
+                        tab_id=resolved_preview_tab,
+                        action_id=action_id,
+                        new_queue_state=None,
+                        close_if_surplus=True,
+                        actor_id=actor_id,
+                    )
+        updated = await self._commit_browser_outcome(
+            action,
+            payload_v2,
+            res,
+            auth_events=auth_events,
+            otp_polls=otp_polls,
+            capture_info=capture_info_preview,
             dry_run=True,
-            preferred_tab_id=preview_tab_id,
+            actor_id=actor_id,
+            actor_scope=actor_scope,
+            correlation_id=correlation_id,
         )
-        if res.requires_reciprocal_link:
-            payload["requires_reciprocal_link"] = True
-
-        new_status = action["status"]
-        if res.requires_reciprocal_link:
-            new_status = BacklinkActionStatus.REJECTED.value
-        elif res.needs_human_action:
-            new_status = BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
-
-        async with self._uow_factory() as uow:
-            updated = await uow.backlinks.update_fields(
-                action_id,
-                status=new_status,
-                payload_json=json.dumps(payload),
-                screenshot_path=res.screenshot_path or action.get("screenshot_path"),
-                judgement_json=json.dumps(res.judgement) if res.judgement else action.get("judgement_json"),
-                needs_human_reason=res.human_reason,
-                last_paused_url=(
-                    res.last_paused_url or action.get("last_paused_url")
-                    if res.needs_human_action
-                    else action.get("last_paused_url")
-                ),
-                otp_attempts_used=int(action.get("otp_attempts_used") or 0) + otp_polls,
-                retry_count=int(action.get("retry_count") or 0) + res.retry_count,
-                steps_taken=int(action.get("steps_taken") or 0) + res.steps_taken,
-                cost_usd=round(float(action.get("cost_usd") or 0.0) + res.cost_usd, 6),
-            )
-            for ev in auth_events:
-                await uow.backlinks.append_log(action_id, ev)
-            await uow.backlinks.append_log(
-                action_id,
-                {
-                    "event": "browser_preview",
-                    "success": res.success,
-                    "needs_human_action": res.needs_human_action,
-                    "human_reason": res.human_reason,
-                    "detected_fields": res.detected_fields,
-                    "summary": res.summary,
-                    "error": res.error,
-                },
-            )
-            await uow.audit.record(
-                correlation_id=correlation_id,
-                actor_id=actor_id,
-                actor_scope=actor_scope,
-                action="backlink_action.previewed",
-                entity_type="backlink_action",
-                entity_id=action_id,
-                after={"status": new_status, "needs_human_reason": res.human_reason},
-            )
-            await uow.outbox.emit(
-                "ws.broadcast",
-                {"type": "backlink_action.updated", "payload": updated},
-            )
         return (await self._enrich_actions([updated]))[0] if updated else action
 
     async def approve_action(
@@ -1863,18 +2537,32 @@ class BacklinkFunnelService:
         actor_id: str,
         actor_scopes: set[str],
         correlation_id: str,
+        is_auto_cycle: bool = False,
     ) -> dict[str, Any]:
         """Approve a BacklinkAction after GuardrailPolicyEngine checks and optionally queue execution."""
         action = await self.get_action(action_id)
         if payload_override:
-            merged_payload = {**dict(action.get("payload") or {}), **payload_override}
+            if payload_override.get("schema_version") == 2:
+                base_payload = payload_override
+            else:
+                base_payload = {**dict(action.get("payload") or {}), **payload_override}
+            payload_v2 = await self._normalize_action_payload(
+                base_payload,
+                funnel=str(action["funnel"]),
+                target_url=str(action["target_url"]),
+                action_type=str(action["action_type"]),
+            )
+            merged_payload = payload_v2.model_dump(mode="json")
             action["payload"] = merged_payload
         else:
             merged_payload = dict(action.get("payload") or {})
 
         cfg = await self._config_service.get_runtime_config()
         ctx = await self._build_policy_context(
-            action=action, actor_id=actor_id, actor_scopes=actor_scopes
+            action=action,
+            actor_id=actor_id,
+            actor_scopes=actor_scopes,
+            is_auto_cycle=is_auto_cycle,
         )
         decision = GuardrailPolicyEngine.evaluate("backlink_action.approve", ctx, cfg)
         if not decision.allowed:
@@ -1976,12 +2664,18 @@ class BacklinkFunnelService:
         correlation_id: str = "backlink-execute",
         cdp_url: str | None = None,
         preferred_tab_id: str | None = None,
+        is_auto_cycle: bool = False,
     ) -> dict[str, Any]:
         """Execute an approved BacklinkAction via GitHub API, BrowserUseAdapter, or Funnel Handlers."""
         action = await self.get_action(action_id)
         cfg = await self._config_service.get_runtime_config()
         scopes = actor_scopes or {"worker"}
-        ctx = await self._build_policy_context(action=action, actor_id=actor_id, actor_scopes=scopes)
+        ctx = await self._build_policy_context(
+            action=action,
+            actor_id=actor_id,
+            actor_scopes=scopes,
+            is_auto_cycle=is_auto_cycle,
+        )
         decision = GuardrailPolicyEngine.evaluate("backlink_action.execute", ctx, cfg)
         if not decision.allowed:
             raise PolicyDeniedError(decision.code, decision.reason)
@@ -2115,7 +2809,14 @@ class BacklinkFunnelService:
                 )
 
             kit = await self.get_brand_kit()
-            form_data = self._build_browser_form_data(payload, kit)
+            payload_v2 = await self._normalize_action_payload(
+                payload,
+                funnel=str(action["funnel"]),
+                target_url=str(action["target_url"]),
+                action_type=str(action["action_type"]),
+                kit=kit,
+            )
+            form_data = self._build_browser_form_data(payload_v2.model_dump(mode="json"), kit)
             action_verb = (
                 "create and fill out the brand/product profile"
                 if action["action_type"] == BacklinkActionType.PROFILE_CREATE.value
@@ -2128,6 +2829,7 @@ class BacklinkFunnelService:
                 preferred_tab_id=preferred_tab_id,
                 action_verb=action_verb,
                 dry_run=False,
+                payload_v2=payload_v2,
             )
             capture_info: dict[str, Any] = {}
             res, auth_events, otp_polls = await self._run_browser_with_session(
@@ -2136,111 +2838,47 @@ class BacklinkFunnelService:
                 task_prompt=task,
                 form_data=form_data,
                 dry_run=False,
+                payload_v2=payload_v2,
                 cdp_url=active_cdp,
                 preferred_tab_id=effective_preferred_tab_id,
                 capture_info=capture_info,
             )
-            if res.requires_reciprocal_link:
-                payload["requires_reciprocal_link"] = True
-                new_status = BacklinkActionStatus.REJECTED.value
-                reason_val: str | None = "reciprocal_link_required"
-            elif res.needs_human_action:
-                new_status = BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
-                reason_val = res.human_reason or "manual_verification"
-            elif res.submitted:
-                new_status = BacklinkActionStatus.SUBMITTED.value
-                reason_val = None
-            else:
-                new_status = BacklinkActionStatus.FAILED.value
-                reason_val = res.error[:80] if res.error else "execution_incomplete"
-
-            async with self._uow_factory() as uow:
-                updated = await uow.backlinks.update_fields(
-                    action_id,
-                    status=new_status,
-                    payload_json=json.dumps(payload),
-                    screenshot_path=res.screenshot_path or action.get("screenshot_path"),
-                    judgement_json=json.dumps(res.judgement) if res.judgement else action.get("judgement_json"),
-                    result_url=res.extracted_url or action.get("result_url") or action["target_url"],
-                    needs_human_reason=reason_val,
-                    last_paused_url=(
-                        res.last_paused_url or action.get("last_paused_url")
-                        if new_status
-                        in {
-                            BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
-                            BacklinkActionStatus.FAILED.value,
-                        }
-                        else None
-                    ),
-                    otp_attempts_used=int(action.get("otp_attempts_used") or 0) + otp_polls,
-                    retry_count=int(action.get("retry_count") or 0) + res.retry_count,
-                    submitted_at=now if new_status == BacklinkActionStatus.SUBMITTED.value else None,
-                    steps_taken=int(action.get("steps_taken") or 0) + res.steps_taken,
-                    cost_usd=round(float(action.get("cost_usd") or 0.0) + res.cost_usd, 6),
-                )
-                for ev in auth_events:
-                    await uow.backlinks.append_log(action_id, ev)
-                await uow.backlinks.append_log(
-                    action_id,
-                    {
-                        "event": "browser_execute",
-                        "status": new_status,
-                        "needs_human_reason": reason_val,
-                        "detected_fields": res.detected_fields,
-                        "extracted_url": res.extracted_url,
-                        "summary": res.summary,
-                        "error": res.error,
-                    },
-                )
-                if new_status == BacklinkActionStatus.SUBMITTED.value:
-                    await schedule_backlink_action_checks_in_uow(
-                        uow, action_id=action_id, submitted_at=now
-                    )
-                elif new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
-                    await uow.outbox.emit(
-                        "telegram.alert",
-                        {
-                            "severity": "info",
-                            "title": f"Human Handoff Needed ({action['funnel']}): {action['target_domain']}",
-                            "details": (
-                                f"Action #{action_id} paused for '{reason_val}'. "
-                                "Open OAS Dashboard -> Backlink Funnels to finish."
-                            ),
-                        },
-                    )
-                await uow.outbox.emit(
-                    "ws.broadcast",
-                    {"type": "backlink_action.updated", "payload": updated},
-                )
-            if (
-                self._credentials is not None
-                and updated is not None
-                and new_status in {BacklinkActionStatus.SUBMITTED.value, BacklinkActionStatus.NEEDS_HUMAN_ACTION.value}
-                and (
-                    action["action_type"]
-                    in {BacklinkActionType.PROFILE_CREATE.value, BacklinkActionType.DIRECTORY_SUBMIT.value}
-                    or bool(capture_info.get("password"))
-                    or bool(auth_events)
-                )
-            ):
-                await self._credentials.capture_from_backlink_action(
-                    action=updated,
-                    login_email=capture_info.get("login_email"),
-                    username=capture_info.get("username"),
-                    password=capture_info.get("password"),
-                    auth_method=capture_info.get("auth_method"),
-                    profile_url=res.extracted_url,
-                    workspace_account_id=capture_info.get("workspace_account_id"),
-                )
+            updated = await self._commit_browser_outcome(
+                action,
+                payload_v2,
+                res,
+                auth_events=auth_events,
+                otp_polls=otp_polls,
+                capture_info=capture_info,
+                dry_run=False,
+                actor_id=actor_id,
+                actor_scope=",".join(sorted(scopes)),
+                correlation_id=correlation_id,
+            )
+            new_status = str(updated["status"])
             resolved_tab_id = str(capture_info.get("bot_tab_id") or "") or effective_preferred_tab_id
             if self._shared_browser is not None:
                 if new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
-                    await self._shared_browser.clear_tab_binding(
-                        tab_id=resolved_tab_id,
-                        action_id=action_id,
-                        new_queue_state="awaiting_human",
-                        actor_id=actor_id,
+                    human_tabs = await self._shared_browser.get_human_bound_tab_ids()
+                    keep_bound = (
+                        resolved_tab_id in human_tabs
+                        or len(human_tabs) < int(self._settings.shared_browser_max_human_tabs)
                     )
+                    if keep_bound:
+                        await self._shared_browser.clear_tab_binding(
+                            tab_id=resolved_tab_id,
+                            action_id=action_id,
+                            new_queue_state="awaiting_human",
+                            actor_id=actor_id,
+                        )
+                    else:
+                        await self._shared_browser.clear_tab_binding(
+                            tab_id=resolved_tab_id,
+                            action_id=action_id,
+                            new_queue_state=None,
+                            close_if_surplus=True,
+                            actor_id=actor_id,
+                        )
                 elif new_status == BacklinkActionStatus.FAILED.value:
                     await self._shared_browser.clear_tab_binding(
                         tab_id=resolved_tab_id,
@@ -2252,6 +2890,8 @@ class BacklinkFunnelService:
                     await self._shared_browser.clear_tab_binding(
                         tab_id=resolved_tab_id,
                         action_id=action_id,
+                        new_queue_state=None,
+                        close_if_surplus=False,
                         actor_id=actor_id,
                     )
             return (await self._enrich_actions([updated]))[0] if updated else action
@@ -2599,6 +3239,14 @@ class BacklinkFunnelService:
         self._browser_use.clear_domain_profile(clean_dom)
         async with self._uow_factory() as uow:
             deleted = await uow.backlink_sessions.delete_by_domain(clean_dom)
+            td_row = await uow.target_domains.get_by_domain(clean_dom)
+            if td_row is not None and td_row.get("auth_state") == SiteAuthState.LOGGED_IN.value:
+                await uow.target_domains.update_fields(
+                    int(td_row["id"]),
+                    auth_state=SiteAuthState.LOGIN_REQUIRED.value,
+                    auto_run_supported=False,
+                    auth_checked_at=utcnow(),
+                )
             await uow.audit.record(
                 correlation_id=correlation_id,
                 actor_id=actor_id,
@@ -2843,9 +3491,14 @@ class BacklinkFunnelService:
                         aid,
                         actor_id=actor_id,
                         actor_scope=scope_str,
+                        actor_scopes=scopes,
+                        is_auto_cycle=True,
                         correlation_id=correlation_id,
                     )
                     previewed_count += 1
+                except PolicyDeniedError:
+                    # Leave unauthenticated/unclassified sites quietly in pending_approval queue
+                    continue
                 except Exception as exc:
                     preview_errors.append({"action_id": aid, "error": str(exc)})
 
@@ -2865,6 +3518,7 @@ class BacklinkFunnelService:
                         enqueue_execution=False,
                         actor_id=actor_id,
                         actor_scopes=scopes,
+                        is_auto_cycle=True,
                         correlation_id=correlation_id,
                     )
                     approved_count += 1
@@ -2888,9 +3542,12 @@ class BacklinkFunnelService:
                         aid,
                         actor_id=actor_id,
                         actor_scopes=scopes,
+                        is_auto_cycle=True,
                         correlation_id=correlation_id,
                     )
                     executed_count += 1
+                except PolicyDeniedError:
+                    continue
                 except Exception as exc:
                     exec_errors.append({"action_id": aid, "error": str(exc)})
 

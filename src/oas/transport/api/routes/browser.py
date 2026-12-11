@@ -195,6 +195,16 @@ async def navigate_shared_browser(
     )
 
 
+@router.post("/tabs/prune")
+async def prune_shared_browser_tabs(
+    request: Request,
+    principal: Principal = Depends(require_owner_browser_principal),
+) -> dict[str, Any]:
+    svc = get_container(request).shared_browser
+    reconciled = await svc.reconcile_tabs(actor_id=principal.sub)
+    return {"reconciled": reconciled, "status": await svc.get_status()}
+
+
 @router.post("/save-to-vault")
 async def save_browser_login_to_vault(
     body: SaveLoginToVaultRequest,

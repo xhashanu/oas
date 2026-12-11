@@ -212,6 +212,12 @@ export interface RuntimeConfig {
   funnel_auto_preview_enabled?: boolean;
   funnel_auto_execute_approved?: boolean;
   funnel_auto_approve_safe_directories?: boolean;
+  funnel_auto_run_logged_in_only?: boolean;
+  funnel_allow_public_no_login_auto?: boolean;
+  shared_browser_max_bot_tabs?: number;
+  shared_browser_max_human_tabs?: number;
+  shared_browser_tab_idle_ttl_seconds?: number;
+  shared_browser_reuse_bot_tab?: boolean;
 }
 
 export interface AuditItem {
@@ -626,6 +632,71 @@ export interface BacklinkBrowserSessionInfo {
   last_used_at: string | null;
 }
 
+export interface BacklinkPayloadPostContent {
+  platform?: string;
+  title?: string | null;
+  body_markdown?: string;
+  cta_url?: string | null;
+  canonical_url?: string | null;
+  hashtags?: string[];
+  include_link_in_first_comment?: boolean;
+}
+
+export interface BacklinkActionPayloadV2 {
+  schema_version?: number;
+  site_type?: string;
+  funnel?: string;
+  objective?: string;
+  entry_urls?: {
+    start_url?: string;
+    login_url?: string | null;
+    register_url?: string | null;
+    target_action_url?: string | null;
+  };
+  auth_plan?: {
+    preferred_methods?: string[];
+    google_sso_email?: string | null;
+    allow_registration?: boolean;
+    allow_password_signup?: boolean;
+    account_identity?: {
+      email?: string;
+      full_name?: string;
+      preferred_username?: string;
+      fallback_usernames?: string[];
+    };
+    otp_broker?: {
+      enabled?: boolean;
+      mailbox?: string | null;
+    };
+  };
+  target_asset?: {
+    brand_name?: string;
+    target_url?: string;
+    tool_slug?: string | null;
+    anchor_text?: string;
+    expected_rel?: string;
+    support_email?: string;
+  };
+  content?: {
+    tagline?: string;
+    short_bio?: string;
+    long_description?: string;
+    short_pitch?: string | null;
+    categories?: string[];
+    tags?: string[];
+    post_content?: BacklinkPayloadPostContent | null;
+  };
+  milestones?: Array<Record<string, unknown>>;
+  rescued_from_timeout?: boolean;
+  last_stage?: string | null;
+  auth_method_used?: string | null;
+  username_used?: string | null;
+  profile_url?: string | null;
+  requires_reciprocal_link?: boolean;
+  ip_block_suspected?: boolean;
+  [key: string]: unknown;
+}
+
 export interface BacklinkActionItem {
   id: number;
   prospect_id: number | null;
@@ -646,6 +717,10 @@ export interface BacklinkActionItem {
   otp_attempts_used?: number;
   retry_count?: number;
   domain_session?: BacklinkBrowserSessionInfo | null;
+  domain_id?: number | null;
+  domain_auth_state?: string;
+  domain_auto_run_supported?: boolean;
+  domain_blocked_reason?: string | null;
   interactive_handoff_available?: boolean;
   interactive_handoff_active?: boolean;
   steps_taken: number;
@@ -791,6 +866,88 @@ export interface SyncStatusResponse {
   };
 }
 
+export interface CurrentReleaseInfo {
+  tag?: string;
+  commit_sha?: string;
+  prev_tag?: string;
+  prev_sha?: string;
+  deployed_at_utc?: string;
+}
+
+export interface ReleaseHistoryEntry {
+  event: "deployed" | "pulled" | "rolled_back" | string;
+  source?: string;
+  mode?: string;
+  tag?: string;
+  branch?: string;
+  commit_sha?: string;
+  prev_tag?: string;
+  prev_sha?: string;
+  commits_pulled?: number;
+  actor_id?: string;
+  timestamp_utc: string;
+}
+
+export interface GitCommitEntry {
+  sha: string;
+  short_sha: string;
+  message: string;
+  author: string;
+  timestamp: string;
+}
+
+export interface UpdateTimelineItem {
+  id: string;
+  kind: "pending_commit" | "release_event" | "commit";
+  status: string;
+  title: string;
+  sha: string | null;
+  short_sha: string | null;
+  tag: string | null;
+  author: string;
+  timestamp: string;
+  is_head: boolean;
+}
+
+export interface SystemUpdateStatus {
+  app_version: string;
+  alembic_revision: string | null;
+  git_available: boolean;
+  branch: string | null;
+  detached: boolean;
+  head_sha: string | null;
+  head_short_sha: string | null;
+  head_message: string | null;
+  head_timestamp: string | null;
+  dirty: boolean;
+  dirty_files: string[];
+  origin_main_sha: string | null;
+  ahead_count: number;
+  behind_count: number;
+  current_release: CurrentReleaseInfo | null;
+  release_matches_head: boolean;
+  release_history: ReleaseHistoryEntry[];
+  pending_commits: GitCommitEntry[];
+  recent_commits: GitCommitEntry[];
+  timeline: UpdateTimelineItem[];
+}
+
+export interface PullMainResult {
+  already_up_to_date: boolean;
+  previous_sha: string;
+  new_sha: string;
+  commits_pulled: number;
+  changed_files_count: number;
+  migrations_changed: boolean;
+  deps_changed: boolean;
+  frontend_changed: boolean;
+  restart_recommended: boolean;
+  migrations_ran: boolean;
+  migrations_output: string | null;
+  vps_finish_command: string | null;
+  status: SystemUpdateStatus;
+}
+
 const JWT_STORAGE_KEY = "oas_session_jwt";
 
 export function getStoredJwt(): string | null {
@@ -898,6 +1055,15 @@ export const api = {
     }),
   getSyncStatus: () => request<SyncStatusResponse>("/system/sync-status"),
   getVerifierStatus: () => request<VerifierStatusResponse>("/system/verifier-status"),
+  getSystemUpdates: (limit = 25) =>
+    request<SystemUpdateStatus>(`/system/updates?limit=${limit}`),
+  checkSystemUpdates: (limit = 25) =>
+    request<SystemUpdateStatus>(`/system/updates/check?limit=${limit}`, { method: "POST" }),
+  pullMainBranch: (run_migrations = false) =>
+    request<PullMainResult>("/system/pull-main", {
+      method: "POST",
+      body: JSON.stringify({ run_migrations }),
+    }),
 
   listProspects: (params: {
     status?: string;
@@ -1656,6 +1822,11 @@ export const api = {
       `/backlinks/actions/${id}/approve`,
       { method: "POST", body: JSON.stringify(body ?? {}) }
     ),
+  updateBacklinkActionPayload: (id: number, payload: Record<string, unknown>) =>
+    request<BacklinkActionItem>(`/backlinks/actions/${id}/payload`, {
+      method: "PATCH",
+      body: JSON.stringify({ payload }),
+    }),
   rejectBacklinkAction: (id: number, reason?: string) =>
     request<BacklinkActionItem>(`/backlinks/actions/${id}/reject`, {
       method: "POST",
@@ -1812,6 +1983,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  pruneBrowserTabs: () =>
+    request<{ reconciled: Record<string, unknown>; status: SharedBrowserStatus }>(
+      "/browser/tabs/prune",
+      { method: "POST" }
+    ),
   getBrowserProxy: () => request<BrowserProxyConfig>("/browser/proxy"),
   updateBrowserProxy: (body: {
     enabled: boolean;
@@ -1849,6 +2025,9 @@ export const api = {
   listDomains: (params?: {
     status?: string;
     site_type?: string;
+    auth_state?: string;
+    auto_run_supported?: boolean;
+    include_blocked?: boolean;
     search?: string;
     preset?: string;
     limit?: number;
@@ -1857,6 +2036,11 @@ export const api = {
     const sp = new URLSearchParams();
     if (params?.status) sp.set("status", params.status);
     if (params?.site_type) sp.set("site_type", params.site_type);
+    if (params?.auth_state) sp.set("auth_state", params.auth_state);
+    if (params?.auto_run_supported !== undefined) {
+      sp.set("auto_run_supported", String(params.auto_run_supported));
+    }
+    if (params?.include_blocked) sp.set("include_blocked", "true");
     if (params?.search) sp.set("search", params.search);
     if (params?.preset) sp.set("preset", params.preset);
     if (params?.limit) sp.set("limit", String(params.limit));
@@ -1864,6 +2048,10 @@ export const api = {
     const q = sp.toString();
     return request<ListDomainsResponse>(`/domains${q ? `?${q}` : ""}`);
   },
+  resolveProspectDomain: (prospectId: number) =>
+    request<{ prospect_id: number; target_domain_id: number; domain: string }>(
+      `/prospects/${prospectId}/domain`
+    ),
   createDomain: (body: {
     domain: string;
     display_name?: string;
@@ -1896,6 +2084,41 @@ export const api = {
   verifyDomainLinks: (domainId: number) =>
     request<{ domain: TargetDomainItem; results: Record<string, unknown> }>(
       `/domains/${domainId}/verify-links`,
+      { method: "POST" }
+    ),
+  classifyDomain: (
+    domainId: number,
+    body: {
+      auth_state?: string;
+      auto_run_supported?: boolean;
+      site_type?: string;
+      notes?: string | null;
+    }
+  ) =>
+    request<TargetDomainItem>(`/domains/${domainId}/classification`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  omitDomain: (
+    domainId: number,
+    body?: { reason?: string; notes?: string | null }
+  ) =>
+    request<OmitDomainResponse>(`/domains/${domainId}/omit`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  omitDomainByName: (body: {
+    domain_or_url: string;
+    reason?: string;
+    notes?: string | null;
+  }) =>
+    request<OmitDomainResponse>("/domains/omit-by-name", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  restoreDomain: (domainId: number) =>
+    request<{ domain: TargetDomainItem; suppression_removed: boolean }>(
+      `/domains/${domainId}/restore`,
       { method: "POST" }
     ),
 
@@ -1989,6 +2212,10 @@ export interface TargetDomainItem {
   display_name: string | null;
   site_type: "directory" | "edu" | "blog" | "github" | "media" | "saas" | "website" | string;
   status: "discovered" | "active" | "engaged" | "won" | "suppressed" | string;
+  auth_state?: "unclassified" | "logged_in" | "public_supported" | "login_required" | "blocked" | string;
+  auto_run_supported?: boolean;
+  blocked_reason?: string | null;
+  auth_checked_at?: string | null;
   priority_score: number;
   tags: string[];
   notes: string | null;
@@ -2029,7 +2256,18 @@ export interface ListDomainsResponse {
     total_domains: number;
     domains_with_live_links: number;
     by_status: Record<string, number>;
+    by_auth_state?: Record<string, number>;
   };
+}
+
+export interface OmitDomainResponse {
+  domain: TargetDomainItem;
+  disqualified_prospects: number;
+  cancelled_drafts: number;
+  rejected_actions: number;
+  cancelled_jobs: number;
+  cancel_requested: number;
+  closed_tabs: string[];
 }
 
 export interface NextBestPlay {
@@ -2257,6 +2495,13 @@ export interface SharedBrowserStatus {
   tabs: SharedBrowserTab[];
   active_tab: SharedBrowserTab | null;
   tab_bindings?: Record<string, SharedBrowserTabBinding>;
+  tab_budget?: {
+    bot_tabs_open: number;
+    human_tabs_open: number;
+    max_bot_tabs: number;
+    max_human_tabs: number;
+    total_tabs_open: number;
+  };
   logged_in_domains: Array<BacklinkBrowserSessionInfo & {
     platform_name?: string | null;
     profile_url?: string | null;

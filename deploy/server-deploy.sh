@@ -274,6 +274,7 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
 fi
 
 STATE_FILE="$STATE_DIR/current_release.json"
+HISTORY_FILE="$STATE_DIR/release_history.jsonl"
 PREV_SHA="$(git rev-parse HEAD)"
 PREV_TAG=""
 if [ -f "$STATE_FILE" ]; then
@@ -364,6 +365,27 @@ rollback_on_failure() {
     "$VENV_PY" -m pip install --no-deps -e "$DEPLOY_DIR" >/dev/null 2>&1
   fi
   restart_services
+  python3 - "$HISTORY_FILE" "$TARGET_TAG" "$TARGET_SHA" "$PREV_TAG" "$PREV_SHA" "$DEPLOY_MODE" <<'PY' || true
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+history_file, tag, sha, prev_tag, prev_sha, mode = sys.argv[1:]
+p = Path(history_file)
+p.parent.mkdir(parents=True, exist_ok=True)
+entry = {
+    "event": "rolled_back",
+    "source": "server-deploy",
+    "mode": mode,
+    "tag": tag,
+    "commit_sha": sha,
+    "prev_tag": prev_tag,
+    "prev_sha": prev_sha,
+    "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+with p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+PY
   notify_telegram "OAS deploy FAILED for $TARGET_TAG; rolled back to $PREV_SHA (${PREV_TAG:-unknown})." 1
   set -e
 }
@@ -471,20 +493,38 @@ verify_health
 
 ROLLBACK_NEEDED=0
 
-python3 - "$STATE_FILE" "$TARGET_TAG" "$TARGET_SHA" "$PREV_TAG" "$PREV_SHA" <<'PY'
+python3 - "$STATE_FILE" "$HISTORY_FILE" "$TARGET_TAG" "$TARGET_SHA" "$PREV_TAG" "$PREV_SHA" "$DEPLOY_MODE" <<'PY'
 import json, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-state_file, tag, sha, prev_tag, prev_sha = sys.argv[1:]
+state_file, history_file, tag, sha, prev_tag, prev_sha, mode = sys.argv[1:]
+now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 payload = {
     "tag": tag,
     "commit_sha": sha,
     "prev_tag": prev_tag,
     "prev_sha": prev_sha,
-    "deployed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "deployed_at_utc": now_utc,
 }
-Path(state_file).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+state_path = Path(state_file)
+state_path.parent.mkdir(parents=True, exist_ok=True)
+state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+hist_path = Path(history_file)
+hist_path.parent.mkdir(parents=True, exist_ok=True)
+entry = {
+    "event": "deployed",
+    "source": "server-deploy",
+    "mode": mode,
+    "tag": tag,
+    "commit_sha": sha,
+    "prev_tag": prev_tag,
+    "prev_sha": prev_sha,
+    "timestamp_utc": now_utc,
+}
+with hist_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
 PY
 
 # Keep the most recent 5 DB and static backups

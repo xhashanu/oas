@@ -480,3 +480,68 @@ async def test_backlinks_profile_making_automation_retry_and_free_browse(
                 json={"funnels": [BacklinkFunnel.BRAND_PROFILE.value]},
             )
             assert denied.status_code == 403
+
+            # Actionable payload v2 creation + PATCH /actions/{id}/payload editing + sanitization
+            with patch(
+                "oas.services.backlink_funnel_service.resolve_and_validate_host",
+                side_effect=_fake_resolve,
+            ):
+                v2_prep = await client.post(
+                    "/api/v1/backlinks/actions",
+                    headers=agent_headers,
+                    json={
+                        "funnel": BacklinkFunnel.BRAND_PROFILE.value,
+                        "action_type": BacklinkActionType.PROFILE_CREATE.value,
+                        "target_url": "https://www.linkedin.com/feed/",
+                        "tool_slug": "oas-backlink-funnels",
+                        "site_type": "social_post",
+                        "post_content": {
+                            "platform": "linkedin",
+                            "title": "Zero-Signup Utilities",
+                            "body_markdown": "Built 118k+ client-side utilities at Toolbox24.",
+                            "cta_url": "https://toolbox24.org",
+                            "hashtags": ["#WebDev", "#DevTools"],
+                        },
+                        "payload": {"tool_slug": "oas-backlink-funnels"},
+                    },
+                )
+            assert v2_prep.status_code == 200
+            v2_action = v2_prep.json()["action"]
+            v2_id = int(v2_action["id"])
+            v2_payload = v2_action["payload"]
+            assert v2_payload["schema_version"] == 2
+            assert v2_payload["site_type"] == "social_post"
+            assert v2_payload["target_asset"]["target_url"] == "https://toolbox24.org"
+            assert v2_payload["target_asset"]["tool_slug"] is None
+            assert (
+                v2_payload["content"]["post_content"]["body_markdown"]
+                == "Built 118k+ client-side utilities at Toolbox24."
+            )
+
+            # Agent cannot call dashboard-scoped payload editor
+            agent_patch_denied = await client.patch(
+                f"/api/v1/backlinks/actions/{v2_id}/payload",
+                headers=agent_headers,
+                json={"payload": v2_payload},
+            )
+            assert agent_patch_denied.status_code == 403
+
+            # Owner updates copy via PATCH /actions/{id}/payload
+            updated_raw_payload = dict(v2_payload)
+            updated_raw_payload["content"] = {
+                **dict(v2_payload["content"]),
+                "post_content": {
+                    **dict(v2_payload["content"]["post_content"]),
+                    "body_markdown": "Updated privacy-first copy for LinkedIn.",
+                },
+            }
+            patch_resp = await client.patch(
+                f"/api/v1/backlinks/actions/{v2_id}/payload",
+                headers=dash_headers,
+                json={"payload": updated_raw_payload},
+            )
+            assert patch_resp.status_code == 200
+            assert (
+                patch_resp.json()["payload"]["content"]["post_content"]["body_markdown"]
+                == "Updated privacy-first copy for LinkedIn."
+            )

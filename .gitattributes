@@ -4,3 +4,4 @@
 *.timer text eol=lf
 .github/workflows/*.yml text eol=lf
 *.ps1 text eol=crlf
+graphify-out/graph.json merge=graphify

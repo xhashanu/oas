@@ -975,14 +975,34 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         funnel: str,
         action_type: str,
         target_url: str,
-        payload_json: str = "{}",
+        payload_json: dict[str, Any] | str = "{}",
         prospect_id: int | None = None,
         tool_slug: str | None = None,
+        site_type: str | None = None,
+        post_content_json: dict[str, Any] | str | None = None,
     ) -> str:
         """Propose a multi-funnel backlink action in pending_approval (agent cannot self-approve)."""
-        parsed_payload = json.loads(payload_json or "{}")
+        parsed_payload = (
+            dict(payload_json)
+            if isinstance(payload_json, dict)
+            else json.loads(payload_json or "{}")
+        )
         if not isinstance(parsed_payload, dict):
             raise ValidationError("payload_json must decode to a JSON object")
+        if site_type:
+            parsed_payload["site_type"] = site_type
+        if post_content_json:
+            parsed_post = (
+                dict(post_content_json)
+                if isinstance(post_content_json, dict)
+                else json.loads(post_content_json)
+            )
+            if not isinstance(parsed_post, dict):
+                raise ValidationError("post_content_json must decode to a JSON object")
+            raw_content = parsed_payload.get("content")
+            content_block = dict(raw_content) if isinstance(raw_content, dict) else {}
+            content_block["post_content"] = parsed_post
+            parsed_payload["content"] = content_block
         res = await container.backlinks.create_manual_action(
             funnel=funnel,
             action_type=action_type,
@@ -1170,15 +1190,19 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
     async def domains_list(
         status: str = "all",
         site_type: str = "all",
+        auth_state: str = "all",
+        include_blocked: bool = False,
         search: str | None = None,
         preset: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> str:
-        """List canonical target_domains with multi-funnel stats, live link counts, and saved profile counts."""
+        """List canonical target_domains with auth_state, multi-funnel stats, live link counts, and saved profile counts."""
         res = await container.domains.list_domains(
             status=status,
             site_type=site_type,
+            auth_state=auth_state,
+            include_blocked=include_blocked,
             search=search,
             preset=preset,
             limit=max(1, min(limit, 200)),
@@ -1190,6 +1214,43 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
     async def domain_360(domain_id: int) -> str:
         """Read full Domain 360° intelligence: achieved wins, Next Best Plays, opportunities, contacts, and timeline (no plaintext secrets)."""
         return _json_dumps(await container.domains.get_domain_360(domain_id))
+
+    @safe_tool()
+    async def domain_classify(
+        domain_id: int,
+        auth_state: str | None = None,
+        site_type: str | None = None,
+        notes: str | None = None,
+    ) -> str:
+        """Flag/downgrade a domain's auth_state ('login_required' or 'unclassified'); owner approval required to enable auto-run or logged_in."""
+        res = await container.domains.classify_domain(
+            domain_id,
+            auth_state=auth_state,
+            auto_run_supported=None,
+            site_type=site_type,
+            notes=notes,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-domain-classify"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def domain_omit(
+        domain_or_url: str,
+        reason: str = "ip_blocked",
+        notes: str | None = None,
+    ) -> str:
+        """Omit & discard an IP-blocked, broken, or unwanted domain across suppression, queues, and browser tabs."""
+        res = await container.domains.omit_and_discard_domain(
+            domain_or_url=domain_or_url,
+            reason=reason,
+            notes=notes,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-domain-omit"),
+        )
+        return _json_dumps(res)
 
     @safe_tool()
     async def credentials_list(

@@ -104,18 +104,22 @@ async def schedule_backlink_action_checks_in_uow(
     *,
     action_id: int,
     submitted_at: datetime | None = None,
+    days: tuple[int, ...] | list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Idempotently schedule +3d, +14d, and +30d link_verify jobs for a submitted BacklinkAction."""
+    check_days = tuple(int(d) for d in days if int(d) > 0) if days else _LINK_CHECK_DAYS
+    if not check_days:
+        check_days = _LINK_CHECK_DAYS
     base_now = (submitted_at or utcnow()).replace(tzinfo=None)
     existing = await uow.backlinks.get_by_id(action_id)
     if existing is not None:
         await uow.backlinks.update_fields(
             action_id,
-            link_next_check_at=base_now + timedelta(days=3),
+            link_next_check_at=base_now + timedelta(days=check_days[0]),
         )
 
     scheduled_jobs: list[dict[str, Any]] = []
-    for day in _LINK_CHECK_DAYS:
+    for day in check_days:
         job, _ = await uow.jobs.enqueue(
             job_type="link_verify",
             payload_json=json.dumps({"backlink_action_id": action_id, "checkpoint_day": day}),

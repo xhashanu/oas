@@ -57,6 +57,12 @@ class ConfigService:
                     "funnel_auto_discover_enabled",
                     "funnel_auto_preview_enabled",
                     "funnel_auto_execute_approved",
+                    "funnel_auto_run_logged_in_only",
+                    "funnel_allow_public_no_login_auto",
+                    "shared_browser_max_bot_tabs",
+                    "shared_browser_max_human_tabs",
+                    "shared_browser_tab_idle_ttl_seconds",
+                    "shared_browser_reuse_bot_tab",
                 ):
                     if cfg_key not in raw:
                         raw[cfg_key] = getattr(self._settings, cfg_key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import shutil
@@ -482,9 +483,13 @@ class HermesBrowserDriver:
             )
 
         await self._prune_idle_sessions()
-        if len(self._sessions) >= self.MAX_ACTIVE_SESSIONS:
+        eff_max_sessions = max(
+            1,
+            min(self.MAX_ACTIVE_SESSIONS, int(self._settings.shared_browser_max_bot_tabs)),
+        )
+        if len(self._sessions) >= eff_max_sessions:
             raise ConflictError(
-                "Maximum concurrent Hermes browser sessions reached; close an existing session first"
+                f"Maximum concurrent Hermes browser sessions ({eff_max_sessions}) reached; close an existing session first"
             )
 
         normalized_url, url_host, port = validate_http_url(url)
@@ -539,9 +544,34 @@ class HermesBrowserDriver:
             )
             session.worker_id = worker_id
             try:
-                tab_info = await self._shared_browser_manager.prepare_bot_tab(
-                    target_url=normalized_url
+                excluded_tab_ids = {
+                    s.tab_id for s in self._sessions.values() if not s.closed and s.tab_id
+                }
+                other_bound = await self._shared_browser_service.get_other_bound_tab_ids(
+                    action_id=action_id or 0
                 )
+                human_tab_ids = await self._shared_browser_service.get_human_bound_tab_ids()
+                excluded_tab_ids |= other_bound
+                try:
+                    prep_params: set[str] = set(
+                        inspect.signature(self._shared_browser_manager.prepare_bot_tab).parameters
+                    )
+                except (TypeError, ValueError):
+                    prep_params = set()
+                prep_kwargs: dict[str, Any] = {"target_url": normalized_url}
+                if "excluded_tab_ids" in prep_params:
+                    prep_kwargs["excluded_tab_ids"] = excluded_tab_ids
+                if "max_bot_tabs" in prep_params:
+                    prep_kwargs["max_bot_tabs"] = eff_max_sessions
+                if "human_tab_ids" in prep_params:
+                    prep_kwargs["human_tab_ids"] = human_tab_ids
+                if "active_bot_tab_ids" in prep_params:
+                    prep_kwargs["active_bot_tab_ids"] = {
+                        s.tab_id for s in self._sessions.values() if not s.closed and s.tab_id
+                    }
+                if "reuse_bot_tab" in prep_params:
+                    prep_kwargs["reuse_bot_tab"] = bool(self._settings.shared_browser_reuse_bot_tab)
+                tab_info = await self._shared_browser_manager.prepare_bot_tab(**prep_kwargs)
                 session.tab_id = str(tab_info.get("id") or "") or None
                 if storage_state_json:
                     await self._shared_browser_manager.restore_tab_session(
@@ -562,6 +592,15 @@ class HermesBrowserDriver:
                         tab_id=session.tab_id,
                     )
             except Exception:
+                if session.tab_id and self._shared_browser_service is not None:
+                    try:
+                        await self._shared_browser_service.release_bot_tab(
+                            session.tab_id,
+                            close_if_surplus=True,
+                            actor_id=worker_id,
+                        )
+                    except Exception:
+                        pass
                 await self._shared_browser_service.release_bot_lease(
                     worker_id=worker_id,
                     action_id=action_id or 0,
@@ -1106,14 +1145,31 @@ class HermesBrowserDriver:
                     "hermes_close_state_export_failed", session_id=session_id, error=str(exc)
                 )
         finally:
+            self._sessions.pop(session_id, None)
             if session.mode == "shared" and self._shared_browser_service is not None:
+                still_used_by_hermes = any(
+                    not s.closed and s.tab_id == session.tab_id for s in self._sessions.values()
+                )
+                if session.tab_id and not still_used_by_hermes:
+                    try:
+                        await self._shared_browser_service.release_bot_tab(
+                            session.tab_id,
+                            close_if_surplus=True,
+                            actor_id=session.worker_id or f"bot:hermes:{session_id}",
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "hermes_close_release_tab_failed",
+                            session_id=session_id,
+                            tab_id=session.tab_id,
+                            error=str(exc),
+                        )
                 await self._shared_browser_service.release_bot_lease(
                     worker_id=session.worker_id or f"bot:hermes:{session_id}",
                     action_id=session.action_id or 0,
                 )
             elif session.mode == "isolated":
                 await self._teardown_isolated_session(session)
-            self._sessions.pop(session_id, None)
 
         return {
             "session_id": session_id,
