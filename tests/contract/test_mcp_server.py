@@ -663,3 +663,36 @@ async def test_mcp_backlinks_action_prepare_supports_site_type_and_post_content(
     assert payload["target_asset"]["target_url"] == "https://toolbox24.org"
     assert payload["target_asset"]["tool_slug"] is None
     assert payload["content"]["post_content"]["canonical_url"] == "https://toolbox24.org/blog/converters"
+
+    aid = int(action_data["id"])
+    # Refresh single payload via MCP
+    refreshed = _extract_tool_json(
+        await mcp.call_tool(
+            "backlinks_action_refresh_payload",
+            {"action_id": aid, "regenerate": True},
+        )
+    )
+    assert refreshed["payload"]["schema_version"] == 2
+
+    # Bulk refresh old payloads via MCP
+    bulk_ref = _extract_tool_json(
+        await mcp.call_tool(
+            "backlinks_actions_refresh_old_payloads",
+            {"only_legacy_v1": False, "regenerate": False},
+        )
+    )
+    assert bulk_ref["updated_count"] >= 1
+
+    # Start over pipeline via MCP (resets status -> pending_approval cleanly)
+    async with container.uow_factory() as uow:
+        await uow.backlinks.update_fields(aid, status="failed", needs_human_reason="timeout")
+    restarted = _extract_tool_json(
+        await mcp.call_tool(
+            "backlinks_action_start_over",
+            {"action_id": aid, "regenerate_payload": True, "clear_domain_session": False},
+        )
+    )
+    assert restarted["previous_status"] == "failed"
+    assert restarted["target_status"] == "pending_approval"
+    assert restarted["action"]["status"] == "pending_approval"
+    assert restarted["action"]["needs_human_reason"] is None

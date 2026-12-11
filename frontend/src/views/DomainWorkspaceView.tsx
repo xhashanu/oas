@@ -152,6 +152,7 @@ export function DomainWorkspaceView({
   const [inspectedAction, setInspectedAction] = useState<BacklinkActionItem | null>(null);
   const [payloadDraft, setPayloadDraft] = useState("{}");
   const [savingPayload, setSavingPayload] = useState(false);
+  const [regeneratingPayload, setRegeneratingPayload] = useState(false);
 
   // Omit & Discard confirmation modal
   const [showOmitDialog, setShowOmitDialog] = useState(false);
@@ -348,6 +349,52 @@ export function DomainWorkspaceView({
       onNotify(err instanceof Error ? err.message : "Failed to save payload", "error");
     } finally {
       setSavingPayload(false);
+    }
+  };
+
+  const handleRegeneratePayload = async (siteType?: string) => {
+    if (!inspectedAction) return;
+    setRegeneratingPayload(true);
+    try {
+      const updated = await api.refreshBacklinkActionPayload(inspectedAction.id, {
+        regenerate: true,
+        site_type: siteType || undefined,
+      });
+      setInspectedAction(updated);
+      setPayloadDraft(JSON.stringify(updated.payload ?? {}, null, 2));
+      onNotify(`Generated fresh v2 payload for action #${updated.id}`);
+      await load();
+      onDomainUpdated();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to regenerate payload", "error");
+    } finally {
+      setRegeneratingPayload(false);
+    }
+  };
+
+  const handleStartOverAction = async (actionId: number, clearSession = false) => {
+    setBusyActionId(actionId);
+    try {
+      const res = await api.startOverBacklinkAction(actionId, {
+        target_status: "pending_approval",
+        regenerate_payload: true,
+        clear_domain_session: clearSession,
+        enqueue_execution: false,
+      });
+      if (inspectedAction?.id === actionId) {
+        setInspectedAction(res.action);
+        setPayloadDraft(JSON.stringify(res.action.payload ?? {}, null, 2));
+      }
+      onNotify(
+        `Reset action #${actionId} (${res.previous_status} -> pending_approval) with fresh v2 payload` +
+          (clearSession ? " and cleared domain session" : "")
+      );
+      await load();
+      onDomainUpdated();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Start over failed", "error");
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -1026,6 +1073,14 @@ export function DomainWorkspaceView({
                                         label="Inspect Payload"
                                         onClick={() => void handleInspectAction(act.id)}
                                       />
+                                      <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        isLoading={busyActionId === act.id}
+                                        icon={<Icon icon={RotateCcw} size="xsm" />}
+                                        label="Start Over"
+                                        onClick={() => void handleStartOverAction(act.id, false)}
+                                      />
                                       {(act.action_type === "browser_form" ||
                                         act.action_type === "directory_submit" ||
                                         act.action_type === "profile_create") &&
@@ -1648,22 +1703,45 @@ export function DomainWorkspaceView({
       >
         {inspectedAction && (
           <VStack gap={4}>
-            <HStack gap={1.5} align="center" wrap="wrap">
-              <Badge variant="info" label={inspectedAction.funnel} />
-              <StatusBadge status={inspectedAction.status} />
-              {inspectedAction.rel_attribute && (
-                <StatusBadge status={inspectedAction.rel_attribute} />
-              )}
-              {inspectedAction.result_url && (
-                <Link
-                  href={normalizeExternalHttpUrl(inspectedAction.result_url) ?? inspectedAction.result_url}
-                  isExternalLink
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Open Result URL
-                </Link>
-              )}
+            <HStack justify="between" gap={2} align="center" wrap="wrap">
+              <HStack gap={1.5} align="center" wrap="wrap">
+                <Badge variant="info" label={inspectedAction.funnel} />
+                <StatusBadge status={inspectedAction.status} />
+                {inspectedAction.rel_attribute && (
+                  <StatusBadge status={inspectedAction.rel_attribute} />
+                )}
+                {inspectedAction.result_url && (
+                  <Link
+                    href={normalizeExternalHttpUrl(inspectedAction.result_url) ?? inspectedAction.result_url}
+                    isExternalLink
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Open Result URL
+                  </Link>
+                )}
+              </HStack>
+              <HStack gap={1.5} align="center" wrap="wrap">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isLoading={busyActionId === inspectedAction.id}
+                  icon={<Icon icon={RotateCcw} size="xsm" />}
+                  label="Start Over"
+                  onClick={() => void handleStartOverAction(inspectedAction.id, false)}
+                />
+                {(inspectedAction.domain_session?.has_storage_state ||
+                  inspectedAction.domain_session?.has_portal_creds) && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={busyActionId === inspectedAction.id}
+                    icon={<Icon icon={RotateCcw} size="xsm" />}
+                    label="Start Over + Clear Session"
+                    onClick={() => void handleStartOverAction(inspectedAction.id, true)}
+                  />
+                )}
+              </HStack>
             </HStack>
 
             <ActionPayloadInspector
@@ -1671,7 +1749,9 @@ export function DomainWorkspaceView({
               payloadDraft={payloadDraft}
               onPayloadDraftChange={setPayloadDraft}
               onSavePayload={handleSavePayload}
+              onRegeneratePayload={handleRegeneratePayload}
               isSaving={savingPayload}
+              isRegenerating={regeneratingPayload}
             />
           </VStack>
         )}

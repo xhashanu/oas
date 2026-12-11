@@ -553,7 +553,11 @@ def infer_entry_urls(
     defaults = domain_defaults.get(dom, {})
 
     start_url = str(entry_in.get("start_url") or cleaned_target).strip()
-    if dom == "pypi.org" and site_type == SiteType.PROFILE_BACKLINK and start_url.rstrip("/") == "https://pypi.org/account/register":
+    if (
+        dom == "pypi.org"
+        and site_type in {SiteType.PROFILE_BACKLINK, SiteType.PACKAGE_REGISTRY}
+        and start_url.rstrip("/") == "https://pypi.org/account/register"
+    ):
         start_url = "https://pypi.org/manage/account/"
 
     login_url = str(entry_in.get("login_url") or payload.get("login_url") or defaults.get("login_url") or "").strip() or None
@@ -617,6 +621,65 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+_REGENERATE_PRESERVED_KEYS = frozenset(
+    {
+        "platform_name",
+        "directory_name",
+        "registry_name",
+        "portal_name",
+        "partner_title",
+        "article_title",
+        "repository_name",
+        "requires_reciprocal_link",
+        "draft",
+        "gsc_indexed_days",
+        "embed_html",
+        "source_page_url",
+        "page_title",
+        "contact_form_url",
+        "broken_url",
+        "repo_slug",
+        "file_path",
+        "branch_name",
+        "entry_markdown",
+        "pr_title",
+        "pr_body",
+        "contributing_excerpt",
+        "checklist",
+        "dataset_title",
+        "license",
+    }
+)
+
+
+def _strip_for_regeneration(
+    raw: dict[str, Any],
+    *,
+    catalog: Any = None,
+    explicit_site_type: str | None = None,
+) -> dict[str, Any]:
+    """Keep only structural discovery context so a fresh ActionPayloadV2 is rebuilt from live config."""
+    preserved: dict[str, Any] = {
+        k: raw[k] for k in _REGENERATE_PRESERVED_KEYS if k in raw and raw[k] is not None
+    }
+    if not preserved.get("platform_name"):
+        for alias in ("directory_name", "registry_name", "portal_name", "partner_title", "article_title", "repository_name"):
+            val = raw.get(alias)
+            if isinstance(val, str) and val.strip():
+                preserved["platform_name"] = val.strip()
+                break
+
+    cand_slug = str(raw.get("tool_slug") or _as_dict(raw.get("target_asset")).get("tool_slug") or "").strip().strip("/").lower()
+    if cand_slug:
+        ok, _ = _lookup_catalog_slug(cand_slug, catalog)
+        if ok:
+            preserved["tool_slug"] = cand_slug
+
+    if explicit_site_type and explicit_site_type.strip():
+        preserved["site_type"] = explicit_site_type.strip().lower()
+    return preserved
+
+
 def normalize_and_upgrade_payload(
     raw_payload: dict[str, Any] | None,
     *,
@@ -627,9 +690,27 @@ def normalize_and_upgrade_payload(
     default_email: str | None = None,
     action_type: str | None = None,
     allow_password_signup: bool = True,
+    regenerate: bool = False,
+    explicit_site_type: str | None = None,
+    explicit_post_content: dict[str, Any] | None = None,
 ) -> ActionPayloadV2:
-    """Upcast legacy v1 flat payload dicts or validate/sanitize v2 dicts into ActionPayloadV2."""
-    raw = dict(raw_payload or {})
+    """Upcast legacy v1 flat payload dicts or validate/regenerate v2 dicts into ActionPayloadV2."""
+    raw = (
+        _strip_for_regeneration(
+            dict(raw_payload or {}),
+            catalog=catalog,
+            explicit_site_type=explicit_site_type,
+        )
+        if regenerate
+        else dict(raw_payload or {})
+    )
+    if explicit_site_type and explicit_site_type.strip():
+        raw["site_type"] = explicit_site_type.strip().lower()
+    if explicit_post_content is not None:
+        raw["post_content"] = dict(explicit_post_content)
+        content_blk = _as_dict(raw.get("content"))
+        content_blk["post_content"] = dict(explicit_post_content)
+        raw["content"] = content_blk
     kit = dict(brand_kit or {})
 
     site_type = infer_site_type(

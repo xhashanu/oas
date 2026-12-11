@@ -85,13 +85,17 @@ export function ActionPayloadInspector({
   payloadDraft,
   onPayloadDraftChange,
   onSavePayload,
+  onRegeneratePayload,
   isSaving = false,
+  isRegenerating = false,
 }: {
   action: BacklinkActionItem;
   payloadDraft: string;
   onPayloadDraftChange: (value: string) => void;
   onSavePayload?: (parsedPayload: Record<string, unknown>) => Promise<void>;
+  onRegeneratePayload?: (siteType?: string) => Promise<void>;
   isSaving?: boolean;
+  isRegenerating?: boolean;
 }) {
   const [viewMode, setViewMode] = useState<"structured" | "json">("structured");
 
@@ -282,16 +286,28 @@ export function ActionPayloadInspector({
           <Tab value="json" label="Raw Payload JSON" />
         </TabList>
 
-        {onSavePayload && (
-          <Button
-            variant="primary"
-            size="sm"
-            isLoading={isSaving}
-            isDisabled={Boolean(parseError)}
-            label="Save Payload"
-            onClick={() => void onSavePayload(parsedPayload)}
-          />
-        )}
+        <HStack gap={2} wrap="wrap">
+          {onRegeneratePayload && (
+            <Button
+              variant="secondary"
+              size="sm"
+              isLoading={isRegenerating}
+              isDisabled={isSaving}
+              label="Generate Fresh v2 Payload"
+              onClick={() => void onRegeneratePayload(siteType)}
+            />
+          )}
+          {onSavePayload && (
+            <Button
+              variant="primary"
+              size="sm"
+              isLoading={isSaving}
+              isDisabled={Boolean(parseError) || isRegenerating}
+              label="Save Payload"
+              onClick={() => void onSavePayload(parsedPayload)}
+            />
+          )}
+        </HStack>
       </HStack>
 
       {parseError && (

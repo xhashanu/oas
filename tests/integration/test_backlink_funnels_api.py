@@ -545,3 +545,91 @@ async def test_backlinks_profile_making_automation_retry_and_free_browse(
                 patch_resp.json()["payload"]["content"]["post_content"]["body_markdown"]
                 == "Updated privacy-first copy for LinkedIn."
             )
+
+            # Create a legacy flat v1 PyPI action and simulate prior run state + domain session
+            async with container.uow_factory() as uow:
+                legacy_row, _ = await uow.backlinks.create_or_get(
+                    funnel=BacklinkFunnel.DEV_MARKETPLACE.value,
+                    action_type=BacklinkActionType.PROFILE_CREATE.value,
+                    target_url="https://pypi.org/account/register/",
+                    canonical_url_key="pypi.org/account/register",
+                    target_domain="pypi.org",
+                    status=BacklinkActionStatus.SUBMITTED.value,
+                    payload={
+                        "registry_name": "PyPI Package Index",
+                        "site_url": "https://toolbox24.org/oas-backlink-funnels",
+                        "tool_slug": "oas-backlink-funnels",
+                        "tagline": "OLD STALE TAGLINE",
+                    },
+                )
+                legacy_id = int(legacy_row["id"])
+                await uow.backlinks.update_fields(
+                    legacy_id,
+                    result_url="https://pypi.org/user/stale/",
+                    rel_attribute="nofollow",
+                    needs_human_reason="timeout",
+                )
+                await uow.backlink_sessions.upsert_session(
+                    target_domain="pypi.org",
+                    logged_in_confirmed=True,
+                )
+
+            # Bulk refresh persists v2 schema directly into SQLite (and fixes pypi start_url + slug)
+            bulk_ref_resp = await client.post(
+                "/api/v1/backlinks/actions/refresh-payloads",
+                headers=dash_headers,
+                json={"only_legacy_v1": True},
+            )
+            assert bulk_ref_resp.status_code == 200
+            assert bulk_ref_resp.json()["updated_count"] >= 1
+            assert legacy_id in bulk_ref_resp.json()["updated_ids"]
+
+            async with container.uow_factory() as uow:
+                raw_db = await uow.backlinks.get_by_id(legacy_id)
+                assert raw_db is not None
+                assert raw_db["payload"]["schema_version"] == 2
+                assert raw_db["payload"]["entry_urls"]["start_url"] == "https://pypi.org/manage/account/"
+                assert raw_db["payload"]["target_asset"]["target_url"] == "https://toolbox24.org"
+
+            # Per-action regenerate wipes stale copy & generates clean v2 payload from BrandKit
+            regen_resp = await client.post(
+                f"/api/v1/backlinks/actions/{legacy_id}/refresh-payload",
+                headers=dash_headers,
+                json={"regenerate": True},
+            )
+            assert regen_resp.status_code == 200
+            assert regen_resp.json()["payload"]["content"]["tagline"] != "OLD STALE TAGLINE"
+            assert regen_resp.json()["payload"]["milestones"] == []
+
+            # Start over resets submitted/failed/needs_human action back to pending_approval & clears session
+            agent_reset_denied = await client.post(
+                f"/api/v1/backlinks/actions/{legacy_id}/start-over",
+                headers=agent_headers,
+                json={"target_status": "approved", "regenerate_payload": True},
+            )
+            assert agent_reset_denied.status_code == 403
+
+            reset_resp = await client.post(
+                f"/api/v1/backlinks/actions/{legacy_id}/start-over",
+                headers=dash_headers,
+                json={
+                    "target_status": "pending_approval",
+                    "regenerate_payload": True,
+                    "clear_domain_session": True,
+                },
+            )
+            assert reset_resp.status_code == 200
+            reset_body = reset_resp.json()
+            assert reset_body["previous_status"] == BacklinkActionStatus.SUBMITTED.value
+            assert reset_body["target_status"] == BacklinkActionStatus.PENDING_APPROVAL.value
+            assert reset_body["cleared_domain_session"] is True
+            reset_act = reset_body["action"]
+            assert reset_act["status"] == BacklinkActionStatus.PENDING_APPROVAL.value
+            assert reset_act["result_url"] is None
+            assert reset_act["rel_attribute"] is None
+            assert reset_act["needs_human_reason"] is None
+            assert reset_act["payload"]["schema_version"] == 2
+            assert reset_act["payload"]["milestones"] == []
+
+            async with container.uow_factory() as uow:
+                assert await uow.backlink_sessions.get_latest_for_domain("pypi.org") is None

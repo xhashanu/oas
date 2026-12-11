@@ -160,3 +160,60 @@ def test_compute_allowed_domains_gates_google_sso_domain() -> None:
     assert "accounts.google.com" in with_google
     assert "pypi.org" in without_google
     assert "accounts.google.com" not in without_google
+
+
+def test_pypi_dev_marketplace_register_url_normalizes_and_regenerate_strips_stale_copy() -> None:
+    stale_v2_or_v1 = {
+        "schema_version": 2,
+        "registry_name": "PyPI Package Index",
+        "site_url": "https://toolbox24.org/oas-backlink-funnels",
+        "tool_slug": "oas-backlink-funnels",
+        "entry_urls": {
+            "start_url": "https://pypi.org/account/register/",
+            "login_url": "https://pypi.org/account/login/",
+            "register_url": "https://pypi.org/account/register/",
+            "target_action_url": "https://pypi.org/manage/account/",
+        },
+        "content": {
+            "tagline": "STALE_TAGLINE_MUST_CLEAR",
+            "short_bio": "STALE_BIO_MUST_CLEAR",
+            "long_description": "STALE_DESC_MUST_CLEAR",
+        },
+        "milestones": [{"stage": "profile_saved", "profile_url": "https://pypi.org/user/old"}],
+        "rescued_from_timeout": True,
+        "last_stage": "profile_saved",
+        "auth_method_used": "password",
+        "username_used": "olduser",
+        "profile_url": "https://pypi.org/user/old",
+    }
+    kit = {
+        "site_name": "Toolbox24",
+        "site_url": "https://toolbox24.org",
+        "support_email": "tania@toolbox24.me",
+        "tagline": "Fresh BrandKit Tagline",
+        "short_description": "Fresh BrandKit Short Bio",
+        "long_description": "Fresh BrandKit Long Description",
+    }
+
+    regenerated = normalize_and_upgrade_payload(
+        stale_v2_or_v1,
+        funnel="dev_marketplace",
+        target_url="https://pypi.org/account/register/",
+        brand_kit=kit,
+        catalog=StaticJsonCatalogAdapter(base_url="https://toolbox24.org"),
+        default_email="tania@toolbox24.me",
+        action_type="profile_create",
+        regenerate=True,
+    )
+
+    assert regenerated.site_type == SiteType.PACKAGE_REGISTRY
+    assert regenerated.entry_urls.start_url == "https://pypi.org/manage/account/"
+    assert regenerated.target_asset.target_url == "https://toolbox24.org"
+    assert regenerated.target_asset.tool_slug is None
+    assert regenerated.content.tagline == "Fresh BrandKit Tagline"
+    assert regenerated.content.short_bio == "Fresh BrandKit Short Bio"
+    assert regenerated.milestones == []
+    assert regenerated.rescued_from_timeout is False
+    assert regenerated.last_stage is None
+    assert regenerated.profile_url is None
+    assert regenerated.platform_name == "PyPI Package Index"

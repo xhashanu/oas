@@ -141,6 +141,7 @@ export function BacklinkFunnelsView({
   // Automation & Free Browser Tool modal
   const [automating, setAutomating] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [refreshingPayloads, setRefreshingPayloads] = useState(false);
   const [showBrowse, setShowBrowse] = useState(false);
   const [browseQueries, setBrowseQueries] = useState("submit tool online converter directory\nfree startup profile listing");
   const [browseTargetUrl, setBrowseTargetUrl] = useState("");
@@ -172,6 +173,11 @@ export function BacklinkFunnelsView({
       ]);
       setStats(sRes);
       setActions(aRes.actions);
+      setSelectedAction((prev) => {
+        if (!prev) return prev;
+        const fresh = aRes.actions.find((a) => a.id === prev.id);
+        return fresh ?? prev;
+      });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load backlink funnels", "error");
     } finally {
@@ -505,6 +511,77 @@ export function BacklinkFunnelsView({
       onNotify(err instanceof Error ? err.message : "Failed to save payload", "error");
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleRegeneratePayload = async (siteType?: string) => {
+    if (!selectedAction) return;
+    setBusyId(selectedAction.id);
+    try {
+      const updated = await api.refreshBacklinkActionPayload(selectedAction.id, {
+        regenerate: true,
+        site_type: siteType || undefined,
+      });
+      setSelectedAction(updated);
+      setPayloadDraft(JSON.stringify(updated.payload ?? {}, null, 2));
+      onNotify(`Generated fresh v2 payload for action #${updated.id}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to regenerate payload", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleStartOver = async (action: BacklinkActionItem, clearSession = false) => {
+    setBusyId(action.id);
+    try {
+      const res = await api.startOverBacklinkAction(action.id, {
+        target_status: "pending_approval",
+        regenerate_payload: true,
+        clear_domain_session: clearSession,
+        enqueue_execution: false,
+      });
+      setSelectedAction(res.action);
+      setPayloadDraft(JSON.stringify(res.action.payload ?? {}, null, 2));
+      setManualResultUrl(res.action.target_url);
+      setDrawerTab("payload");
+      onNotify(
+        `Reset action #${action.id} from ${res.previous_status} to pending_approval with fresh v2 payload` +
+          (clearSession ? " (domain session cleared)" : "")
+      );
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Start over failed", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRefreshOldPayloads = async () => {
+    setRefreshingPayloads(true);
+    try {
+      const res = await api.refreshOldBacklinkPayloads({
+        funnel: funnelFilter !== "all" ? funnelFilter : undefined,
+        only_legacy_v1: false,
+        regenerate: false,
+      });
+      if (selectedAction) {
+        const matched = res.actions.find((a) => a.id === selectedAction.id);
+        if (matched) {
+          setSelectedAction(matched);
+          setPayloadDraft(JSON.stringify(matched.payload ?? {}, null, 2));
+        }
+      }
+      onNotify(
+        `Refreshed ${res.updated_count} action payload(s) to v2` +
+          (res.errors.length > 0 ? ` (${res.errors.length} error(s))` : "")
+      );
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Bulk payload refresh failed", "error");
+    } finally {
+      setRefreshingPayloads(false);
     }
   };
 
@@ -903,6 +980,14 @@ export function BacklinkFunnelsView({
         icon={<Globe className="w-3.5 h-3.5" />}
         label="Browser-Use LLM Tool"
         onClick={() => setShowBrowse(true)}
+      />
+      <Button
+        variant="secondary"
+        size="sm"
+        isLoading={refreshingPayloads}
+        icon={<RefreshCw className="w-3.5 h-3.5" />}
+        label="Refresh Old Payloads"
+        onClick={() => void handleRefreshOldPayloads()}
       />
       <Button
         variant="secondary"
@@ -1546,6 +1631,25 @@ export function BacklinkFunnelsView({
                       variant="secondary"
                       size="sm"
                       isLoading={busyId === selectedAction.id}
+                      icon={<RotateCcw className="w-3.5 h-3.5" />}
+                      label="Start Over"
+                      onClick={() => void handleStartOver(selectedAction, false)}
+                    />
+                    {(selectedAction.domain_session?.has_storage_state ||
+                      selectedAction.domain_session?.has_portal_creds) && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        isLoading={busyId === selectedAction.id}
+                        icon={<RotateCcw className="w-3.5 h-3.5" />}
+                        label="Start Over + Clear Session"
+                        onClick={() => void handleStartOver(selectedAction, true)}
+                      />
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      isLoading={busyId === selectedAction.id}
                       icon={<ShieldCheck className="w-3.5 h-3.5" />}
                       label="Verify Live"
                       onClick={() => void handleVerifyLive(selectedAction)}
@@ -1592,7 +1696,9 @@ export function BacklinkFunnelsView({
                     payloadDraft={payloadDraft}
                     onPayloadDraftChange={setPayloadDraft}
                     onSavePayload={handleSavePayload}
+                    onRegeneratePayload={handleRegeneratePayload}
                     isSaving={busyId === selectedAction.id}
+                    isRegenerating={busyId === selectedAction.id}
                   />
                 )}
 

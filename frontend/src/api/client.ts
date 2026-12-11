@@ -1827,6 +1827,57 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ payload }),
     }),
+  refreshBacklinkActionPayload: (
+    id: number,
+    body?: {
+      regenerate?: boolean;
+      site_type?: string | null;
+      post_content?: Record<string, unknown> | null;
+    }
+  ) =>
+    request<BacklinkActionItem>(`/backlinks/actions/${id}/refresh-payload`, {
+      method: "POST",
+      body: JSON.stringify(body ?? { regenerate: true }),
+    }),
+  refreshOldBacklinkPayloads: (body?: {
+    action_ids?: number[];
+    funnel?: string;
+    only_legacy_v1?: boolean;
+    regenerate?: boolean;
+    limit?: number;
+  }) =>
+    request<{
+      updated_count: number;
+      skipped_count: number;
+      updated_ids: number[];
+      actions: BacklinkActionItem[];
+      errors: Array<{ action_id: number; error: string }>;
+    }>("/backlinks/actions/refresh-payloads", {
+      method: "POST",
+      body: JSON.stringify(body ?? { only_legacy_v1: false, regenerate: false }),
+    }),
+  startOverBacklinkAction: (
+    id: number,
+    body?: {
+      target_status?: "pending_approval" | "approved";
+      regenerate_payload?: boolean;
+      clear_domain_session?: boolean;
+      enqueue_execution?: boolean;
+      site_type?: string | null;
+    }
+  ) =>
+    request<{
+      action: BacklinkActionItem;
+      previous_status: string;
+      target_status: string;
+      cleared_domain_session: boolean;
+      job: Record<string, unknown> | null;
+    }>(`/backlinks/actions/${id}/start-over`, {
+      method: "POST",
+      body: JSON.stringify(
+        body ?? { target_status: "pending_approval", regenerate_payload: true }
+      ),
+    }),
   rejectBacklinkAction: (id: number, reason?: string) =>
     request<BacklinkActionItem>(`/backlinks/actions/${id}/reject`, {
       method: "POST",

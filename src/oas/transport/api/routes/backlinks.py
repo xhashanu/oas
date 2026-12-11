@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from oas.domain.errors import ValidationError
+from oas.domain.errors import PolicyDeniedError, ValidationError
 from oas.services.auth_service import Principal
 from oas.transport.api.deps import get_container, get_correlation_id, require_scope
 
@@ -36,6 +36,28 @@ class PrepareActionRequest(BaseModel):
 
 class UpdateActionPayloadRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class RefreshActionPayloadRequest(BaseModel):
+    regenerate: bool = True
+    site_type: str | None = Field(default=None, max_length=64)
+    post_content: dict[str, Any] | None = None
+
+
+class BulkRefreshPayloadsRequest(BaseModel):
+    action_ids: list[int] | None = None
+    funnel: str | None = None
+    only_legacy_v1: bool = False
+    regenerate: bool = False
+    limit: int = Field(default=200, ge=1, le=500)
+
+
+class StartOverActionRequest(BaseModel):
+    target_status: Literal["pending_approval", "approved"] = "pending_approval"
+    regenerate_payload: bool = True
+    clear_domain_session: bool = False
+    enqueue_execution: bool = False
+    site_type: str | None = Field(default=None, max_length=64)
 
 
 class RetryFailedBacklinksRequest(BaseModel):
@@ -193,6 +215,25 @@ async def prepare_backlink_action(
     )
 
 
+@router.post("/actions/refresh-payloads")
+async def refresh_old_backlink_payloads(
+    body: BulkRefreshPayloadsRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).backlinks.refresh_old_payloads(
+        action_ids=body.action_ids,
+        funnel=body.funnel,
+        only_legacy_v1=body.only_legacy_v1,
+        regenerate=body.regenerate,
+        limit=body.limit,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
 @router.get("/actions/{action_id}")
 async def get_backlink_action(
     action_id: int,
@@ -215,6 +256,53 @@ async def update_backlink_action_payload(
         body.payload,
         actor_id=principal.sub,
         actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/actions/{action_id}/refresh-payload")
+async def refresh_backlink_action_payload(
+    action_id: int,
+    body: RefreshActionPayloadRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    return await get_container(request).backlinks.refresh_action_payload(
+        action_id,
+        regenerate=body.regenerate,
+        site_type=body.site_type,
+        post_content=body.post_content,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
+
+
+@router.post("/actions/{action_id}/start-over")
+async def start_over_backlink_action(
+    action_id: int,
+    body: StartOverActionRequest,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    if (body.target_status == "approved" or body.enqueue_execution) and (
+        "outreach:approve" not in principal.scopes and "admin:*" not in principal.scopes
+    ):
+        raise PolicyDeniedError(
+            "OWNER_APPROVAL_REQUIRED",
+            "Scope outreach:approve is required to approve or enqueue on start-over",
+        )
+    return await get_container(request).backlinks.start_over_action(
+        action_id,
+        target_status=body.target_status,
+        regenerate_payload=body.regenerate_payload,
+        clear_domain_session=body.clear_domain_session,
+        enqueue_execution=body.enqueue_execution,
+        site_type=body.site_type,
+        actor_id=principal.sub,
+        actor_scopes=principal.scopes,
         correlation_id=corr_id,
     )
 

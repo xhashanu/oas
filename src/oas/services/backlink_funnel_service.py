@@ -586,6 +586,9 @@ class BacklinkFunnelService:
         tool_slug: str | None = None,
         kit: dict[str, Any] | None = None,
         default_email: str | None = None,
+        regenerate: bool = False,
+        explicit_site_type: str | None = None,
+        explicit_post_content: dict[str, Any] | None = None,
     ) -> ActionPayloadV2:
         eff_kit = kit or await self.get_brand_kit()
         eff_email = default_email or await self._resolve_default_auth_email(eff_kit)
@@ -602,6 +605,9 @@ class BacklinkFunnelService:
                 default_email=eff_email,
                 action_type=action_type,
                 allow_password_signup=True,
+                regenerate=regenerate,
+                explicit_site_type=explicit_site_type,
+                explicit_post_content=explicit_post_content,
             )
         except PydanticValidationError as exc:
             raise ValidationError(f"Invalid ActionPayloadV2 payload: {exc}") from exc
@@ -789,6 +795,38 @@ class BacklinkFunnelService:
                 payload=merged_payload,
                 execution_log=[{"event": "prepared", "actor": actor_id, "site_type": payload_v2.site_type.value}],
             )
+            if not created:
+                existing_p = created_row.get("payload")
+                raw_in = dict(payload or {})
+                has_explicit_override = bool(
+                    raw_in.get("site_type")
+                    or raw_in.get("post_content")
+                    or (isinstance(raw_in.get("content"), dict) and raw_in["content"].get("post_content"))
+                )
+                if (
+                    not isinstance(existing_p, dict)
+                    or existing_p.get("schema_version") != 2
+                    or has_explicit_override
+                ):
+                    refreshed_v2 = await self._normalize_action_payload(
+                        existing_p if isinstance(existing_p, dict) else {},
+                        funnel=funnel,
+                        target_url=str(created_row.get("target_url") or cleaned),
+                        action_type=action_type,
+                        tool_slug=tool_slug,
+                        kit=kit,
+                        default_email=default_email,
+                        explicit_site_type=str(raw_in["site_type"]) if raw_in.get("site_type") else None,
+                        explicit_post_content=payload_v2.content.post_content.model_dump(mode="json")
+                        if has_explicit_override and payload_v2.content.post_content is not None
+                        else None,
+                    )
+                    updated_row = await uow.backlinks.update_fields(
+                        int(created_row["id"]),
+                        payload_json=json.dumps(refreshed_v2.model_dump(mode="json")),
+                    )
+                    if updated_row is not None:
+                        created_row = updated_row
             await uow.audit.record(
                 correlation_id=correlation_id,
                 actor_id=actor_id,
@@ -802,7 +840,8 @@ class BacklinkFunnelService:
                 "ws.broadcast",
                 {"type": "backlink_action.updated", "payload": created_row},
             )
-        return {"action": created_row, "created": created}
+        enriched = (await self._enrich_actions([created_row]))[0]
+        return {"action": enriched, "created": created}
 
     async def update_action_payload(
         self,
@@ -865,6 +904,325 @@ class BacklinkFunnelService:
                 {"type": "backlink_action.updated", "payload": updated},
             )
         return (await self._enrich_actions([updated]))[0] if updated else action
+
+    async def refresh_action_payload(
+        self,
+        action_id: int,
+        *,
+        regenerate: bool = True,
+        site_type: str | None = None,
+        post_content: dict[str, Any] | None = None,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Rebuild (or upgrade) ActionPayloadV2 from live BrandKit/Catalog/Workspace and persist to DB."""
+        async with self._uow_factory() as uow:
+            raw_row = await uow.backlinks.get_by_id(action_id)
+        if raw_row is None:
+            raise NotFoundError(f"BacklinkAction #{action_id} not found")
+
+        kit = await self.get_brand_kit()
+        default_email = await self._resolve_default_auth_email(kit)
+        raw_p = raw_row.get("payload") if isinstance(raw_row.get("payload"), dict) else {}
+        payload_v2 = await self._normalize_action_payload(
+            raw_p,
+            funnel=str(raw_row["funnel"]),
+            target_url=str(raw_row["target_url"]),
+            action_type=str(raw_row["action_type"]),
+            kit=kit,
+            default_email=default_email,
+            regenerate=regenerate,
+            explicit_site_type=site_type,
+            explicit_post_content=post_content,
+        )
+        dumped = payload_v2.model_dump(mode="json")
+        ev_name = "payload_regenerated" if regenerate else "payload_refreshed"
+
+        async with self._uow_factory() as uow:
+            updated = await uow.backlinks.update_fields(
+                action_id,
+                payload_json=json.dumps(dumped),
+            )
+            await uow.backlinks.append_log(
+                action_id,
+                {
+                    "event": ev_name,
+                    "actor": actor_id,
+                    "site_type": payload_v2.site_type.value,
+                    "target_url": payload_v2.target_asset.target_url,
+                },
+            )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action=f"backlink_action.{ev_name}",
+                entity_type="backlink_action",
+                entity_id=action_id,
+                after={"regenerate": regenerate, "site_type": payload_v2.site_type.value},
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "backlink_action.updated", "payload": updated},
+            )
+        return (await self._enrich_actions([updated]))[0] if updated else await self.get_action(action_id)
+
+    async def refresh_old_payloads(
+        self,
+        *,
+        action_ids: list[int] | None = None,
+        funnel: str | None = None,
+        only_legacy_v1: bool = False,
+        regenerate: bool = False,
+        limit: int = 200,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Persist fresh ActionPayloadV2 JSON into SQLite across existing BacklinkAction rows."""
+        kit = await self.get_brand_kit()
+        default_email = await self._resolve_default_auth_email(kit)
+        bound_limit = max(1, min(500, int(limit)))
+
+        async with self._uow_factory() as uow:
+            if action_ids:
+                candidates: list[dict[str, Any]] = []
+                for aid in action_ids[:bound_limit]:
+                    row = await uow.backlinks.get_by_id(int(aid))
+                    if row is not None:
+                        candidates.append(row)
+            else:
+                candidates, _ = await uow.backlinks.list_filtered(
+                    funnel=funnel if funnel and funnel != "all" else "all",
+                    limit=bound_limit,
+                )
+
+        updated_rows: list[dict[str, Any]] = []
+        updated_ids: list[int] = []
+        skipped_count = 0
+        errors: list[dict[str, Any]] = []
+
+        for row in candidates:
+            aid = int(row["id"])
+            raw_cand = row.get("payload")
+            raw_p: dict[str, Any] = dict(raw_cand) if isinstance(raw_cand, dict) else {}
+            if only_legacy_v1 and raw_p.get("schema_version") == 2 and not regenerate:
+                skipped_count += 1
+                continue
+            try:
+                payload_v2 = await self._normalize_action_payload(
+                    raw_p,
+                    funnel=str(row["funnel"]),
+                    target_url=str(row["target_url"]),
+                    action_type=str(row["action_type"]),
+                    kit=kit,
+                    default_email=default_email,
+                    regenerate=regenerate,
+                )
+                dumped = payload_v2.model_dump(mode="json")
+                async with self._uow_factory() as uow:
+                    saved = await uow.backlinks.update_fields(
+                        aid,
+                        payload_json=json.dumps(dumped),
+                    )
+                    if saved is not None:
+                        updated_rows.append(saved)
+                        await uow.outbox.emit(
+                            "ws.broadcast",
+                            {"type": "backlink_action.updated", "payload": saved},
+                        )
+                updated_ids.append(aid)
+            except Exception as exc:
+                errors.append({"action_id": aid, "error": str(exc)})
+
+        if updated_ids:
+            async with self._uow_factory() as uow:
+                await uow.audit.record(
+                    correlation_id=correlation_id,
+                    actor_id=actor_id,
+                    actor_scope=actor_scope,
+                    action="backlink_action.bulk_payload_refreshed",
+                    entity_type="backlink_action",
+                    entity_id=str(updated_ids[0]),
+                    after={
+                        "updated_count": len(updated_ids),
+                        "skipped_count": skipped_count,
+                        "regenerate": regenerate,
+                        "only_legacy_v1": only_legacy_v1,
+                    },
+                )
+
+        enriched = await self._enrich_actions(updated_rows)
+        return {
+            "updated_count": len(updated_ids),
+            "skipped_count": skipped_count,
+            "updated_ids": updated_ids,
+            "actions": enriched,
+            "errors": errors,
+        }
+
+    async def start_over_action(
+        self,
+        action_id: int,
+        *,
+        target_status: str = BacklinkActionStatus.PENDING_APPROVAL.value,
+        regenerate_payload: bool = True,
+        clear_domain_session: bool = False,
+        enqueue_execution: bool = False,
+        site_type: str | None = None,
+        actor_id: str,
+        actor_scopes: set[str],
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Reset any BacklinkAction pipeline cleanly to start over with a fresh v2 payload."""
+        clean_target = target_status.strip().lower()
+        if clean_target not in {
+            BacklinkActionStatus.PENDING_APPROVAL.value,
+            BacklinkActionStatus.APPROVED.value,
+        }:
+            raise ValidationError("target_status must be 'pending_approval' or 'approved'")
+
+        async with self._uow_factory() as uow:
+            raw_row = await uow.backlinks.get_by_id(action_id)
+        if raw_row is None:
+            raise NotFoundError(f"BacklinkAction #{action_id} not found")
+
+        prev_status = str(raw_row["status"])
+        scope_str = ",".join(sorted(actor_scopes))
+        if clean_target == BacklinkActionStatus.APPROVED.value or enqueue_execution:
+            if "agent:mcp" in actor_scopes or (
+                "outreach:approve" not in actor_scopes and "admin:*" not in actor_scopes
+            ):
+                raise PolicyDeniedError(
+                    "OWNER_APPROVAL_REQUIRED",
+                    "Only owner/dashboard principals can approve or enqueue on start-over",
+                )
+            cfg = await self._config_service.get_runtime_config()
+            enriched_cur = (await self._enrich_actions([raw_row]))[0]
+            enriched_cur["status"] = BacklinkActionStatus.PENDING_APPROVAL.value
+            ctx = await self._build_policy_context(
+                action=enriched_cur,
+                actor_id=actor_id,
+                actor_scopes=actor_scopes,
+                is_auto_cycle=False,
+            )
+            decision = GuardrailPolicyEngine.evaluate("backlink_action.approve", ctx, cfg)
+            if not decision.allowed:
+                raise PolicyDeniedError(decision.code, decision.reason)
+
+        if self._browser_use.is_handoff_active(action_id):
+            await self._browser_use.close_interactive_handoff(action_id)
+        if self._shared_browser is not None:
+            with contextlib.suppress(Exception):
+                await self._shared_browser.request_cancel_if_running(action_ids={action_id})
+            with contextlib.suppress(Exception):
+                await self._shared_browser.clear_tab_binding(
+                    action_id=action_id,
+                    close_if_surplus=True,
+                    actor_id=actor_id,
+                )
+
+        if clear_domain_session:
+            await self.clear_domain_session(
+                str(raw_row["target_domain"]),
+                actor_id=actor_id,
+                actor_scope=scope_str,
+                correlation_id=correlation_id,
+            )
+
+        kit = await self.get_brand_kit()
+        default_email = await self._resolve_default_auth_email(kit)
+        raw_p = raw_row.get("payload") if isinstance(raw_row.get("payload"), dict) else {}
+        payload_v2 = await self._normalize_action_payload(
+            raw_p,
+            funnel=str(raw_row["funnel"]),
+            target_url=str(raw_row["target_url"]),
+            action_type=str(raw_row["action_type"]),
+            kit=kit,
+            default_email=default_email,
+            regenerate=regenerate_payload,
+            explicit_site_type=site_type,
+        )
+        payload_v2.milestones = []
+        payload_v2.rescued_from_timeout = False
+        payload_v2.last_stage = None
+        payload_v2.auth_method_used = None
+        payload_v2.username_used = None
+        payload_v2.profile_url = None
+        payload_v2.ip_block_suspected = False
+        dumped_payload = payload_v2.model_dump(mode="json")
+
+        now = utcnow()
+        reset_log = [
+            {
+                "ts": now.isoformat(),
+                "event": "pipeline_started_over",
+                "actor": actor_id,
+                "previous_status": prev_status,
+                "target_status": clean_target,
+                "regenerated_payload": regenerate_payload,
+                "cleared_domain_session": clear_domain_session,
+            }
+        ]
+        async with self._uow_factory() as uow:
+            updated = await uow.backlinks.update_fields(
+                action_id,
+                status=clean_target,
+                payload_json=json.dumps(dumped_payload),
+                execution_log_json=json.dumps(reset_log),
+                result_url=None,
+                rel_attribute=None,
+                needs_human_reason=None,
+                last_paused_url=None,
+                screenshot_path=None,
+                otp_attempts_used=0,
+                retry_count=0,
+                submitted_at=None,
+                verified_at=None,
+                link_check_count=0,
+                link_next_check_at=None,
+                approved_by=(actor_id if clean_target == BacklinkActionStatus.APPROVED.value else None),
+                approved_at=(now if clean_target == BacklinkActionStatus.APPROVED.value else None),
+            )
+            if updated and updated.get("target_domain_id"):
+                await uow.target_domains.recompute_link_counts(int(updated["target_domain_id"]))
+            job: dict[str, Any] | None = None
+            if clean_target == BacklinkActionStatus.APPROVED.value and enqueue_execution:
+                job, _ = await uow.jobs.enqueue(
+                    job_type="backlink_execute_action",
+                    payload_json=json.dumps({"action_id": action_id}),
+                    priority=40,
+                    idempotency_key=f"backlink_reset:{action_id}:{now.strftime('%Y%m%d%H%M%S')}",
+                )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=scope_str,
+                action="backlink_action.started_over",
+                entity_type="backlink_action",
+                entity_id=action_id,
+                before={"status": prev_status},
+                after={
+                    "status": clean_target,
+                    "regenerate_payload": regenerate_payload,
+                    "clear_domain_session": clear_domain_session,
+                    "site_type": payload_v2.site_type.value,
+                },
+            )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "backlink_action.updated", "payload": updated},
+            )
+
+        enriched = (await self._enrich_actions([updated]))[0] if updated else await self.get_action(action_id)
+        return {
+            "action": enriched,
+            "previous_status": prev_status,
+            "target_status": clean_target,
+            "cleared_domain_session": clear_domain_session,
+            "job": job,
+        }
 
     async def create_contact_form_from_prospect(
         self,

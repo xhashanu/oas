@@ -1017,6 +1017,63 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         return _json_dumps(res)
 
     @safe_tool()
+    async def backlinks_action_refresh_payload(
+        action_id: int,
+        regenerate: bool = True,
+        site_type: str | None = None,
+    ) -> str:
+        """Rebuild or upgrade ActionPayloadV2 from live BrandKit/Catalog/Workspace and save to DB."""
+        res = await container.backlinks.refresh_action_payload(
+            action_id,
+            regenerate=regenerate,
+            site_type=site_type,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-backlinks-refresh-payload"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def backlinks_actions_refresh_old_payloads(
+        funnel: str | None = None,
+        only_legacy_v1: bool = False,
+        regenerate: bool = False,
+        limit: int = 200,
+    ) -> str:
+        """Refresh legacy/stale BacklinkAction payloads in SQLite into clean v2 payloads."""
+        res = await container.backlinks.refresh_old_payloads(
+            funnel=funnel,
+            only_legacy_v1=only_legacy_v1,
+            regenerate=regenerate,
+            limit=limit,
+            actor_id=agent_actor,
+            actor_scope=agent_scope,
+            correlation_id=_corr("mcp-backlinks-refresh-old-payloads"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def backlinks_action_start_over(
+        action_id: int,
+        regenerate_payload: bool = True,
+        clear_domain_session: bool = False,
+        site_type: str | None = None,
+    ) -> str:
+        """Reset any backlink action pipeline back to pending_approval with a clean v2 payload."""
+        res = await container.backlinks.start_over_action(
+            action_id,
+            target_status="pending_approval",
+            regenerate_payload=regenerate_payload,
+            clear_domain_session=clear_domain_session,
+            enqueue_execution=False,
+            site_type=site_type,
+            actor_id=agent_actor,
+            actor_scopes={agent_scope},
+            correlation_id=_corr("mcp-backlinks-start-over"),
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
     async def backlinks_funnel_stats() -> str:
         """Return 11-funnel backlink counts, automation flags, daily caps, and browser-use quota."""
         return _json_dumps(await container.backlinks.get_stats())
