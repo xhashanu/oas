@@ -32,6 +32,7 @@ from oas.infra.site_adapters.base import SiteCatalogAdapter
 from oas.infra.site_adapters.git_updater import GitUpdaterAdapter
 from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
 from oas.infra.site_adapters.static_catalog import StaticJsonCatalogAdapter
+from oas.infra.site_adapters.toolbox24_api import Toolbox24AdminApiClient
 from oas.infra.spa_renderer import SpaRenderer
 from oas.infra.telegram_client import TelegramHttpClient
 from oas.infra.vault import VaultCrypto
@@ -64,6 +65,7 @@ from oas.services.shared_context_service import SharedContextService
 from oas.services.suppression_service import SuppressionService
 from oas.services.sync_guard import SyncGuard
 from oas.services.system_update_service import SystemUpdateService
+from oas.services.tool_orchestration_service import ToolPageOrchestrationService
 from oas.services.updater_service import UpdaterService
 from oas.services.workspace_service import WorkspaceService
 from oas.services.workspace_sync_service import WorkspaceSyncService
@@ -128,6 +130,8 @@ class ServiceContainer:
     funnel_checker: FunnelCheckerService
     meetings: MeetingService
     orchestrator: OrchestratorService
+    toolbox24_api: Toolbox24AdminApiClient
+    tool_orchestration: ToolPageOrchestrationService
 
     async def close(self) -> None:
         await self.cdp_browser.close_all()
@@ -184,6 +188,10 @@ def build_container(
         repo_path=cfg.repo_path,
         github_repo=cfg.github_repo,
         github_token=github_token_str,
+    )
+    toolbox24_api_client = Toolbox24AdminApiClient(
+        base_url=cfg.site_base_url,
+        api_key=_unwrap_secret(cfg.toolbox24_admin_api_key),
     )
     ga4_client = Ga4Client(gmail)
     gsc_client = GscClient(
@@ -248,6 +256,10 @@ def build_container(
     shared_context_svc = SharedContextService(
         uow_factory=uow_factory,
         bus=bus,
+    )
+    tool_orchestration_svc = ToolPageOrchestrationService(
+        api_client=toolbox24_api_client,
+        shared_context=shared_context_svc,
     )
     browser_use_adapter = BrowserUseAdapter(
         settings=cfg,
@@ -504,6 +516,8 @@ def build_container(
         funnel_checker=funnel_checker_svc,
         meetings=meeting_svc,
         orchestrator=orchestrator_svc,
+        toolbox24_api=toolbox24_api_client,
+        tool_orchestration=tool_orchestration_svc,
     )
     orchestrator_svc._container = container
     return container
