@@ -899,7 +899,7 @@ class AnalyticsService:
             )
             synced_scopes = await uow.analytics.list_synced_scopes(account_id=account_id)
             intel_used = await uow.config.get_counter(
-                f"dataforseo_quota:{current_pacific_date_str()}"
+                f"google_ads_quota:{current_pacific_date_str()}"
             )
             inspect_used = await uow.config.get_counter(
                 f"gsc_inspect_quota:{current_pacific_date_str()}"
@@ -925,7 +925,7 @@ class AnalyticsService:
             "seo_intel": {
                 "provider": self._intel.provider_name,
                 "configured": self._intel.is_configured(),
-                "daily_limit": self._settings.dataforseo_daily_request_limit,
+                "daily_limit": self._settings.google_ads_daily_limit,
                 "used_today": intel_used,
             },
             "config_status": {
@@ -975,16 +975,16 @@ class AnalyticsService:
     async def intel_status(self) -> dict[str, Any]:
         day_pt = current_pacific_date_str()
         async with self._uow_factory() as uow:
-            used = await uow.config.get_counter(f"dataforseo_quota:{day_pt}")
+            used = await uow.config.get_counter(f"google_ads_quota:{day_pt}")
         configured = self._intel.is_configured()
-        limit = self._settings.dataforseo_daily_request_limit
+        limit = self._settings.google_ads_daily_limit
         return {
             "provider": self._intel.provider_name,
             "configured": configured,
             "status_label": (
                 f"Active ({used}/{limit} reqs today)"
                 if configured
-                else "Optional — Configure in .env"
+                else "Optional — Configure Google Ads in .env"
             ),
             "date_pt": day_pt,
             "used_today": used,

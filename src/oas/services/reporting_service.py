@@ -125,9 +125,14 @@ class ReportingService:
                 cfg.gsc_inspect_daily_limit if cfg else 100,
             ),
             (
-                "dataforseo",
-                f"dataforseo_quota:{day_pt}",
-                cfg.dataforseo_daily_request_limit if cfg else 50,
+                "google_ads",
+                f"google_ads_quota:{day_pt}",
+                cfg.google_ads_daily_limit if cfg else 200,
+            ),
+            (
+                "google_indexing",
+                f"google_indexing_quota:{day_pt}",
+                cfg.google_indexing_daily_limit if cfg else 200,
             ),
             (
                 "email_verify_api",

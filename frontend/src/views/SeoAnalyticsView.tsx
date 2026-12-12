@@ -7,9 +7,10 @@ import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { CatalogView } from "./CatalogView";
 import { GrowthSeoView } from "./GrowthSeoView";
+import { KeywordResearchView } from "./KeywordResearchView";
 import { SeoAuditStudioView } from "./SeoAuditStudioView";
 
-export type SeoAnalyticsSubtab = "trends" | "audit" | "parity" | "catalog";
+export type SeoAnalyticsSubtab = "trends" | "keywords" | "audit" | "parity" | "catalog";
 
 export function SeoAnalyticsView({
   initialSubtab = "trends",
@@ -71,6 +72,7 @@ export function SeoAnalyticsView({
               hasDivider
             >
               <Tab value="trends" label="Trends & PR Lift" />
+              <Tab value="keywords" label="Keyword Research" />
               <Tab value="audit" label="SEO / GEO Audit Studio" />
               <Tab value="parity" label="Sitemap Parity" />
               <Tab value="catalog" label="Site Catalog" />
@@ -86,6 +88,10 @@ export function SeoAnalyticsView({
                   setSubtab("audit");
                 }}
               />
+            )}
+
+            {subtab === "keywords" && (
+              <KeywordResearchView onNavigate={onNavigate} onNotify={onNotify} />
             )}
 
             {subtab === "audit" && (

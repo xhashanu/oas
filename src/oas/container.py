@@ -16,6 +16,7 @@ from oas.infra.embedding_client import EmbeddingClient
 from oas.infra.ga4_client import Ga4Client
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
+from oas.infra.google_keyword_planner_client import GoogleKeywordPlannerClient
 from oas.infra.gsc_client import GscClient
 from oas.infra.http_safe import SafeHttpClient
 from oas.infra.llm_gateway import LlmGateway
@@ -50,6 +51,7 @@ from oas.services.goal_service import GoalService
 from oas.services.health_service import HealthService
 from oas.services.inbox_service import InboxService
 from oas.services.job_service import JobService
+from oas.services.keyword_research_service import KeywordResearchService
 from oas.services.meeting_service import MeetingService
 from oas.services.memory_rag_service import MemoryRagService
 from oas.services.orchestrator_service import OrchestratorService
@@ -83,6 +85,9 @@ class ServiceContainer:
     gmail: WorkspaceApiClient
     ga4: Ga4Client
     gsc: GscClient
+    google_keyword_planner: GoogleKeywordPlannerClient
+    pagespeed: PageSpeedClient
+    search_router: SearchRouter
     seo_intel: SeoIntelProvider
     email_verifier: EmailVerifier
     lychee: LycheeAdapter
@@ -109,6 +114,7 @@ class ServiceContainer:
     reporting: ReportingService
     analytics: AnalyticsService
     seo_audits: SeoAuditService
+    keyword_research: KeywordResearchService
     goals: GoalService
     engineering: EngineeringService
     workspace_sync: WorkspaceSyncService
@@ -184,8 +190,20 @@ def build_container(
         gmail,
         uow_factory=uow_factory,
         inspect_daily_limit=cfg.gsc_inspect_daily_limit,
+        indexing_daily_limit=cfg.google_indexing_daily_limit,
     )
-    seo_intel = build_seo_intel_provider(cfg, uow_factory=uow_factory)
+    gkp_client = GoogleKeywordPlannerClient(
+        gmail,
+        settings=cfg,
+        uow_factory=uow_factory,
+        cache_ttl_seconds=cfg.search_cache_ttl_hours * 3600,
+    )
+    seo_intel = build_seo_intel_provider(
+        cfg,
+        uow_factory=uow_factory,
+        gkp_client=gkp_client,
+        search_router=search_router,
+    )
     email_verifier = EmailVerifier(
         reoon_api_key=_unwrap_secret(cfg.reoon_api_key),
         zerobounce_api_key=_unwrap_secret(cfg.zerobounce_api_key),
@@ -357,6 +375,14 @@ def build_container(
         catalog=catalog,
         sync_guard=sync_guard,
     )
+    keyword_research_svc = KeywordResearchService(
+        settings=cfg,
+        uow_factory=uow_factory,
+        gkp_client=gkp_client,
+        gsc_client=gsc_client,
+        search_router=search_router,
+        shared_context=shared_context_svc,
+    )
     goal_svc = GoalService(
         settings=cfg,
         uow_factory=uow_factory,
@@ -435,6 +461,9 @@ def build_container(
         gmail=gmail,
         ga4=ga4_client,
         gsc=gsc_client,
+        google_keyword_planner=gkp_client,
+        pagespeed=pagespeed_client,
+        search_router=search_router,
         seo_intel=seo_intel,
         email_verifier=email_verifier,
         lychee=lychee_adapter,
@@ -461,6 +490,7 @@ def build_container(
         reporting=reporting_svc,
         analytics=analytics_svc,
         seo_audits=seo_audit_svc,
+        keyword_research=keyword_research_svc,
         goals=goal_svc,
         engineering=engineering_svc,
         workspace_sync=workspace_sync_svc,

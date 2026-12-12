@@ -319,6 +319,8 @@ SHEETS_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 ANALYTICS_READONLY_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
 WEBMASTERS_READONLY_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
+GOOGLE_ADS_SCOPE = "https://www.googleapis.com/auth/adwords"
+INDEXING_SCOPE = "https://www.googleapis.com/auth/indexing"
 
 ROLE_SCOPE_PRESETS: dict[AccountRole, tuple[str, ...]] = {
     AccountRole.OUTREACH: (
@@ -333,6 +335,8 @@ ROLE_SCOPE_PRESETS: dict[AccountRole, tuple[str, ...]] = {
         SHEETS_SCOPE,
         ANALYTICS_READONLY_SCOPE,
         WEBMASTERS_READONLY_SCOPE,
+        GOOGLE_ADS_SCOPE,
+        INDEXING_SCOPE,
     ),
     AccountRole.BOTH: (
         GMAIL_SEND_SCOPE,
@@ -343,5 +347,7 @@ ROLE_SCOPE_PRESETS: dict[AccountRole, tuple[str, ...]] = {
         SHEETS_SCOPE,
         ANALYTICS_READONLY_SCOPE,
         WEBMASTERS_READONLY_SCOPE,
+        GOOGLE_ADS_SCOPE,
+        INDEXING_SCOPE,
     ),
 }

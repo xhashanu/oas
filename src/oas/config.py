@@ -104,10 +104,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_admin_chat_ids: list[int] = Field(default_factory=list)
 
-    # Search Providers & Optional LLM Classifier
-    serper_api_key: SecretStr | None = None
-    serpapi_key: SecretStr | None = None
-    brave_api_key: SecretStr | None = None
+    # Search Providers (Google Custom Search) & Optional LLM Classifier
     google_cse_api_key: SecretStr | None = None
     google_cse_cx: str | None = None
     google_cse_daily_limit: int = Field(default=100, ge=1, le=10000)
@@ -119,16 +116,19 @@ class Settings(BaseSettings):
     llm_daily_usd_cap: float = Field(default=2.00, ge=0.05, le=1000.0)
     memory_embedding_provider: Literal["fastembed", "ollama", "gemini", "openai", "none"] = "fastembed"
 
-    # Growth OS: Analytics (GA4 + GSC), Workspace Sync, Goals & Optional DataForSEO
+    # Growth OS: Analytics (GA4 + GSC), Google Keyword Planner, Indexing & Workspace Sync
     ga4_property_id: str | None = None
     gsc_site_url: str | None = None
     gsc_inspect_daily_limit: int = Field(default=100, ge=1, le=2000)
+    google_indexing_daily_limit: int = Field(default=200, ge=1, le=2000)
     goal_timezone: str = "Asia/Kolkata"
     google_calendar_id: str | None = None
     google_sheet_id: str | None = None
-    dataforseo_login: str | None = None
-    dataforseo_password: SecretStr | None = None
-    dataforseo_daily_request_limit: int = Field(default=50, ge=1, le=1000)
+    google_ads_developer_token: SecretStr | None = None
+    google_ads_customer_id: str | None = None
+    google_ads_login_customer_id: str | None = None
+    google_ads_api_version: str = "v21"
+    google_ads_daily_limit: int = Field(default=200, ge=1, le=10000)
 
     # Sync Freshness Cooldowns & API Response Cache
     sync_cooldown_analytics_hours: int = Field(default=24, ge=0, le=168)
@@ -239,9 +239,6 @@ class Settings(BaseSettings):
         "github_token",
         "github_repo",
         "telegram_bot_token",
-        "serper_api_key",
-        "serpapi_key",
-        "brave_api_key",
         "google_cse_api_key",
         "google_cse_cx",
         "llm_api_key",
@@ -250,8 +247,9 @@ class Settings(BaseSettings):
         "gsc_site_url",
         "google_calendar_id",
         "google_sheet_id",
-        "dataforseo_login",
-        "dataforseo_password",
+        "google_ads_developer_token",
+        "google_ads_customer_id",
+        "google_ads_login_customer_id",
         "reoon_api_key",
         "zerobounce_api_key",
         "emailverify_api_key",

@@ -670,8 +670,8 @@ export function GrowthSeoView({
                   variant={summary?.seo_intel.configured ? "success" : "neutral"}
                   label={
                     summary?.seo_intel.configured
-                      ? `DataForSEO: Active (${summary.seo_intel.used_today}/${summary.seo_intel.daily_limit})`
-                      : "DataForSEO: Optional (.env)"
+                      ? `Keyword Planner: Active (${summary.seo_intel.used_today}/${summary.seo_intel.daily_limit})`
+                      : "Keyword Planner: Optional (.env)"
                   }
                 />
                 {summary && (

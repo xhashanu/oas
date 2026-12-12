@@ -600,8 +600,63 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
 
     @safe_tool()
     async def seo_intel_status() -> str:
-        """Inspect pluggable DataForSEO intelligence provider configuration and daily request quota."""
+        """Inspect Google Keyword Planner intelligence provider configuration and daily request quota."""
         return _json_dumps(await container.analytics.intel_status())
+
+    @safe_tool()
+    async def keyword_research_ideas(
+        seed_keywords: list[str] | None = None,
+        page_url: str | None = None,
+        include_serp: bool = False,
+        limit: int = 25,
+    ) -> str:
+        """Research high-volume & low-hanging-fruit keywords via Google Keyword Planner, GSC, and Google CSE."""
+        res = await container.keyword_research.research_keywords(
+            seed_keywords=seed_keywords,
+            page_url=page_url,
+            include_serp=include_serp,
+            limit=limit,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def gsc_inspect_and_index(
+        urls: list[str],
+        request_indexing: bool = True,
+    ) -> str:
+        """Inspect URL index status via GSC and publish URL_UPDATED notifications via Google Indexing API v3."""
+        res = await container.keyword_research.request_indexing(
+            urls=urls,
+            request_indexing=request_indexing,
+            inspect_first=True,
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def google_serp_search(
+        query: str,
+        limit: int = 10,
+    ) -> str:
+        """Run a Google Custom Search (GCP) SERP query with 24h DB cache."""
+        results, cached = await container.search_router.search_with_meta(
+            query, limit=limit, provider_hint="google_cse"
+        )
+        return _json_dumps(
+            {
+                "query": query,
+                "cached": cached,
+                "results": [
+                    {
+                        "rank": r.rank,
+                        "url": r.url,
+                        "title": r.title,
+                        "snippet": r.snippet,
+                        "provider": r.provider,
+                    }
+                    for r in results
+                ],
+            }
+        )
 
     @safe_tool()
     async def goals_list(

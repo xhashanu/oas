@@ -273,7 +273,7 @@ export function SyncBindingsTile({
               {analyticsSummary?.seo_intel && (
                 <Badge
                   variant={analyticsSummary.seo_intel.configured ? "success" : "neutral"}
-                  label={`DataForSEO: ${
+                  label={`Keyword Planner: ${
                     analyticsSummary.seo_intel.configured
                       ? `${analyticsSummary.seo_intel.used_today}/${analyticsSummary.seo_intel.daily_limit}`
                       : "Not Configured"

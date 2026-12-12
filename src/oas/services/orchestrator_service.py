@@ -7,6 +7,7 @@ import json
 from datetime import timedelta
 from typing import Any
 
+from oas.agents.tool_executor import AgentToolExecutor
 from oas.agents.tool_registry import get_tools_for_agent
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
@@ -405,31 +406,74 @@ class OrchestratorService:
                         output = {"execution": exec_res, "post_verify": post_res}
 
             elif slug == "scout" and self._container is not None:
-                q_res = await self._container.discovery.run_queries(
-                    max_queries=int(input_data.get("max_queries") or 3)
+                executor = AgentToolExecutor(self._container)
+                ctx_res = await executor.execute(
+                    "scout",
+                    "read_shared_context",
+                    {"category": "keyword_opportunity", "limit": 3},
+                    task_id=task_id,
+                )
+                kw_seeds: list[str] = []
+                for entry in ctx_res.get("entries", []):
+                    try:
+                        p_json = json.loads(entry.get("payload_json") or "{}")
+                        for kw_item in p_json.get("keywords", [])[:5]:
+                            if isinstance(kw_item, dict) and kw_item.get("keyword"):
+                                kw_seeds.append(str(kw_item["keyword"]))
+                    except (ValueError, TypeError):
+                        continue
+
+                q_res = await executor.execute(
+                    "scout",
+                    "run_discovery_query",
+                    {"max_queries": int(input_data.get("max_queries") or 3)},
+                    task_id=task_id,
                 )
                 verif_res = None
                 if hasattr(self._container, "email_verification"):
-                    verif_res = await self._container.email_verification.verify_batch(limit=15)
+                    verif_res = await executor.execute(
+                        "scout",
+                        "verify_prospects_batch",
+                        {"limit": 15},
+                        task_id=task_id,
+                    )
                 funnel_res = None
                 if input_data.get("funnel"):
-                    funnel_res = await self._container.backlinks.discover_funnel(
-                        funnel=str(input_data["funnel"]),
-                        seed_topic=str(input_data.get("seed_topic") or "online converter utilities"),
-                        limit=int(input_data.get("limit") or 5),
-                        actor_id="agent:scout",
-                        actor_scope="worker",
-                        correlation_id=f"task-{task_id}",
+                    eff_topic = str(
+                        input_data.get("seed_topic")
+                        or (kw_seeds[0] if kw_seeds else "online converter utilities")
                     )
-                output = {"queries": q_res, "email_verification": verif_res, "funnel_discovery": funnel_res}
-                await self._shared_context.publish(
-                    author_agent_slug="scout",
-                    category="discovery",
-                    summary_text=f"Scout completed discovery task #{task_id}.",
-                    entity_type="agent_task",
-                    entity_id=task_id,
-                    importance=6,
-                    ttl_hours=48,
+                    funnel_res = await executor.execute(
+                        "scout",
+                        "discover_backlink_funnel",
+                        {
+                            "funnel": str(input_data["funnel"]),
+                            "seed_topic": eff_topic,
+                            "limit": int(input_data.get("limit") or 5),
+                        },
+                        task_id=task_id,
+                    )
+                output = {
+                    "seed_keywords_from_context": kw_seeds,
+                    "queries": q_res,
+                    "email_verification": verif_res,
+                    "funnel_discovery": funnel_res,
+                }
+                await executor.execute(
+                    "scout",
+                    "publish_context",
+                    {
+                        "category": "discovery",
+                        "summary": f"Scout completed discovery task #{task_id} (seeds={kw_seeds[:3]}).",
+                        "entity_type": "agent_task",
+                        "entity_id": task_id,
+                        "payload": {
+                            "seed_keywords": kw_seeds[:5],
+                            "queries": q_res,
+                            "verified": verif_res,
+                        },
+                    },
+                    task_id=task_id,
                 )
 
             elif slug == "quill" and self._container is not None:
@@ -479,6 +523,7 @@ class OrchestratorService:
                 output = {"accounts_synced": len(synced), "results": synced}
 
             elif slug == "sage" and self._container is not None:
+                executor = AgentToolExecutor(self._container)
                 seo_res = await self._container.seo_audits.run_batch(
                     limit=int(input_data.get("limit") or 5),
                     force=False,
@@ -499,14 +544,72 @@ class OrchestratorService:
                     )
                 except Exception as exc:
                     analytics_res = {"skipped_or_error": str(exc)[:140]}
-                output = {"seo_audits": seo_res, "analytics_sync": analytics_res}
+
+                opps_res = await executor.execute("sage", "get_seo_opportunities", {"limit": 10}, task_id=task_id)
+                opps = opps_res.get("opportunities") or []
+                seed_kws = [
+                    str(o["top_query"]).strip()
+                    for o in opps
+                    if o.get("top_query") and str(o["top_query"]).strip()
+                ][:5]
+                if not seed_kws and input_data.get("seed_keywords"):
+                    seed_kws = [str(s) for s in input_data["seed_keywords"] if s][:5]
+
+                kw_res = None
+                if seed_kws and hasattr(self._container, "keyword_research"):
+                    try:
+                        kw_res = await executor.execute(
+                            "sage",
+                            "research_keywords",
+                            {"seed_keywords": seed_kws, "include_serp": True, "limit": 15},
+                            task_id=task_id,
+                        )
+                    except Exception as exc:
+                        kw_res = {"skipped_or_error": str(exc)[:140]}
+
+                unindexed_urls = [
+                    str(o["page_url"])
+                    for o in opps
+                    if o.get("page_url") and o.get("index_verdict") in {None, "FAIL", "NEUTRAL"}
+                ][:5]
+                idx_res = None
+                if unindexed_urls and hasattr(self._container, "keyword_research"):
+                    try:
+                        idx_res = await executor.execute(
+                            "sage",
+                            "inspect_and_index_urls",
+                            {"urls": unindexed_urls, "request_indexing": True},
+                            task_id=task_id,
+                        )
+                    except Exception as exc:
+                        idx_res = {"skipped_or_error": str(exc)[:140]}
+
+                output = {
+                    "seo_audits": seo_res,
+                    "analytics_sync": analytics_res,
+                    "keyword_research": kw_res,
+                    "indexing": idx_res,
+                }
+                top_keywords = (kw_res or {}).get("keywords", [])[:10] if isinstance(kw_res, dict) else []
+                if top_keywords:
+                    await executor.execute(
+                        "sage",
+                        "publish_context",
+                        {
+                            "category": "keyword_opportunity",
+                            "summary": f"Sage found {len(top_keywords)} verified keyword opportunities (task #{task_id}).",
+                            "payload": {"keywords": top_keywords, "unindexed_submitted": unindexed_urls},
+                        },
+                        task_id=task_id,
+                    )
                 await self._shared_context.publish(
                     author_agent_slug="sage",
                     category="authority_metric",
-                    summary_text=f"Sage completed SEO/analytics check (task #{task_id}).",
+                    summary_text=f"Sage completed SEO/Keyword/Indexing check (task #{task_id}).",
+                    payload={"opportunities_count": len(opps), "indexed_urls": unindexed_urls},
                     entity_type="agent_task",
                     entity_id=task_id,
-                    importance=6,
+                    importance=7,
                     ttl_hours=48,
                 )
 

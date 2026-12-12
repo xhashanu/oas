@@ -414,9 +414,9 @@ export function SettingsView({
       {
         id: "sync",
         title: "Analytics, Calendar & Sheets",
-        description: "GA4/GSC multi-property bindings, Calendar & Master Sheet bindings, SyncGuard 24h & PSI/DataForSEO",
+        description: "GA4/GSC multi-property bindings, Calendar & Master Sheet bindings, SyncGuard 24h & Keyword Planner",
         summary: `${syncStatus?.total_calls_saved ?? 0} Calls Saved`,
-        keywords: ["ga4", "gsc", "analytics", "calendar", "sheet", "syncguard", "reconcile", "pagespeed", "dataforseo"],
+        keywords: ["ga4", "gsc", "analytics", "calendar", "sheet", "syncguard", "reconcile", "pagespeed", "keyword planner", "indexing"],
         icon: RefreshCw,
       },
       {

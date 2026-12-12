@@ -26,13 +26,14 @@ _ROLE_CONTEXT_BUDGETS: dict[str, int] = {
 }
 
 _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
-    "quill": ["draft_context", "discovery", "authority_metric", "meeting_decision"],
+    "quill": ["draft_context", "discovery", "keyword_opportunity", "authority_metric", "meeting_decision"],
     "pulse": ["discovery", "authority_metric", "meeting_decision", "blocker"],
-    "scout": ["authority_metric", "meeting_decision", "discovery"],
-    "sage": ["authority_metric", "meeting_decision", "blocker", "funnel_audit"],
+    "scout": ["keyword_opportunity", "authority_metric", "meeting_decision", "discovery"],
+    "sage": ["keyword_opportunity", "authority_metric", "meeting_decision", "blocker", "funnel_audit"],
     "navigator": ["browser_outcome", "funnel_audit", "blocker"],
     "sentinel": ["browser_outcome", "funnel_audit"],
     "atlas": [
+        "keyword_opportunity",
         "authority_metric",
         "discovery",
         "draft_context",
@@ -42,6 +43,7 @@ _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
         "blocker",
     ],
     "meeting": [
+        "keyword_opportunity",
         "authority_metric",
         "discovery",
         "funnel_audit",

@@ -57,10 +57,10 @@ DEFAULT_AGENT_SOULS: tuple[AgentSoulSpec, ...] = (
             "You always capture real page context so Quill can write complete, human outreach."
         ),
         instructions_md=(
-            "1. Run discovery queries and multi-funnel scans via your scoped tools.\n"
-            "2. Enrich target page title, section heading, and broken/target URL context.\n"
-            "3. Publish high-value discoveries to Shared Context for Quill and Sentinel.\n"
-            "4. Avoid excluded or suppressed domains."
+            "1. Read keyword_opportunity from Shared Context before running discovery.\n"
+            "2. Run Google CSE SERP, discovery queries, and email verification via your scoped tools.\n"
+            "3. Publish verified page/domain/email facts to Shared Context for Quill and Sentinel.\n"
+            "4. Never invent URLs or email statuses; avoid excluded or suppressed domains."
         ),
     ),
     AgentSoulSpec(
@@ -137,10 +137,10 @@ DEFAULT_AGENT_SOULS: tuple[AgentSoulSpec, ...] = (
             "GSC, GA4, and post-merge lift data."
         ),
         instructions_md=(
-            "1. Inspect GSC/GA4 anomalies, sitemap parity, and on-page SEO audits.\n"
-            "2. Prioritize fixes on pos 4-18 pages with high impressions.\n"
-            "3. Propose concrete SEO PRs or engineering bugs with measurable lift hypotheses.\n"
-            "4. Never auto-merge PRs; submit proposals for owner approval."
+            "1. Inspect GSC/GA4 anomalies, Google Keyword Planner low-hanging fruits, and Google CSE SERPs.\n"
+            "2. Submit unindexed or updated high-value pages via request_url_indexing immediately.\n"
+            "3. Publish verified keyword_opportunity facts to Shared Context for Scout and Atlas.\n"
+            "4. Never fabricate search volumes or rankings; never auto-merge PRs."
         ),
     ),
     AgentSoulSpec(

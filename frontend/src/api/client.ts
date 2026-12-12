@@ -1187,6 +1187,33 @@ export const api = {
     }),
 
   listQueries: () => request<{ queries: QueryItem[] }>("/queries"),
+  getKeywordStatus: () => request<KeywordStatusResponse>("/keywords/status"),
+  researchKeywords: (body: {
+    seed_keywords?: string[];
+    page_url?: string | null;
+    include_serp?: boolean;
+    limit?: number;
+  }) =>
+    request<KeywordResearchResponse>("/keywords/research", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  indexUrlsNow: (body: { urls: string[]; request_indexing?: boolean; inspect_first?: boolean }) =>
+    request<IndexNowResponse>("/keywords/index-now", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  queueKeywordsForAgent: (body: {
+    keywords: KeywordIdeaItem[];
+    delegate_to_agent?: "sage" | "scout" | null;
+  }) =>
+    request<{ published: boolean; context_id: number; count: number; delegated_task?: unknown }>(
+      "/keywords/queue-agent",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
   createQuery: (body: { query_text: string; category?: string; priority?: number }) =>
     request<QueryItem>("/queries", { method: "POST", body: JSON.stringify(body) }),
   updateQuery: (id: number, body: Partial<QueryItem>) =>
@@ -2997,4 +3024,73 @@ export interface OfficeRoomStateResponse {
     daily_usd_cap: number;
     llm_configured: boolean;
   };
+}
+
+export interface KeywordStatusResponse {
+  date_pt: string;
+  needs_reauth?: boolean;
+  missing_scopes?: string[];
+  keyword_planner: {
+    configured: boolean;
+    api_version?: string;
+    has_oauth_scope: boolean;
+    account_label: string | null;
+    used_today: number;
+    daily_limit: number;
+    remaining: number;
+  };
+  indexing_api: {
+    has_oauth_scope: boolean;
+    account_label: string | null;
+    used_today: number;
+    daily_limit: number;
+    remaining: number;
+  };
+  google_cse: {
+    configured: boolean;
+    used_today: number;
+    daily_limit: number;
+    remaining: number;
+    scout_reserve?: number;
+  };
+}
+
+export interface KeywordIdeaItem {
+  keyword: string;
+  avg_monthly_searches: number;
+  competition: string;
+  competition_index: number | null;
+  low_top_of_page_bid: number | null;
+  high_top_of_page_bid: number | null;
+  low_hanging_score: number;
+  gsc_position: number | null;
+  gsc_impressions: number;
+  gsc_page_url: string | null;
+  weak_serp_slots: number;
+  serp_competitors: Array<{ rank: number; url: string; domain: string; title: string }>;
+  is_low_hanging: boolean;
+}
+
+export interface KeywordResearchResponse {
+  configured: boolean;
+  seeds: string[];
+  page_url: string | null;
+  total: number;
+  low_hanging_count: number;
+  serp_skipped_reserve?: boolean;
+  keywords: KeywordIdeaItem[];
+}
+
+export interface IndexNowResponse {
+  total: number;
+  submitted: number;
+  canonical_host?: string;
+  site_url: string;
+  results: Array<{
+    url: string;
+    inspection?: { index_verdict?: string; coverage_state?: string | null } | null;
+    indexing?: { url: string; type: string; notify_time?: string | null } | null;
+    skipped_reason?: string | null;
+    error?: string | null;
+  }>;
 }

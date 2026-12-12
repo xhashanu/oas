@@ -8,78 +8,32 @@ import respx
 
 from oas.config import Settings
 from oas.container import ServiceContainer
+from oas.domain.errors import ExternalRateLimitError
 from oas.infra.search_providers import SearchRouter, current_pacific_date_str
 
 
 def test_blank_env_values_coerce_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OAS_CATALOG_JSON_PATH", "")
     monkeypatch.setenv("OAS_REDIS_URL", "   ")
-    monkeypatch.setenv("OAS_SERPER_API_KEY", "")
+    monkeypatch.setenv("OAS_GOOGLE_CSE_API_KEY", "")
     monkeypatch.setenv("OAS_TELEGRAM_BOT_TOKEN", "")
     cfg = Settings(_env_file=None)  # type: ignore[call-arg]
     assert cfg.catalog_json_path is None
     assert cfg.redis_url is None
-    assert cfg.serper_api_key is None
+    assert cfg.google_cse_api_key is None
     assert cfg.telegram_bot_token is None
 
 
-async def test_serper_google_search_and_router_fallback() -> None:
+async def test_google_cse_search_router() -> None:
     cfg = Settings(
         _env_file=None,  # type: ignore[call-arg]
-        serper_api_key="serper-key-123",
-        brave_api_key="brave-key-456",
         google_cse_api_key="gcse-key-789",
         google_cse_cx="cx-abc",
     )
     router_client = SearchRouter(cfg)
+    assert router_client.configured_providers == ["google_cse"]
 
     with respx.mock(assert_all_called=True) as mock_http:
-        mock_http.post("https://google.serper.dev/search").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "organic": [
-                        {
-                            "title": "MIT Physics Links",
-                            "link": "https://web.mit.edu/physics/links",
-                            "snippet": "Unit converters...",
-                            "position": 1,
-                        }
-                    ]
-                },
-            )
-        )
-        res = await router_client.search("unit converter site:.edu", limit=5)
-        assert len(res) == 1
-        assert res[0].provider == "serper"
-        assert res[0].url == "https://web.mit.edu/physics/links"
-
-    with respx.mock(assert_all_called=True) as mock_http:
-        # Serper 429 falls back cleanly -> Brave succeeds
-        mock_http.post("https://google.serper.dev/search").mock(
-            return_value=httpx.Response(429, text="Rate limited")
-        )
-        mock_http.get("https://api.search.brave.com/res/v1/web/search").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "web": {
-                        "results": [
-                            {
-                                "url": "https://stanford.edu/tools",
-                                "title": "Tools",
-                                "description": "Useful tools",
-                            }
-                        ]
-                    }
-                },
-            )
-        )
-        res_fb = await router_client.search("tools site:.edu", limit=5)
-        assert res_fb[0].provider == "brave"
-
-    with respx.mock(assert_all_called=True) as mock_http:
-        # Hint google_cse routes to legacy Custom Search JSON API
         mock_http.get("https://www.googleapis.com/customsearch/v1").mock(
             return_value=httpx.Response(
                 200,
@@ -88,17 +42,16 @@ async def test_serper_google_search_and_router_fallback() -> None:
                         {
                             "link": "https://berkeley.edu/guides",
                             "title": "LibGuide",
-                            "snippet": "Calculator directory",
+                            "snippet": "Curated tools",
                         }
                     ]
                 },
             )
         )
-        res_cse = await router_client.search(
-            "libguide calculator", limit=5, provider_hint="google_cse"
-        )
-        assert res_cse[0].provider == "google_cse"
-        assert res_cse[0].url == "https://berkeley.edu/guides"
+        res = await router_client.search("unit converter site:.edu", limit=5)
+        assert len(res) == 1
+        assert res[0].provider == "google_cse"
+        assert res[0].url == "https://berkeley.edu/guides"
 
 
 async def test_google_cse_pacific_quota_guard_and_429_auto_exhaust(
@@ -133,15 +86,9 @@ async def test_google_cse_pacific_quota_guard_and_429_auto_exhaust(
         assert r2[0].provider == "google_cse"
         assert cse_route.call_count == 2
 
-        # 3rd query must skip Google CSE cleanly and fall back to DDG without calling Google
-        mock_http.post("https://html.duckduckgo.com/html/").mock(
-            return_value=httpx.Response(
-                200,
-                text='<div class="result"><a class="result__a" href="https://fallback.org">FB</a></div>',
-            )
-        )
-        r3 = await router.search("q3", limit=5)
-        assert r3[0].provider == "ddg"
+        # 3rd query must hit Google CSE daily quota without calling Google
+        with pytest.raises(ExternalRateLimitError):
+            await router.search("q3", limit=5)
         assert cse_route.call_count == 2
 
     # Upstream 429 on next Pacific day fast-forwards that day's counter to limit
@@ -154,14 +101,8 @@ async def test_google_cse_pacific_quota_guard_and_429_auto_exhaust(
         cse_429_route = mock_http.get("https://www.googleapis.com/customsearch/v1").mock(
             return_value=httpx.Response(429, text="dailyLimitExceeded")
         )
-        mock_http.post("https://html.duckduckgo.com/html/").mock(
-            return_value=httpx.Response(
-                200,
-                text='<div class="result"><a class="result__a" href="https://ddg2.org">D2</a></div>',
-            )
-        )
-        res_429 = await router_day2.search("q4", limit=5)
-        assert res_429[0].provider == "ddg"
+        with pytest.raises(ExternalRateLimitError):
+            await router_day2.search("q4", limit=5)
         assert cse_429_route.call_count == 1
 
     async with container.uow_factory() as uow:

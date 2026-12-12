@@ -22,9 +22,10 @@ from oas.domain.enums import AccountRole, AccountStatus, GoalCadence, GoalType, 
 from oas.domain.errors import PolicyDeniedError
 from oas.infra.ga4_client import GA4_ADMIN_API_BASE, GA4_API_BASE
 from oas.infra.gmail_client import CALENDAR_API_BASE, GMAIL_API_BASE, SHEETS_API_BASE
+from oas.config import Settings
+from oas.infra.google_keyword_planner_client import GoogleKeywordPlannerClient
 from oas.infra.gsc_client import GSC_API_BASE
 from oas.infra.search_providers import SearchRouter
-from oas.infra.seo_intel_provider import DataForSeoProvider
 from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
 from oas.transport.api.app import create_app
 from oas.transport.mcp.server import build_mcp_server
@@ -478,33 +479,43 @@ async def test_search_and_dataforseo_24h_cache_uses_zero_quota(
         async with container.uow_factory() as uow:
             assert await uow.config.get_counter("cse_quota:2026-12-09") == 2
 
-    dfs = DataForSeoProvider(
-        login="u",
-        password="p",
+    acct_id = await _seed_active_account(
+        container,
+        label="ads-cache",
+        email="ads@toolbox24.org",
+        role=AccountRole.WORKSPACE_OPS,
+    )
+    gkp = GoogleKeywordPlannerClient(
+        container.gmail,
+        settings=Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            google_ads_developer_token="dev-tok",
+            google_ads_customer_id="1234567890",
+            google_ads_daily_limit=2,
+        ),
         uow_factory=container.uow_factory,
-        daily_limit=2,
         date_fn=lambda: "2026-12-09",
         cache_ttl_seconds=86400,
     )
     with respx.mock(assert_all_called=True) as mock_http:
-        dfs_route = mock_http.post(
-            "https://api.dataforseo.com/v3/keywords_data/google_ads/search_volume/live"
+        gkp_route = mock_http.post(
+            "https://googleads.googleapis.com/v21/customers/1234567890:generateKeywordHistoricalMetrics"
         ).mock(
             return_value=httpx.Response(
                 200,
-                json={"tasks": [{"result": [{"keyword": "json formatter", "search_volume": 50000}]}]},
+                json={"results": [{"text": "json formatter", "keywordMetrics": {"avgMonthlySearches": "50000"}}]},
             )
         )
-        k1 = await dfs.fetch_keyword_metrics(["json formatter"])
-        k2 = await dfs.fetch_keyword_metrics([" JSON Formatter "])
+        k1 = await gkp.fetch_historical_metrics(account_id=acct_id, keywords=["json formatter"])
+        k2 = await gkp.fetch_historical_metrics(account_id=acct_id, keywords=[" JSON Formatter "])
         assert len(k1) == len(k2) == 1
-        assert dfs_route.call_count == 1
+        assert gkp_route.call_count == 1
         async with container.uow_factory() as uow:
-            assert await uow.config.get_counter("dataforseo_quota:2026-12-09") == 1
+            assert await uow.config.get_counter("google_ads_quota:2026-12-09") == 1
 
         # bypass_cache=True consumes 2nd quota unit
-        await dfs.fetch_keyword_metrics(["json formatter"], bypass_cache=True)
-        assert dfs_route.call_count == 2
+        await gkp.fetch_historical_metrics(account_id=acct_id, keywords=["json formatter"], bypass_cache=True)
+        assert gkp_route.call_count == 2
 
 
 async def test_mailbox_caches_and_gmail_inbox_remains_live_without_24h_cooldown(

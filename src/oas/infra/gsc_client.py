@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 from oas.db.uow import UoWFactory
-from oas.domain.enums import WEBMASTERS_READONLY_SCOPE
+from oas.domain.enums import INDEXING_SCOPE, WEBMASTERS_READONLY_SCOPE
 from oas.domain.errors import ExternalRateLimitError
 from oas.infra.ga4_client import normalize_page_url
 from oas.infra.gmail_client import WorkspaceApiClient
@@ -16,6 +16,8 @@ from oas.infra.search_providers import current_pacific_date_str
 
 GSC_API_BASE = "https://www.googleapis.com/webmasters/v3"
 GSC_INSPECT_URL = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
+INDEXING_PUBLISH_URL = "https://indexing.googleapis.com/v3/urlNotifications:publish"
+INDEXING_METADATA_URL = "https://indexing.googleapis.com/v3/urlNotifications/metadata"
 
 
 class GscClient:
@@ -27,11 +29,13 @@ class GscClient:
         *,
         uow_factory: UoWFactory,
         inspect_daily_limit: int = 100,
+        indexing_daily_limit: int = 200,
         date_fn: Callable[[], str] = current_pacific_date_str,
     ) -> None:
         self._api = workspace_api
         self._uow_factory = uow_factory
         self._inspect_daily_limit = inspect_daily_limit
+        self._indexing_daily_limit = indexing_daily_limit
         self._date_fn = date_fn
 
     async def list_sites(self, *, account_id: int) -> list[dict[str, str]]:
@@ -279,3 +283,75 @@ class GscClient:
             ),
             "raw": payload,
         }
+
+    async def publish_url_notification(
+        self,
+        *,
+        account_id: int,
+        url: str,
+        notification_type: str = "URL_UPDATED",
+    ) -> dict[str, Any]:
+        """Submit a URL to Google Indexing API v3 (URL_UPDATED or URL_DELETED) under PT quota."""
+        clean_type = notification_type.strip().upper()
+        if clean_type not in {"URL_UPDATED", "URL_DELETED"}:
+            clean_type = "URL_UPDATED"
+
+        day_pt = self._date_fn()
+        async with self._uow_factory() as uow:
+            allowed, used = await uow.config.consume_daily_quota(
+                "google_indexing",
+                day_pt,
+                limit=self._indexing_daily_limit,
+                amount=1,
+                actor_id="system:google_indexing",
+            )
+        if not allowed:
+            raise ExternalRateLimitError(
+                f"Google Indexing API daily quota reached ({used}/{self._indexing_daily_limit} for {day_pt} PT)",
+                retry_after_seconds=3600,
+            )
+
+        try:
+            resp = await self._api.request_google_api(
+                account_id,
+                "POST",
+                INDEXING_PUBLISH_URL,
+                required_scope=INDEXING_SCOPE,
+                json_body={"url": url.strip(), "type": clean_type},
+            )
+        except ExternalRateLimitError:
+            async with self._uow_factory() as uow:
+                await uow.config.force_exhaust_quota(
+                    f"google_indexing_quota:{day_pt}",
+                    limit=self._indexing_daily_limit,
+                    actor_id="system:google_indexing",
+                )
+            raise
+
+        resp.raise_for_status()
+        payload = resp.json()
+        meta = payload.get("urlNotificationMetadata", {})
+        latest = meta.get("latestUpdate", {}) if isinstance(meta, dict) else {}
+        return {
+            "url": url.strip(),
+            "type": clean_type,
+            "notify_time": latest.get("notifyTime"),
+            "raw": payload,
+        }
+
+    async def get_url_notification_metadata(
+        self,
+        *,
+        account_id: int,
+        url: str,
+    ) -> dict[str, Any]:
+        """Fetch latest Google Indexing API notification metadata for a URL."""
+        resp = await self._api.request_google_api(
+            account_id,
+            "GET",
+            INDEXING_METADATA_URL,
+            required_scope=INDEXING_SCOPE,
+            params={"url": url.strip()},
+        )
+        resp.raise_for_status()
+        return dict(resp.json())

@@ -478,25 +478,28 @@ class WorkspaceApiClient:
         *,
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        extra_headers: dict[str, str] | None = None,
         pause_on_rate_limit: bool = True,
     ) -> httpx.Response:
         token, acct = await self._ensure_access_token(account_id)
         client = self._client()
         close_after = self._external_http is None
+        req_headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
         try:
             resp = await client.request(
                 method,
                 url,
-                headers={"Authorization": f"Bearer {token}"},
+                headers=req_headers,
                 json=json_body,
                 params=params,
             )
             if resp.status_code == 401:
                 token, acct = await self._ensure_access_token(account_id, force_refresh=True)
+                refresh_headers = {"Authorization": f"Bearer {token}", **(extra_headers or {})}
                 resp = await client.request(
                     method,
                     url,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=refresh_headers,
                     json=json_body,
                     params=params,
                 )
@@ -544,6 +547,7 @@ class WorkspaceApiClient:
         accepted_scopes: set[str] | None = None,
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        extra_headers: dict[str, str] | None = None,
         pause_on_rate_limit: bool = False,
     ) -> httpx.Response:
         """Execute a scope-gated Google Workspace/Analytics/GSC request with single-flight token refresh."""
@@ -555,6 +559,7 @@ class WorkspaceApiClient:
             url,
             json_body=json_body,
             params=params,
+            extra_headers=extra_headers,
             pause_on_rate_limit=pause_on_rate_limit,
         )
 

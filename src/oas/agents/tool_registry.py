@@ -75,6 +75,12 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
     ),
     "scout": (
         _tool(
+            "search_google_serp",
+            "Run a Google Custom Search (GCP) query to inspect live SERP results.",
+            {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            ["query"],
+        ),
+        _tool(
             "run_discovery_query",
             "Run queued search discovery queries.",
             {"max_queries": {"type": "integer"}},
@@ -97,9 +103,14 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             {"limit": {"type": "integer"}},
         ),
         _tool(
+            "read_shared_context",
+            "Read recent keyword_opportunity or authority_metric entries from Shared Context.",
+            {"category": {"type": "string"}, "limit": {"type": "integer"}},
+        ),
+        _tool(
             "publish_context",
             "Share discovered page/domain context with Quill and Sentinel.",
-            {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}},
+            {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}, "payload": {"type": "object"}},
             ["summary"],
         ),
     ),
@@ -199,9 +210,20 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
     ),
     "sage": (
         _tool(
+            "research_keywords",
+            "Query Google Keyword Planner for high-volume and low-hanging-fruit keyword ideas.",
+            {"seed_keywords": {"type": "array", "items": {"type": "string"}}, "page_url": {"type": "string"}, "include_serp": {"type": "boolean"}, "limit": {"type": "integer"}},
+        ),
+        _tool(
             "get_seo_opportunities",
             "Read GSC/GA4 high-impression low-CTR opportunities.",
             {"limit": {"type": "integer"}},
+        ),
+        _tool(
+            "inspect_and_index_urls",
+            "Inspect URL index status via GSC and submit canonical indexable URLs via Google Indexing API v3.",
+            {"urls": {"type": "array", "items": {"type": "string"}}, "request_indexing": {"type": "boolean"}},
+            ["urls"],
         ),
         _tool(
             "run_seo_audit",
@@ -210,26 +232,16 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             ["url"],
         ),
         _tool(
-            "run_sitemap_parity",
-            "Check sitemap vs catalog URL parity.",
-            {},
-        ),
-        _tool(
-            "evaluate_pr_lift",
-            "Evaluate +14d/+28d CTR/click lift on merged SEO PRs.",
-            {},
-        ),
-        _tool(
             "propose_seo_fix_pr",
             "Generate a dry-run SEO fix patch proposal for owner review.",
             {"url": {"type": "string"}, "issue_summary": {"type": "string"}},
             ["url", "issue_summary"],
         ),
         _tool(
-            "create_engineering_bug",
-            "Log an open SEO/technical bug report.",
-            {"title": {"type": "string"}, "description": {"type": "string"}},
-            ["title", "description"],
+            "publish_context",
+            "Publish verified keyword/SEO findings to Shared Context for Scout and Atlas.",
+            {"summary": {"type": "string"}, "category": {"type": "string"}, "payload": {"type": "object"}},
+            ["summary"],
         ),
     ),
     "pulse": (

@@ -48,7 +48,8 @@ class ConfigRepository(BaseRepository):
                 (
                     "cse_quota:",
                     "gsc_inspect_quota:",
-                    "dataforseo_quota:",
+                    "google_ads_quota:",
+                    "google_indexing_quota:",
                     "email_verify_api_quota:",
                     "pagespeed_v5_quota:",
                     "browser_use_quota:",
