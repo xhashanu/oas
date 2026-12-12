@@ -20,9 +20,9 @@ from oas.db.uow import make_uow_factory
 from oas.domain.enums import BacklinkActionStatus, BacklinkActionType, BacklinkFunnel
 from oas.domain.errors import ConflictError, PolicyDeniedError, SSRFBlockedError
 from oas.domain.urls import canonical_domain, canonical_url_key
-from oas.infra import hermes_browser_driver as driver_mod
+from oas.infra import cdp_browser_driver as driver_mod
 from oas.infra.browser_use_adapter import BrowserUseAdapter
-from oas.infra.hermes_browser_driver import HermesBrowserDriver
+from oas.infra.cdp_browser_driver import CdpBrowserDriver
 from oas.infra.http_safe import is_ip_unsafe
 from oas.infra.politeness import DomainPolitenessLimiter
 from oas.infra.redis_client import EventBusClient
@@ -151,7 +151,7 @@ def _patch_offline_ssrf_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 async def test_hermes_browser_driver_has_zero_playwright() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    src_path = repo_root / "src" / "oas" / "infra" / "hermes_browser_driver.py"
+    src_path = repo_root / "src" / "oas" / "infra" / "cdp_browser_driver.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     imported: list[str] = []
     for node in ast.walk(tree):
@@ -172,7 +172,7 @@ async def test_hermes_browser_driver_blocks_ssrf_and_external_domains(
     session_factory = create_session_factory(engine)
     uow_factory = make_uow_factory(session_factory)
     adapter = BrowserUseAdapter(settings=test_settings)
-    driver = HermesBrowserDriver(
+    driver = CdpBrowserDriver(
         settings=test_settings,
         uow_factory=uow_factory,
         browser_use=adapter,
@@ -233,7 +233,7 @@ async def test_hermes_browser_driver_blocks_captcha_interaction(
     )
     engine = create_db_engine(test_settings.database_url)
     uow_factory = make_uow_factory(create_session_factory(engine))
-    driver = HermesBrowserDriver(
+    driver = CdpBrowserDriver(
         settings=test_settings,
         uow_factory=uow_factory,
         browser_use=BrowserUseAdapter(settings=test_settings),
@@ -286,7 +286,7 @@ async def test_hermes_browser_driver_fetch_otp_and_blocks_off_domain_verify_url(
         ]
     )
 
-    driver = HermesBrowserDriver(
+    driver = CdpBrowserDriver(
         settings=test_settings,
         uow_factory=uow_factory,
         browser_use=BrowserUseAdapter(settings=test_settings),
@@ -335,7 +335,7 @@ async def test_hermes_browser_finish_enforces_tier1_approval_and_persists_state(
         browsers.append(inst)
         return inst
 
-    driver = HermesBrowserDriver(
+    driver = CdpBrowserDriver(
         settings=test_settings,
         uow_factory=uow_factory,
         browser_use=adapter,
@@ -475,7 +475,7 @@ async def test_hermes_browser_driver_caps_sessions_and_releases_shared_bot_tab(
         release_bot_tab=AsyncMock(return_value={"closed": True}),
     )
 
-    driver = HermesBrowserDriver(
+    driver = CdpBrowserDriver(
         settings=settings,
         uow_factory=uow_factory,
         browser_use=BrowserUseAdapter(settings=settings),

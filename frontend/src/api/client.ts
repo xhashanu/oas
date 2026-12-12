@@ -2255,6 +2255,84 @@ export const api = {
         body: JSON.stringify(body ?? {}),
       }
     ),
+
+  runBacklinkFunnelCheck: (actionId: number, phase: "preflight" | "post" = "post") =>
+    request<{ action: BacklinkActionItem; funnel_check_status: string; evidence: Record<string, unknown> }>(
+      `/backlinks/actions/${actionId}/funnel-check?phase=${phase}`,
+      { method: "POST" }
+    ),
+
+  sweepBacklinkFunnelChecks: (limit = 20) =>
+    request<{ checked: number; results: Array<Record<string, unknown>> }>(
+      `/backlinks/funnel-check/sweep?limit=${limit}`,
+      { method: "POST" }
+    ),
+
+  getOfficeState: () => request<OfficeRoomStateResponse>("/agents/office"),
+
+  updateAgentProfile: (
+    slug: string,
+    body: {
+      soul_md?: string;
+      instructions_md?: string;
+      enabled?: boolean;
+      model_override?: string | null;
+      clear_model_override?: boolean;
+      daily_token_cap?: number;
+    }
+  ) =>
+    request<{ agent: AgentProfileItem }>(`/agents/${encodeURIComponent(slug)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  triggerOrchestratorTick: (force = true) =>
+    request<Record<string, unknown>>(`/agents/orchestrator/tick?force=${force}`, {
+      method: "POST",
+    }),
+
+  delegateAgentTask: (
+    slug: string,
+    body: { title: string; objective: string; priority?: number }
+  ) =>
+    request<{ task: AgentTaskItem }>(`/agents/${encodeURIComponent(slug)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  conveneMeeting: (body: { topic: string; participants?: string[] }) =>
+    request<{ meeting: AgentMeetingDetail }>("/agents/meetings", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getMeetingDetail: (meetingId: number) =>
+    request<{ meeting: AgentMeetingDetail }>(`/agents/meetings/${meetingId}`),
+
+  searchAgentMemory: (params: { q?: string; domain?: string; agent_slug?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set("q", params.q);
+    if (params.domain) sp.set("domain", params.domain);
+    if (params.agent_slug) sp.set("agent_slug", params.agent_slug);
+    if (params.limit) sp.set("limit", String(params.limit));
+    return request<{ items: AgentMemoryItem[] }>(`/agents/memory/search?${sp.toString()}`);
+  },
+
+  ingestAgentMemory: (body: {
+    memory_type?: string;
+    content_text: string;
+    domain?: string;
+    importance?: number;
+  }) =>
+    request<{ item: AgentMemoryItem }>("/agents/memory", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  deleteAgentMemory: (memoryId: number) =>
+    request<{ deleted: boolean; id: number }>(`/agents/memory/${memoryId}`, {
+      method: "DELETE",
+    }),
 };
 
 export interface TargetDomainItem {
@@ -2819,4 +2897,104 @@ export interface CatalogSyncResponse {
   elapsed_seconds: number;
   output_path: string;
   summary: CatalogSummaryResponse;
+}
+
+export interface AgentProfileItem {
+  id: number;
+  slug: string;
+  name: string;
+  role_title: string;
+  department: string;
+  is_orchestrator: boolean;
+  enabled: boolean;
+  soul_md: string;
+  instructions_md: string;
+  model_override: string | null;
+  daily_token_cap: number;
+  status: string;
+  current_task_id: number | null;
+  current_activity: string | null;
+  last_heartbeat_at: string | null;
+  updated_at: string;
+}
+
+export interface AgentTaskItem {
+  id: number;
+  assigned_agent_slug: string;
+  created_by_slug: string;
+  title: string;
+  objective: string;
+  priority: number;
+  status: string;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface SharedContextItem {
+  id: number;
+  author_agent_slug: string;
+  category: string;
+  summary_text: string;
+  importance: number;
+  created_at: string;
+}
+
+export interface AgentMeetingMessageItem {
+  id: number;
+  meeting_id: number;
+  speaker_slug: string;
+  turn_index: number;
+  message_md: string;
+  created_at: string;
+}
+
+export interface AgentMeetingDetail {
+  id: number;
+  topic: string;
+  called_by_slug: string;
+  status: string;
+  participants_json: string;
+  summary_md: string | null;
+  action_items_json: string;
+  started_at: string;
+  ended_at: string | null;
+  messages?: AgentMeetingMessageItem[];
+}
+
+export interface AgentMemoryItem {
+  id: number;
+  memory_type: string;
+  author_agent: string;
+  domain: string | null;
+  content_text: string;
+  importance: number;
+  access_count: number;
+  created_at: string;
+  rag_score?: number;
+}
+
+export interface OfficeRoomStateResponse {
+  agents: AgentProfileItem[];
+  tasks: AgentTaskItem[];
+  meetings: AgentMeetingDetail[];
+  shared_context: SharedContextItem[];
+  usage: {
+    global: {
+      input_tokens: number;
+      cached_tokens: number;
+      output_tokens: number;
+      total_tokens: number;
+      est_cost_usd: number;
+      calls: number;
+    };
+    by_agent: Array<{
+      agent_slug: string;
+      total_tokens: number;
+      est_cost_usd: number;
+      calls: number;
+    }>;
+    daily_token_budget: number;
+    daily_usd_cap: number;
+    llm_configured: boolean;
+  };
 }

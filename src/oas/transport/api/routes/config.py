@@ -36,7 +36,7 @@ class UpdateConfigRequest(BaseModel):
     quiet_hours_start_hour: int | None = None
     quiet_hours_end_hour: int | None = None
     browser_use_enabled: bool | None = None
-    browser_use_driver: Literal["auto", "env_llm", "hermes", "human"] | None = None
+    browser_use_driver: Literal["auto", "env_llm", "human"] | None = None
     browser_use_headless: bool | None = None
     browser_use_otp_enabled: bool | None = None
     browser_use_otp_account_label: str | None = None

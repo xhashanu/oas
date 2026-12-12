@@ -1,0 +1,127 @@
+"""Native OAS cron schedules for autonomous multi-agent and operational loops."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ScheduledJobSpec:
+    """Native cron job specification mapped to job_queue."""
+
+    name: str
+    cron: str
+    job_type: str
+    slot_granularity: str  # "minute" | "hour" | "day" | "week"
+    priority: int
+    payload: dict[str, Any]
+
+
+DEFAULT_NATIVE_SPECS: tuple[ScheduledJobSpec, ...] = (
+    ScheduledJobSpec(
+        name="inbox_delta_sync",
+        cron="*/10 * * * *",
+        job_type="inbox_sync",
+        slot_granularity="minute",
+        priority=80,
+        payload={},
+    ),
+    ScheduledJobSpec(
+        name="agent_orchestrator_tick",
+        cron="0 */2 * * *",
+        job_type="agent_orchestrator_tick",
+        slot_granularity="hour",
+        priority=75,
+        payload={"trigger": "scheduled_2h"},
+    ),
+    ScheduledJobSpec(
+        name="agent_weekly_strategy_meeting",
+        cron="0 3 * * 1",
+        job_type="agent_meeting_run",
+        slot_granularity="week",
+        priority=65,
+        payload={
+            "topic": "Weekly Authority & Web Presence Review",
+            "participant_slugs": ["atlas", "scout", "sage", "sentinel"],
+            "called_by": "atlas",
+        },
+    ),
+    ScheduledJobSpec(
+        name="funnel_check_sweep",
+        cron="45 2 * * *",
+        job_type="funnel_check_sweep",
+        slot_granularity="day",
+        priority=60,
+        payload={"limit": 20},
+    ),
+    ScheduledJobSpec(
+        name="memory_rag_prune",
+        cron="15 4 * * 0",
+        job_type="memory_rag_prune",
+        slot_granularity="week",
+        priority=40,
+        payload={"max_per_domain": 25},
+    ),
+    ScheduledJobSpec(
+        name="analytics_daily_sync",
+        cron="30 1 * * *",
+        job_type="analytics_sync",
+        slot_granularity="day",
+        priority=60,
+        payload={"days_back": 5, "inspect_limit": 20, "force": False},
+    ),
+    ScheduledJobSpec(
+        name="metrics_snapshot",
+        cron="35 1 * * *",
+        job_type="metrics_snapshot",
+        slot_granularity="day",
+        priority=55,
+        payload={"force": False},
+    ),
+    ScheduledJobSpec(
+        name="goals_daily_evaluate_and_rollover",
+        cron="50 1 * * *",
+        job_type="goals_evaluate",
+        slot_granularity="day",
+        priority=60,
+        payload={"sync_workspace": False},
+    ),
+    ScheduledJobSpec(
+        name="discovery_crawl",
+        cron="0 2 * * *",
+        job_type="discovery_run",
+        slot_granularity="day",
+        priority=70,
+        payload={"max_queries": 5},
+    ),
+    ScheduledJobSpec(
+        name="post_win_link_verify",
+        cron="15 3 * * *",
+        job_type="link_verify",
+        slot_granularity="day",
+        priority=50,
+        payload={"limit": 25},
+    ),
+    ScheduledJobSpec(
+        name="weekly_seo_audit_batch",
+        cron="0 4 * * 1",
+        job_type="seo_audit_batch",
+        slot_granularity="week",
+        priority=50,
+        payload={"limit": 5, "check_internal_links": True, "force": False},
+    ),
+    ScheduledJobSpec(
+        name="backlinks_funnel_automation",
+        cron="30 */6 * * *",
+        job_type="backlink_run_automation",
+        slot_granularity="hour",
+        priority=55,
+        payload={
+            "seed_topic": "online converter utilities",
+            "limit_per_funnel": 4,
+            "discovery_source": "auto",
+            "retry_failed": False,
+        },
+    ),
+)

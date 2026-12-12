@@ -1075,6 +1075,9 @@ class BacklinkAction(Base):
         Integer, nullable=False, default=0, server_default="0"
     )
     link_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    funnel_check_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    funnel_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    funnel_check_evidence_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
     )
@@ -1271,4 +1274,197 @@ class PortalCredential(Base):
         default=utcnow,
         onupdate=utcnow,
         server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class AgentProfile(Base):
+    """Autonomous OAS employee profile with individual soul, instructions, and live status."""
+
+    __tablename__ = "agent_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    role_title: Mapped[str] = mapped_column(String(120), nullable=False)
+    department: Mapped[str] = mapped_column(String(60), nullable=False, default="growth", server_default="growth")
+    is_orchestrator: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("1")
+    )
+    soul_md: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    instructions_md: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    model_override: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    daily_token_cap: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=100_000, server_default="100000"
+    )
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="idle", server_default="idle"
+    )
+    current_task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_activity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class AgentTask(Base):
+    """Delegated unit of work assigned by Atlas or owner to an employee subagent."""
+
+    __tablename__ = "agent_tasks"
+    __table_args__ = (
+        Index("idx_agent_tasks_agent_status", "assigned_agent_slug", "status"),
+        Index("idx_agent_tasks_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_task_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("agent_tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_agent_slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    created_by_slug: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="atlas", server_default="atlas"
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    objective: Mapped[str] = mapped_column(Text, nullable=False)
+    input_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    output_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=50, server_default="50")
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="queued", server_default="queued"
+    )
+    correlation_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class SharedContextEntry(Base):
+    """Connected shared working-memory entry visible across OAS employees."""
+
+    __tablename__ = "shared_context_entries"
+    __table_args__ = (
+        Index("idx_shared_context_cat_imp", "category", "importance", "created_at"),
+        Index("idx_shared_context_entity", "entity_type", "entity_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    author_agent_slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    entity_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary_text: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    importance: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class AgentMeeting(Base):
+    """Multi-employee authority & web-presence strategy meeting."""
+
+    __tablename__ = "agent_meetings"
+    __table_args__ = (Index("idx_agent_meetings_status", "status", "started_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    topic: Mapped[str] = mapped_column(String(255), nullable=False)
+    called_by_slug: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="atlas", server_default="atlas"
+    )
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="active", server_default="active"
+    )
+    participants_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]"
+    )
+    summary_md: Mapped[str | None] = mapped_column(Text, nullable=True)
+    action_items_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]"
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AgentMeetingMessage(Base):
+    """Single employee turn inside an AgentMeeting."""
+
+    __tablename__ = "agent_meeting_messages"
+    __table_args__ = (Index("idx_meeting_msgs_meeting_turn", "meeting_id", "turn_index"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    meeting_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("agent_meetings.id", ondelete="CASCADE"), nullable=False
+    )
+    speaker_slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    turn_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    message_md: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class LlmUsageLedger(Base):
+    """Per-call LLM token and USD spend ledger enforcing daily circuit breakers."""
+
+    __tablename__ = "llm_usage_ledger"
+    __table_args__ = (
+        Index("idx_llm_usage_agent_created", "agent_slug", "created_at"),
+        Index("idx_llm_usage_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    agent_slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    est_cost_usd: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default="0.0"
+    )
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class AgentMemoryChunk(Base):
+    """SQLite-native hybrid RAG long-term qualitative memory chunk."""
+
+    __tablename__ = "agent_memory_chunks"
+    __table_args__ = (
+        Index("idx_memory_domain_type", "domain", "memory_type", "importance"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    memory_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    author_agent: Mapped[str] = mapped_column(String(40), nullable=False)
+    domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    entity_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content_text: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    embedding_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    importance: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
+    access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
     )

@@ -114,6 +114,10 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr | None = None
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
+    llm_fast_model: str | None = None
+    llm_daily_token_budget: int = Field(default=500_000, ge=1000, le=50_000_000)
+    llm_daily_usd_cap: float = Field(default=2.00, ge=0.05, le=1000.0)
+    memory_embedding_provider: Literal["fastembed", "ollama", "gemini", "openai", "none"] = "fastembed"
 
     # Growth OS: Analytics (GA4 + GSC), Workspace Sync, Goals & Optional DataForSEO
     ga4_property_id: str | None = None
@@ -166,12 +170,9 @@ class Settings(BaseSettings):
     pagespeed_daily_limit: int = Field(default=100, ge=1, le=25000)
     sitemap_probe_limit: int = Field(default=50, ge=1, le=500)
 
-    # Fallback Scheduler & Hermes Passive Coordination
-    scheduler_hermes_grace_minutes: int = Field(default=20, ge=0, le=1440)
-
-    # Multi-Funnel Backlinks & Unified Browser-Use (Hermes, .env LLM, Owner Live Browser)
+    # Multi-Funnel Backlinks & Unified Browser-Use (.env LLM, Owner Live Browser)
     browser_use_enabled: bool = True
-    browser_use_driver: Literal["auto", "env_llm", "hermes", "human"] = "auto"
+    browser_use_driver: Literal["auto", "env_llm", "human"] = "auto"
     browser_use_llm_provider: Literal[
         "auto", "gemini", "openai", "anthropic", "ollama", "browser_use"
     ] = "auto"
@@ -244,6 +245,7 @@ class Settings(BaseSettings):
         "google_cse_api_key",
         "google_cse_cx",
         "llm_api_key",
+        "llm_fast_model",
         "ga4_property_id",
         "gsc_site_url",
         "google_calendar_id",

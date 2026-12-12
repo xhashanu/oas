@@ -20,6 +20,7 @@ import { GoalsCodeView, type GoalsCodeSubtab } from "./views/GoalsCodeView";
 import { InboxView, type InboxSubtab } from "./views/InboxView";
 import { type LiveBrowserIntent } from "./views/LiveBrowserView";
 import { LoginView } from "./views/LoginView";
+import { OfficeRoomView } from "./views/OfficeRoomView";
 import { OverviewView } from "./views/OverviewView";
 import { ProfilesVaultView } from "./views/ProfilesVaultView";
 import { SeoAnalyticsView, type SeoAnalyticsSubtab } from "./views/SeoAnalyticsView";
@@ -27,6 +28,7 @@ import { SettingsView, type SettingsTileId } from "./views/SettingsView";
 
 const TABS = [
   "dashboard",
+  "office",
   "domains",
   "inbox",
   "backlinks",
@@ -592,6 +594,8 @@ function DashboardApp() {
             onNotify={notify}
           />
         )}
+
+        {tab === "office" && <OfficeRoomView onNotify={notify} />}
 
         {tab === "domains" && (
           <DomainsView

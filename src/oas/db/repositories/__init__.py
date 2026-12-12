@@ -1,5 +1,6 @@
 """Repository exports."""
 
+from oas.db.repositories.agents import AgentRepository
 from oas.db.repositories.analytics import AnalyticsRepository
 from oas.db.repositories.audit import AuditRepository
 from oas.db.repositories.backlinks import (
@@ -32,6 +33,7 @@ from oas.db.repositories.workspaces import (
 )
 
 __all__ = [
+    "AgentRepository",
     "AnalyticsRepository",
     "ApiCacheRepository",
     "AuditRepository",

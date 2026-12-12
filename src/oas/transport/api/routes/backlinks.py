@@ -662,3 +662,25 @@ async def get_brand_kit_asset(
 ) -> FileResponse:
     path = get_container(request).backlinks.resolve_brand_kit_asset(filename)
     return FileResponse(path=path, filename=path.name)
+
+
+@router.post("/actions/{action_id}/funnel-check")
+async def run_backlink_funnel_check(
+    action_id: int,
+    request: Request,
+    phase: Literal["preflight", "post"] = Query("post"),
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    c = get_container(request)
+    if phase == "preflight":
+        return await c.funnel_checker.check_funnel_preflight(action_id)
+    return await c.funnel_checker.verify_live_backlink_dom(action_id)
+
+
+@router.post("/funnel-check/sweep")
+async def sweep_backlink_funnel_checks(
+    request: Request,
+    limit: int = Query(20, ge=1, le=100),
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    return await get_container(request).funnel_checker.run_sweep(limit=limit)

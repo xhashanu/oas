@@ -45,6 +45,7 @@ export const SIDEBAR_DOMAINS: NavDomain[] = [
     title: "Workspace",
     items: [
       { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+      { id: "office", label: "Office Room", icon: Bot },
       { id: "domains", label: "Domains", icon: Globe },
       { id: "inbox", label: "Inbox", icon: Inbox },
     ],

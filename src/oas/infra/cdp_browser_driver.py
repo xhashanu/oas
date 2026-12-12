@@ -282,8 +282,8 @@ class HermesBrowserSession:
     closed: bool = False
 
 
-class HermesBrowserDriver:
-    """Allows Hermes MCP agents to drive Chromium directly over CDP with OAS guardrails."""
+class CdpBrowserDriver:
+    """Allows OAS agents to drive Chromium directly over CDP with OAS guardrails."""
 
     MAX_ACTIVE_SESSIONS = 3
     IDLE_TIMEOUT_SECONDS = 600.0

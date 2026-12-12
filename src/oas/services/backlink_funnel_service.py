@@ -39,9 +39,9 @@ from oas.domain.models import PolicyContext, RuntimeConfig
 from oas.domain.urls import canonical_domain, canonical_url_key, clean_url
 from oas.infra._browser_use_runner import compile_browser_task_prompt
 from oas.infra.browser_use_adapter import BrowserActionResult, BrowserUseAdapter
+from oas.infra.cdp_browser_driver import CdpBrowserDriver
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
-from oas.infra.hermes_browser_driver import HermesBrowserDriver
 from oas.infra.http_safe import SafeHttpClient, resolve_and_validate_host, validate_http_url
 from oas.infra.lychee_adapter import LycheeAdapter
 from oas.infra.politeness import DomainPolitenessLimiter
@@ -327,7 +327,8 @@ class BacklinkFunnelService:
         catalog: SiteCatalogAdapter,
         browser_use: BrowserUseAdapter,
         github_sync: GitHubSyncClient,
-        hermes_browser: HermesBrowserDriver | None = None,
+        cdp_browser: CdpBrowserDriver | None = None,
+        hermes_browser: CdpBrowserDriver | None = None,
         politeness: DomainPolitenessLimiter | None = None,
         gmail_client: WorkspaceApiClient | None = None,
         vault: VaultCrypto | None = None,
@@ -342,7 +343,7 @@ class BacklinkFunnelService:
         self._lychee = lychee
         self._catalog = catalog
         self._browser_use = browser_use
-        self._hermes_browser = hermes_browser
+        self._hermes_browser = cdp_browser or hermes_browser
         self._hermes_session_meta: dict[str, dict[str, Any]] = {}
         self._github = github_sync
         self._politeness = politeness

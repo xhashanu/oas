@@ -10,13 +10,15 @@ from oas.config import DynamicConfigStore, Settings, get_settings
 from oas.db.engine import create_db_engine, create_session_factory
 from oas.db.uow import UoWFactory, make_uow_factory
 from oas.infra.browser_use_adapter import BrowserUseAdapter
+from oas.infra.cdp_browser_driver import CdpBrowserDriver
 from oas.infra.email_verifier import EmailVerifier, MxProbeLimiter
+from oas.infra.embedding_client import EmbeddingClient
 from oas.infra.ga4_client import Ga4Client
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
 from oas.infra.gsc_client import GscClient
-from oas.infra.hermes_browser_driver import HermesBrowserDriver
 from oas.infra.http_safe import SafeHttpClient
+from oas.infra.llm_gateway import LlmGateway
 from oas.infra.lychee_adapter import LycheeAdapter
 from oas.infra.pagespeed_client import PageSpeedClient
 from oas.infra.politeness import DomainPolitenessLimiter
@@ -43,15 +45,20 @@ from oas.services.domain_prospect_service import DomainProspectService
 from oas.services.draft_service import DraftService
 from oas.services.email_verification_service import EmailVerificationService
 from oas.services.engineering_service import EngineeringService
+from oas.services.funnel_checker_service import FunnelCheckerService
 from oas.services.goal_service import GoalService
 from oas.services.health_service import HealthService
 from oas.services.inbox_service import InboxService
 from oas.services.job_service import JobService
+from oas.services.meeting_service import MeetingService
+from oas.services.memory_rag_service import MemoryRagService
+from oas.services.orchestrator_service import OrchestratorService
 from oas.services.outreach_service import OutreachService
 from oas.services.prospect_service import ProspectService
 from oas.services.reporting_service import ReportingService
 from oas.services.seo_audit_service import SeoAuditService
 from oas.services.shared_browser_service import SharedBrowserService
+from oas.services.shared_context_service import SharedContextService
 from oas.services.suppression_service import SuppressionService
 from oas.services.sync_guard import SyncGuard
 from oas.services.system_update_service import SystemUpdateService
@@ -83,7 +90,7 @@ class ServiceContainer:
     ops_sync: WorkspaceOpsSyncClient
     github: GitHubSyncClient
     browser_use: BrowserUseAdapter
-    hermes_browser: HermesBrowserDriver
+    cdp_browser: CdpBrowserDriver
     shared_browser: SharedBrowserService
     auth: AuthService
     config: ConfigService
@@ -109,9 +116,15 @@ class ServiceContainer:
     jobs: JobService
     health: HealthService
     system_updates: SystemUpdateService
+    llm_gateway: LlmGateway
+    memory_rag: MemoryRagService
+    shared_context: SharedContextService
+    funnel_checker: FunnelCheckerService
+    meetings: MeetingService
+    orchestrator: OrchestratorService
 
     async def close(self) -> None:
-        await self.hermes_browser.close_all()
+        await self.cdp_browser.close_all()
         await self.shared_browser.manager.shutdown()
         if isinstance(self.catalog, MariaDBCatalogAdapter):
             await self.catalog.close()
@@ -204,9 +217,24 @@ def build_container(
         github_repo=cfg.github_repo,
         github_token=github_token_str,
     )
+    llm_gateway = LlmGateway(
+        settings=cfg,
+        uow_factory=uow_factory,
+        telegram=telegram,
+    )
+    embedding_client = EmbeddingClient(cfg)
+    memory_rag_svc = MemoryRagService(
+        uow_factory=uow_factory,
+        embedding_client=embedding_client,
+    )
+    shared_context_svc = SharedContextService(
+        uow_factory=uow_factory,
+        bus=bus,
+    )
     browser_use_adapter = BrowserUseAdapter(
         settings=cfg,
         politeness=discovery_politeness,
+        llm_gateway=llm_gateway,
     )
     shared_browser_mgr = SharedBrowserManager(cfg, can_spawn_local=can_spawn_local_browser)
     shared_browser_svc = SharedBrowserService(
@@ -216,7 +244,7 @@ def build_container(
         bus=bus,
         vault=vault,
     )
-    hermes_browser_driver = HermesBrowserDriver(
+    cdp_browser_driver = CdpBrowserDriver(
         settings=cfg,
         uow_factory=uow_factory,
         browser_use=browser_use_adapter,
@@ -272,7 +300,7 @@ def build_container(
         lychee=lychee_adapter,
         catalog=catalog,
         browser_use=browser_use_adapter,
-        hermes_browser=hermes_browser_driver,
+        cdp_browser=cdp_browser_driver,
         github_sync=github_client,
         politeness=discovery_politeness,
         gmail_client=gmail,
@@ -285,6 +313,9 @@ def build_container(
         uow_factory=uow_factory,
         config_service=config_svc,
         http_client=safe_http,
+        llm_gateway=llm_gateway,
+        shared_context=shared_context_svc,
+        memory_rag=memory_rag_svc,
     )
     outreach_svc = OutreachService(
         settings=cfg,
@@ -370,8 +401,28 @@ def build_container(
         browser_use=browser_use_adapter,
     )
     system_updates_svc = SystemUpdateService(uow_factory=uow_factory)
+    funnel_checker_svc = FunnelCheckerService(
+        uow_factory=uow_factory,
+        http_client=safe_http,
+        shared_context=shared_context_svc,
+        memory_rag=memory_rag_svc,
+    )
+    meeting_svc = MeetingService(
+        uow_factory=uow_factory,
+        llm=llm_gateway,
+        shared_context=shared_context_svc,
+        memory_rag=memory_rag_svc,
+    )
+    orchestrator_svc = OrchestratorService(
+        uow_factory=uow_factory,
+        llm=llm_gateway,
+        shared_context=shared_context_svc,
+        meeting_service=meeting_svc,
+        funnel_checker=funnel_checker_svc,
+        memory_rag=memory_rag_svc,
+    )
 
-    return ServiceContainer(
+    container = ServiceContainer(
         settings=cfg,
         engine=engine,
         session_factory=session_factory,
@@ -391,7 +442,7 @@ def build_container(
         ops_sync=ops_sync_client,
         github=github_client,
         browser_use=browser_use_adapter,
-        hermes_browser=hermes_browser_driver,
+        cdp_browser=cdp_browser_driver,
         shared_browser=shared_browser_svc,
         auth=auth_svc,
         config=config_svc,
@@ -417,4 +468,12 @@ def build_container(
         jobs=job_svc,
         health=health_svc,
         system_updates=system_updates_svc,
+        llm_gateway=llm_gateway,
+        memory_rag=memory_rag_svc,
+        shared_context=shared_context_svc,
+        funnel_checker=funnel_checker_svc,
+        meetings=meeting_svc,
+        orchestrator=orchestrator_svc,
     )
+    orchestrator_svc._container = container
+    return container

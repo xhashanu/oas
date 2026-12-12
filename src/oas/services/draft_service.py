@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jinja2 import Environment, StrictUndefined
 
@@ -26,6 +26,11 @@ from oas.domain.models import PolicyContext
 from oas.infra.http_safe import SafeHttpClient
 from oas.observability import GUARDRAIL_DENIALS_TOTAL
 from oas.services.config_service import ConfigService
+
+if TYPE_CHECKING:
+    from oas.infra.llm_gateway import LlmGateway
+    from oas.services.memory_rag_service import MemoryRagService
+    from oas.services.shared_context_service import SharedContextService
 
 UNSUBSCRIBE_URL_PLACEHOLDER = "{{UNSUBSCRIBE_URL}}"
 
@@ -256,11 +261,17 @@ class DraftService:
         uow_factory: UoWFactory,
         config_service: ConfigService,
         http_client: SafeHttpClient | None = None,
+        llm_gateway: LlmGateway | None = None,
+        shared_context: SharedContextService | None = None,
+        memory_rag: MemoryRagService | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
         self._config_service = config_service
         self._http = http_client
+        self._llm = llm_gateway
+        self._shared_context = shared_context
+        self._memory_rag = memory_rag
 
     @staticmethod
     def _parse_verif_status(raw: Any) -> EmailVerificationStatus:
@@ -498,11 +509,10 @@ class DraftService:
             if UNSUBSCRIBE_URL_PLACEHOLDER not in body_text:
                 body_text = f"{body_text}\n\nUnsubscribe instantly: {UNSUBSCRIBE_URL_PLACEHOLDER}"
         else:
-            subject, body_text = render_draft_template(
-                prospect,
+            subject, body_text = await self._generate_quill_or_template(
+                prospect=prospect,
                 step_number=step_number,
-                settings=self._settings,
-                template_variant=resolved_variant,
+                resolved_variant=resolved_variant,
             )
 
         lint_res = await self.lint_draft_payload(
@@ -890,3 +900,131 @@ class DraftService:
             "by_step": by_step,
             "by_variant": by_variant,
         }
+
+    @staticmethod
+    def _has_unresolved_placeholders(text: str) -> bool:
+        stripped = text.replace(UNSUBSCRIBE_URL_PLACEHOLDER, "")
+        return bool(
+            "{{" in stripped
+            or "}}" in stripped
+            or "[INSERT" in stripped.upper()
+            or "[YOUR" in stripped.upper()
+        )
+
+    async def _generate_quill_or_template(
+        self,
+        *,
+        prospect: dict[str, Any],
+        step_number: int,
+        resolved_variant: str,
+    ) -> tuple[str, str]:
+        if self._llm is None or not self._llm.configured:
+            return render_draft_template(
+                prospect,
+                step_number=step_number,
+                settings=self._settings,
+                template_variant=resolved_variant,
+            )
+
+        domain = str(prospect.get("domain") or "")
+        ctx_block = (
+            await self._shared_context.build_context_window(for_agent_slug="quill", token_budget=600)
+            if self._shared_context is not None
+            else ""
+        )
+        rag_block = (
+            await self._memory_rag.format_memory_block(
+                query=f"{domain} {prospect.get('page_title') or ''} {prospect.get('discovery_mode') or ''}",
+                agent_slug="quill",
+                domain=domain or None,
+                max_tokens=300,
+            )
+            if self._memory_rag is not None
+            else ""
+        )
+
+        static_sys = (
+            "You are Quill, OAS's Outreach Copywriter. Write a complete, natural, concise outreach email "
+            "(<= 150 words) with zero unresolved {{placeholders}} or [brackets]. "
+            'Respond strictly as JSON: {"subject": "...", "body_text": "..."}'
+        )
+        prospect_ctx = {
+            "domain": domain,
+            "target_url": prospect.get("target_url"),
+            "page_title": prospect.get("page_title"),
+            "section_heading": prospect.get("section_heading"),
+            "broken_url": prospect.get("broken_url"),
+            "suggested_tool_url": prospect.get("suggested_tool_url"),
+            "discovery_mode": prospect.get("discovery_mode"),
+            "step_number": step_number,
+            "site_name": self._settings.site_name,
+            "site_domain": self._settings.site_domain,
+            "owner_name": self._settings.owner_name,
+        }
+        dynamic_usr = (
+            f"PROSPECT CONTEXT:\n{json.dumps(prospect_ctx, ensure_ascii=False)}\n"
+            + (f"\n{ctx_block}\n" if ctx_block else "")
+            + (f"\n{rag_block}\n" if rag_block else "")
+        )
+
+        repair_note = ""
+        for attempt in range(2):
+            prompt = dynamic_usr + (f"\nREPAIR REQUIREMENT: {repair_note}" if repair_note else "")
+            res = await self._llm.complete(
+                agent_slug="quill",
+                static_system_prompt=static_sys,
+                dynamic_user_prompt=prompt,
+                role_cap_key="quill",
+                max_output_tokens=350,
+                expect_json=True,
+            )
+            if not res.ok or not res.parsed_json:
+                break
+            subj = str(res.parsed_json.get("subject") or "").strip()
+            body = str(res.parsed_json.get("body_text") or "").strip()
+            if not subj or not body:
+                repair_note = "Both subject and body_text must be non-empty."
+                continue
+            if self._has_unresolved_placeholders(subj) or self._has_unresolved_placeholders(body):
+                repair_note = "Remove all {{...}} or [INSERT...] placeholders."
+                continue
+            if len(body.split()) < 30:
+                repair_note = "Write a complete email (>= 35 words) with greeting, context, value, and sign-off."
+                continue
+            if UNSUBSCRIBE_URL_PLACEHOLDER not in body:
+                body = f"{body}\n\nUnsubscribe instantly: {UNSUBSCRIBE_URL_PLACEHOLDER}"
+            lint_res = await self.lint_draft_payload(
+                subject=subj,
+                body_text=body,
+                suggested_tool_url=prospect.get("suggested_tool_url"),
+            )
+            if int(lint_res.get("blocking_errors") or 0) == 0:
+                return subj, body
+            repair_note = "Fix lint blocking errors: " + "; ".join(
+                str(w.get("message") or "") for w in lint_res.get("warnings", [])[:2]
+            )
+            if attempt == 1:
+                break
+
+        return render_draft_template(
+            prospect,
+            step_number=step_number,
+            settings=self._settings,
+            template_variant=resolved_variant,
+        )
+
+    async def generate_for_prospect(
+        self,
+        prospect_id: int,
+        *,
+        actor_id: str,
+        actor_scope: str,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Convenience wrapper for agent-triggered draft generation."""
+        return await self.create_draft(
+            prospect_id=prospect_id,
+            actor_id=actor_id,
+            actor_scope=actor_scope,
+            correlation_id=correlation_id,
+        )

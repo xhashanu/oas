@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import email.utils
 import hmac
+import html
 import json
+import quopri
 import re
 import secrets
 import time
@@ -40,6 +42,29 @@ DEFAULT_AUTH_ALLOWED_DOMAINS: tuple[str, ...] = (
     "stytch.com",
     "workos.com",
     "amazoncognito.com",
+    "sendgrid.net",
+    "postmarkapp.com",
+    "pstmrk.it",
+    "mailgun.org",
+    "amazonses.com",
+    "awstrack.me",
+    "mandrillapp.com",
+)
+TRUSTED_AUTH_AND_ESP_DOMAINS = DEFAULT_AUTH_ALLOWED_DOMAINS
+
+_JUNK_URL_RE = re.compile(
+    r"(^mailto:|unsubscribe|opt-out|optout|privacy|terms|help|support|"
+    r"twitter\.com|x\.com|linkedin\.com|facebook\.com|instagram\.com|"
+    r"\.(png|jpg|jpeg|gif|svg|webp|woff2?|ttf|css|ico)(\?|$))",
+    re.IGNORECASE,
+)
+_ANCHOR_SCORE_RE = re.compile(
+    r"(verify|confirm|activate|sign\s*in|log\s*in|complete registration|magic\s*link|accept invite)",
+    re.IGNORECASE,
+)
+_URL_PATH_SCORE_RE = re.compile(
+    r"(/verify|/confirm|/activate|/auth|/magic|[?&](token|code|key)=)",
+    re.IGNORECASE,
 )
 
 _OTP_KEYWORDS = (
@@ -170,41 +195,73 @@ def extract_otp_code(text: str) -> str | None:
     return best_code
 
 
-def extract_verification_urls(body_text: str, body_html: str | None) -> list[str]:
-    """Extract candidate verification/magic links ordered by relevance without fetching them."""
-    candidates: list[tuple[int, str]] = []
+def _decode_email_part(raw: str) -> str:
+    if not raw:
+        return ""
+    if "=\n" in raw or "=3D" in raw or "=3d" in raw:
+        try:
+            raw = quopri.decodestring(raw.encode("utf-8", errors="replace")).decode(
+                "utf-8", errors="replace"
+            )
+        except Exception:
+            pass
+    return html.unescape(raw)
+
+
+def extract_verification_links(
+    body_text: str,
+    body_html: str | None,
+) -> list[tuple[str, str | None]]:
+    """Extract & deterministically score verification/magic links as (url, label) without fetching."""
+    candidates: list[tuple[int, str, str | None]] = []
     seen: set[str] = set()
 
-    if body_html:
-        for href, anchor_text in _extract_links_from_html(body_html):
-            if href in seen:
+    clean_html = _decode_email_part(body_html) if body_html else ""
+    clean_text = _decode_email_part(body_text) if body_text else ""
+
+    if clean_html:
+        for href, anchor_text in _extract_links_from_html(clean_html):
+            if href in seen or _JUNK_URL_RE.search(href):
                 continue
             seen.add(href)
             score = 0
-            if _LINK_HINT_RE.search(href):
+            if _ANCHOR_SCORE_RE.search(anchor_text):
+                score += 18
+            elif _LINK_HINT_RE.search(anchor_text):
                 score += 10
-            if _LINK_HINT_RE.search(anchor_text):
-                score += 10
-            if score > 0:
-                candidates.append((score, href))
+            if _URL_PATH_SCORE_RE.search(href):
+                score += 15
+            elif _LINK_HINT_RE.search(href):
+                score += 8
+            if score >= 8:
+                candidates.append((score, href, anchor_text or None))
 
-    if body_text:
-        for match in _URL_RE.finditer(body_text):
+    if clean_text:
+        for match in _URL_RE.finditer(clean_text):
             url = match.group(0).rstrip(".,;:")
-            if url in seen:
+            if url in seen or _JUNK_URL_RE.search(url):
                 continue
             seen.add(url)
-            ctx = body_text[max(0, match.start() - 80) : min(len(body_text), match.end() + 80)]
+            ctx = clean_text[max(0, match.start() - 80) : min(len(clean_text), match.end() + 80)]
             score = 0
-            if _LINK_HINT_RE.search(url):
-                score += 10
-            if _LINK_HINT_RE.search(ctx):
+            if _URL_PATH_SCORE_RE.search(url):
+                score += 15
+            elif _LINK_HINT_RE.search(url):
                 score += 8
-            if score > 0:
-                candidates.append((score, url))
+            if _ANCHOR_SCORE_RE.search(ctx):
+                score += 12
+            elif _LINK_HINT_RE.search(ctx):
+                score += 6
+            if score >= 8:
+                candidates.append((score, url, None))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return [url for _, url in candidates[:10]]
+    return [(url, label) for _, url, label in candidates[:10]]
+
+
+def extract_verification_urls(body_text: str, body_html: str | None) -> list[str]:
+    """Extract candidate verification/magic links ordered by relevance without fetching them."""
+    return [url for url, _ in extract_verification_links(body_text, body_html)]
 
 
 @dataclass
@@ -419,56 +476,77 @@ class WorkspaceOtpBroker:
                     continue
 
                 otp_code = extract_otp_code(f"{msg.get('subject') or ''} {combined_text}")
-                if otp_code:
-                    session.seen_message_ids.add(msg_id)
-                    session.hits_returned += 1
-                    session.events.append(
-                        {"event": "otp_code_received", "message_id": msg_id}
-                    )
-                    return {
-                        "found": True,
-                        "kind": "otp_code",
-                        "value": otp_code,
-                        "message_id": msg_id,
-                        "cap_reached": False,
-                    }
+                scored_links = extract_verification_links(
+                    plain_body, body_html if isinstance(body_html, str) else None
+                )
+                valid_verify_url: str | None = None
+                valid_link_label: str | None = None
+                valid_verify_host: str | None = None
+                off_domain_url: str | None = None
+                off_domain_host: str | None = None
 
-                urls = extract_verification_urls(plain_body, body_html if isinstance(body_html, str) else None)
-                for candidate_url in urls:
+                for candidate_url, link_label in scored_links:
                     try:
                         norm_url, host, port = validate_http_url(candidate_url)
                         await resolve_and_validate_host(host, port)
                     except SSRFBlockedError:
                         continue
                     dom = canonical_domain(norm_url) or host.lower()
+                    if _domain_matches(dom, session.allowed_domains | session.auth_allowed_domains):
+                        valid_verify_url = norm_url
+                        valid_link_label = link_label
+                        valid_verify_host = host.lower()
+                        break
+                    if off_domain_url is None:
+                        off_domain_url = norm_url
+                        off_domain_host = dom
+
+                if otp_code or valid_verify_url:
                     session.seen_message_ids.add(msg_id)
                     session.hits_returned += 1
-                    if _domain_matches(dom, session.allowed_domains | session.auth_allowed_domains):
-                        session.events.append(
-                            {
-                                "event": "verify_url_received",
-                                "message_id": msg_id,
-                                "host": dom,
-                            }
-                        )
-                        return {
-                            "found": True,
-                            "kind": "verify_url",
-                            "value": norm_url,
+                    if otp_code and valid_verify_url:
+                        kind = "both"
+                    elif otp_code:
+                        kind = "otp_code"
+                    else:
+                        kind = "verify_url"
+                    session.events.append(
+                        {
+                            "event": f"{kind}_received",
                             "message_id": msg_id,
-                            "cap_reached": False,
+                            "host": valid_verify_host,
                         }
+                    )
+                    return {
+                        "found": True,
+                        "kind": kind,
+                        "otp_code": otp_code,
+                        "verify_url": valid_verify_url,
+                        "link_label": valid_link_label,
+                        "verify_host": valid_verify_host,
+                        "value": otp_code or valid_verify_url,
+                        "message_id": msg_id,
+                        "cap_reached": False,
+                    }
+
+                if off_domain_url:
+                    session.seen_message_ids.add(msg_id)
+                    session.hits_returned += 1
                     session.events.append(
                         {
                             "event": "off_domain_verify_url",
                             "message_id": msg_id,
-                            "host": dom,
+                            "host": off_domain_host,
                         }
                     )
                     return {
                         "found": True,
                         "kind": "off_domain_verify_url",
-                        "value": norm_url,
+                        "otp_code": None,
+                        "verify_url": off_domain_url,
+                        "link_label": None,
+                        "verify_host": off_domain_host,
+                        "value": off_domain_url,
                         "message_id": msg_id,
                         "cap_reached": False,
                     }

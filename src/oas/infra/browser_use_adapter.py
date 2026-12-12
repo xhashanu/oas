@@ -14,9 +14,12 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    from oas.infra.llm_gateway import LlmGateway
 
 from oas.config import Settings
 from oas.domain.backlink_payload import ActionPayloadV2
@@ -407,9 +410,11 @@ class BrowserUseAdapter:
         *,
         settings: Settings,
         politeness: DomainPolitenessLimiter | None = None,
+        llm_gateway: LlmGateway | None = None,
     ) -> None:
         self._settings = settings
         self._politeness = politeness
+        self._llm_gateway = llm_gateway
         self._semaphore = asyncio.Semaphore(1)
         self._handoff_semaphore = asyncio.Semaphore(1)
         self._handoff_sessions: dict[int, _InteractiveHandoffSession] = {}
@@ -1092,8 +1097,21 @@ class BrowserUseAdapter:
             llm_base_url=base_url,
         )
 
+        if self._llm_gateway is not None:
+            budget = await self._llm_gateway.check_budget("navigator")
+            if not budget.allowed:
+                return BrowserActionResult(
+                    available=True,
+                    success=False,
+                    needs_human_action=True,
+                    human_reason="llm_budget_exceeded",
+                    summary=f"Navigator paused: {budget.reason}",
+                    error=budget.reason,
+                )
+
         progress_out: dict[str, Any] = {}
         state_out_ref: dict[str, str | None] = {}
+        stdout_text = ""
         try:
             rc, stdout_text, stderr_text, out_state_json, cancelled_by_owner = await self._invoke_runner(
                 spec=spec,
@@ -1232,10 +1250,17 @@ class BrowserUseAdapter:
         rescued_flag = bool(payload.get("rescued_from_checkpoint", False))
         submitted_flag = bool(payload.get("submitted", False))
         success_flag = bool(payload.get("success", False))
-        if not submitted_flag and not dry_run and bool(progress_out.get("completed")) and (result_url or profile_url):
-            submitted_flag = True
-            success_flag = True
-            rescued_flag = True
+
+        if self._llm_gateway is not None:
+            with contextlib.suppress(Exception):
+                await self._llm_gateway.record_external_usage(
+                    agent_slug="navigator",
+                    model=str(payload.get("model") or eff_model),
+                    input_tokens=int(payload.get("input_tokens") or 0),
+                    cached_tokens=int(payload.get("cached_tokens") or 0),
+                    output_tokens=int(payload.get("output_tokens") or 0),
+                    est_cost_usd=float(payload.get("cost_usd") or 0.0),
+                )
 
         return BrowserActionResult(
             available=bool(payload.get("available", True)),

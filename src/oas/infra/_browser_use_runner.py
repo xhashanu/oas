@@ -56,6 +56,56 @@ class BrowserDiscoveryOutput(BaseModel):
     summary: str = ""
 
 
+def verify_browser_completion_dom(
+    *,
+    current_url: str | None,
+    result_url: str | None,
+    dom_text: str,
+    hrefs: list[str],
+    target_brand_domain: str | None = None,
+) -> tuple[bool, str]:
+    """
+    Moderation-aware grounded DOM/URL verification gate.
+    Accepts either live backlink presence OR verified submission-confirmation text.
+    Rejects hallucinated completions when neither is present or URL is login/error/placeholder.
+    """
+    cur = (current_url or "").strip().lower()
+    res = (result_url or "").strip().lower()
+    if not cur.startswith(("http://", "https://")) or cur in {"about:blank", "chrome://newtab/"}:
+        return False, "invalid_current_url"
+
+    bad_url_markers = ("example.com", "your-username", "/login", "/signin", "/sign-in", "/register", "/signup")
+    if any(m in res for m in bad_url_markers if res) or any(m in cur for m in ("/404", "about:blank")):
+        return False, "placeholder_or_auth_url"
+
+    low_dom = (dom_text or "").lower()
+    if target_brand_domain:
+        dom_clean = target_brand_domain.strip().lower().removeprefix("www.")
+        if dom_clean and (
+            any(dom_clean in h.lower() for h in hrefs)
+            or dom_clean in low_dom
+        ):
+            return True, "verified_live_dom"
+
+    moderation_markers = (
+        "under review",
+        "pending moderation",
+        "awaiting approval",
+        "thank you for submitting",
+        "thanks for submitting",
+        "submission received",
+        "successfully submitted",
+        "has been submitted",
+        "listed in our directory",
+        "profile updated",
+        "profile saved",
+    )
+    if any(kw in low_dom for kw in moderation_markers):
+        return True, "pending_moderation"
+
+    return False, "unverified_dom_completion"
+
+
 def _extract_structured_fallback(final_text: str, schema_cls: type[BaseModel]) -> dict[str, Any]:
     """Extract JSON payload from plain model text if an OpenAI-compatible server skipped tool output."""
     text = (final_text or "").strip()
@@ -842,6 +892,21 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 if resp.get("found"):
                     kind = str(resp.get("kind") or "")
                     val = str(resp.get("value") or "")
+                    verify_host = str(resp.get("verify_host") or "").strip().lower()
+                    if verify_host and "browser" in locals():
+                        with contextlib.suppress(Exception):
+                            guard_obj = getattr(browser, "_guard", None)
+                            if guard_obj is not None and hasattr(guard_obj, "allowed_domains"):
+                                if isinstance(guard_obj.allowed_domains, list) and verify_host not in guard_obj.allowed_domains:
+                                    guard_obj.allowed_domains.append(verify_host)
+                                elif isinstance(guard_obj.allowed_domains, set):
+                                    guard_obj.allowed_domains.add(verify_host)
+                    if kind == "both":
+                        auth_events.append({"event": "otp_and_verify_url_received"})
+                        return (
+                            f"OTP code retrieved: {resp.get('otp_code')} | "
+                            f"Verification URL retrieved: {resp.get('verify_url')}"
+                        )
                     if kind == "otp_code":
                         auth_events.append({"event": "otp_code_received"})
                         return f"OTP code retrieved: {val}"
@@ -1023,9 +1088,17 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 await restore_cdp_local_storage(browser, raw_state)
 
         rescued_from_checkpoint = False
+        input_tokens_total = 0
+        cached_tokens_total = 0
+        output_tokens_total = 0
+        eff_max_steps = min(int(max_steps), 12)
         for attempt in range(1 + max_retries):
             if attempt > 0:
                 retry_count += 1
+            # Primary pass uses DOM text mode (use_vision=False) to save 1000-2000 tokens/step;
+            # escalate to 2-step vision recovery only if prior attempt failed on empty DOM / loop.
+            attempt_vision = bool(use_vision and attempt > 0)
+            attempt_steps = 2 if attempt_vision else eff_max_steps
             agent_kwargs: dict[str, Any] = {
                 "task": effective_task,
                 "llm": llm,
@@ -1033,15 +1106,14 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 "tools": tools,
                 "extend_system_message": guide,
                 "output_model_schema": BrowserUseStructuredOutput,
+                "use_vision": attempt_vision,
             }
             if sensitive_data is not None:
                 agent_kwargs["sensitive_data"] = sensitive_data
-            if not use_vision:
-                agent_kwargs["use_vision"] = False
 
             result: Any = None
             async with Agent(**agent_kwargs) as agent:
-                run_coro = asyncio.create_task(agent.run(max_steps=max_steps, timeout=timeout_s))
+                run_coro = asyncio.create_task(agent.run(max_steps=attempt_steps, timeout=timeout_s))
                 comp_wait = asyncio.create_task(tracker.completion_event.wait())
                 done, _ = await asyncio.wait(
                     {run_coro, comp_wait},
@@ -1083,8 +1155,12 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                     steps_taken += len(result.history or [])
 
                 usage = getattr(result, "usage", None)
-                if usage is not None and hasattr(usage, "total_cost"):
-                    cost_usd += float(usage.total_cost or 0.0)
+                if usage is not None:
+                    input_tokens_total += int(getattr(usage, "total_prompt_tokens", 0) or getattr(usage, "prompt_tokens", 0) or 0)
+                    cached_tokens_total += int(getattr(usage, "total_prompt_cached_tokens", 0) or getattr(usage, "cached_tokens", 0) or 0)
+                    output_tokens_total += int(getattr(usage, "total_completion_tokens", 0) or getattr(usage, "completion_tokens", 0) or 0)
+                    if hasattr(usage, "total_cost"):
+                        cost_usd += float(usage.total_cost or 0.0)
                 elif hasattr(result, "total_cost") and result.total_cost is not None:
                     cost_usd += float(result.total_cost or 0.0)
 
@@ -1145,6 +1221,41 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 break
 
         last_paused_url = structured.get("paused_url") or await current_url_cdp(browser) or initial_url
+
+        if not dry_run and bool(structured.get("submitted")):
+            dom_text = ""
+            dom_hrefs: list[str] = []
+            with contextlib.suppress(Exception):
+                eval_res = await asyncio.to_thread(
+                    browser._cdp(),
+                    "Runtime.evaluate",
+                    expression="JSON.stringify({text: (document.body ? document.body.innerText.slice(0, 6000) : ''), hrefs: Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(a => a.href)})",
+                    returnByValue=True,
+                )
+                raw_val = ((eval_res or {}).get("result") or {}).get("value")
+                if isinstance(raw_val, str) and raw_val:
+                    parsed_dom = json.loads(raw_val)
+                    dom_text = str(parsed_dom.get("text") or "")
+                    dom_hrefs = list(parsed_dom.get("hrefs") or [])
+
+            brand_dom = None
+            if payload_v2_obj is not None and payload_v2_obj.target_asset.target_url:
+                brand_dom = urlparse(payload_v2_obj.target_asset.target_url).netloc
+            dom_ok, dom_reason = verify_browser_completion_dom(
+                current_url=await current_url_cdp(browser),
+                result_url=structured.get("extracted_url") or tracker.state.get("result_url"),
+                dom_text=dom_text,
+                hrefs=dom_hrefs,
+                target_brand_domain=brand_dom,
+            )
+            if not dom_ok:
+                structured["submitted"] = False
+                structured["backlink_placed"] = False
+                structured["needs_human_action"] = True
+                structured["human_reason"] = dom_reason
+                auth_events.append({"event": "hallucination_guard_rejected", "reason": dom_reason})
+            else:
+                structured["dom_verification_mode"] = dom_reason
 
         if screenshot_path is not None:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1249,6 +1360,10 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "screenshot_path": captured_screenshot,
         "steps_taken": steps_taken,
         "cost_usd": round(cost_usd, 6),
+        "input_tokens": input_tokens_total,
+        "cached_tokens": cached_tokens_total,
+        "output_tokens": output_tokens_total,
+        "model": str(spec.get("model") or ""),
         "error": run_error,
     }
 

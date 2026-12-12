@@ -8,6 +8,7 @@ from types import TracebackType
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from oas.db.repositories import (
+    AgentRepository,
     AnalyticsRepository,
     ApiCacheRepository,
     AuditRepository,
@@ -48,6 +49,7 @@ class AsyncUnitOfWork:
         self._session: AsyncSession | None = None
 
         self.workspaces: WorkspaceAccountRepository
+        self.agents: AgentRepository
         self.oauth_states: OAuthStateRepository
         self.sync_bindings: WorkspaceSyncBindingRepository
         self.backlinks: BacklinkActionRepository
@@ -87,6 +89,7 @@ class AsyncUnitOfWork:
         self._session = self._session_factory()
         s = self._session
         self.workspaces = WorkspaceAccountRepository(s)
+        self.agents = AgentRepository(s)
         self.oauth_states = OAuthStateRepository(s)
         self.sync_bindings = WorkspaceSyncBindingRepository(s)
         self.backlinks = BacklinkActionRepository(s)

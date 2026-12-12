@@ -539,4 +539,33 @@ class WorkerRuntime:
                 correlation_id=f"job:{job_id}",
             )
 
+        if job_type == "agent_orchestrator_tick":
+            return await self._c.orchestrator.tick(
+                force=bool(payload.get("force", False)),
+                trigger=str(payload.get("trigger") or "worker"),
+            )
+
+        if job_type == "agent_task_execute":
+            return await self._c.orchestrator.execute_task(int(payload["task_id"]))
+
+        if job_type == "agent_meeting_run":
+            parts_raw = payload.get("participant_slugs")
+            parts = [str(p) for p in parts_raw] if isinstance(parts_raw, list) else None
+            digest = await self._c.orchestrator.get_authority_digest()
+            return await self._c.meetings.convene_meeting(
+                topic=str(payload.get("topic") or "Authority & Web Presence Sync"),
+                participant_slugs=parts,
+                called_by=str(payload.get("called_by") or "atlas"),
+                authority_digest=digest,
+            )
+
+        if job_type == "funnel_check_sweep":
+            return await self._c.funnel_checker.run_sweep(limit=int(payload.get("limit", 20)))
+
+        if job_type == "memory_rag_prune":
+            deleted = await self._c.memory_rag.prune_expired(
+                max_per_domain=int(payload.get("max_per_domain", 25))
+            )
+            return {"pruned_count": deleted}
+
         raise ValueError(f"Unknown job_type: '{job_type}'")

@@ -21,11 +21,9 @@ from oas.db.engine import create_db_engine, create_session_factory
 from oas.db.uow import AsyncUnitOfWork
 from oas.observability import configure_logging, get_logger
 
-app = typer.Typer(name="oas", help="OAS v2.0 Execution Plane & Workspace Host CLI")
+app = typer.Typer(name="oas", help="OAS v2.0 Autonomous Multi-Agent & Workspace Host CLI")
 db_app = typer.Typer(name="db", help="Database migrations, seeding, and key generation")
-hermes_app = typer.Typer(name="hermes", help="Configure and inspect ~/.hermes Hermes Agent setup")
 app.add_typer(db_app, name="db")
-app.add_typer(hermes_app, name="hermes")
 
 DEFAULT_SEED_QUERIES: list[tuple[str, str, int]] = [
     ('intitle:"resources" "unit conversion" site:.edu', "broken_link", 80),
@@ -236,7 +234,7 @@ def run_mcp(
     host: str | None = typer.Option(None, help="HTTP bind host"),
     port: int | None = typer.Option(None, help="HTTP bind port"),
 ) -> None:
-    """Run the authenticated MCPServer for Hermes Agent."""
+    """Run the authenticated OAS MCPServer."""
     from oas.transport.mcp.__main__ import main as mcp_main
 
     mcp_main(transport=transport, host=host, port=port)
@@ -260,70 +258,34 @@ def run_telegram() -> None:
     telegram_main()
 
 
-@hermes_app.command("sync")
-def hermes_sync(
-    hermes_dir: Path | None = typer.Option(None, help="Target Hermes dir (defaults to ~/.hermes)"),
-    mcp_url: str | None = typer.Option(None, help="Override OAS MCP HTTP URL"),
-) -> None:
-    """Configure ~/.hermes against http://127.0.0.1:8765/mcp using hermes/cron.yaml."""
-    from oas.runtime.hermes_sync import sync_hermes_home
-
-    settings = get_settings()
-    repo_root = Path(__file__).resolve().parents[2]
-    resolved_url = mcp_url or f"http://{settings.mcp_host}:{settings.mcp_port}/mcp"
-    res = sync_hermes_home(
-        repo_root=repo_root,
-        hermes_dir=hermes_dir,
-        mcp_url=resolved_url,
-    )
-    typer.echo(json.dumps(res, indent=2))
-
-
-@hermes_app.command("status")
-def hermes_status(
-    hermes_dir: Path | None = typer.Option(None, help="Target Hermes dir (defaults to ~/.hermes)"),
-) -> None:
-    """Inspect local ~/.hermes MCP and cron configuration status."""
-    from oas.runtime.hermes_sync import inspect_hermes_home
-
-    typer.echo(json.dumps(inspect_hermes_home(hermes_dir=hermes_dir), indent=2))
-
-
 @app.command("scheduler")
 def run_scheduler(
     poll_interval: float = typer.Option(30.0, min=1.0, max=300.0, help="Leader poll interval (seconds)"),
     ttl: int = typer.Option(45, min=10, max=300, help="Redis leader lease TTL (seconds)"),
-    cron_file: Path | None = typer.Option(None, help="Override path to hermes/cron.yaml"),
     once: bool = typer.Option(False, help="Run a single scheduler tick and exit"),
     at: str | None = typer.Option(None, help="Override UTC timestamp (ISO-8601) for --once testing"),
-    force_due: bool = typer.Option(False, help="Force-enqueue all fallback jobs regardless of cron clock"),
-    ignore_hermes: bool = typer.Option(False, help="Ignore active Hermes MCP heartbeat grace window"),
+    force_due: bool = typer.Option(False, help="Force-enqueue all native jobs regardless of cron clock"),
 ) -> None:
-    """Run Redis-leader-elected fallback scheduler dispatching idempotent OAS jobs."""
+    """Run Redis-leader-elected native scheduler dispatching idempotent OAS and agent jobs."""
     from oas.container import build_container
     from oas.runtime.scheduler import SchedulerRuntime
 
     settings = get_settings()
     configure_logging(settings.log_level, json_output=settings.env == "prod")
-    repo_root = Path(__file__).resolve().parents[2]
-    resolved_cron = cron_file or (repo_root / "hermes" / "cron.yaml")
     parsed_at = datetime.fromisoformat(at) if at else None
 
     async def _run() -> dict[str, object] | None:
         container = build_container(settings)
         runtime = SchedulerRuntime(
             container,
-            cron_file=resolved_cron,
             poll_interval_seconds=poll_interval,
             ttl_seconds=ttl,
-            ignore_hermes=ignore_hermes,
         )
         try:
             if once:
                 return await runtime.tick(
                     now_utc=parsed_at,
                     force_due=force_due,
-                    ignore_hermes=ignore_hermes,
                 )
             stop_event = asyncio.Event()
             loop = asyncio.get_running_loop()

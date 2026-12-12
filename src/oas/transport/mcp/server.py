@@ -16,7 +16,6 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 
 from oas.container import ServiceContainer
-from oas.db.models import utcnow
 from oas.domain.enums import (
     BugSeverity,
     BugSource,
@@ -42,24 +41,9 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
     mcp = MCPServer(
         name="oas",
         instructions=(
-            "Outreach Agent System (OAS) v2.0 Execution Plane & Workspace Host. "
-            "Use idempotency_key on scheduled Hermes cron calls."
+            "Outreach Agent System (OAS) v2.0 Autonomous Multi-Agent & Workspace Host."
         ),
     )
-
-    async def _record_hermes_heartbeat(actor: str = "mcp:hermes") -> None:
-        now = utcnow()
-        try:
-            await container.bus.set_hermes_last_seen(now.isoformat())
-        except Exception:
-            pass
-        try:
-            async with container.uow_factory() as uow:
-                await uow.config.touch_hermes_last_seen(
-                    now=now, throttle_seconds=60, actor_id=actor
-                )
-        except Exception:
-            pass
 
     def safe_tool() -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
         base = mcp.tool()
@@ -67,7 +51,6 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         def _decorator(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
             @functools.wraps(fn)
             async def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-                await _record_hermes_heartbeat(agent_actor)
                 try:
                     return await fn(*args, **kwargs)
                 except OASError as exc:
@@ -77,7 +60,7 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
 
         return _decorator
 
-    agent_actor = "mcp:hermes"
+    agent_actor = "mcp:client"
     agent_scope = "agent:mcp"
 
     def _corr(prefix: str) -> str:
@@ -1158,92 +1141,6 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         return _json_dumps(res)
 
     @safe_tool()
-    async def browser_session_open(
-        url: str | None = None,
-        action_id: int | None = None,
-    ) -> str:
-        """Open a direct SSRF-guarded CDP browser session so Hermes drives with its own reasoning (zero extra LLM cost)."""
-        res = await container.backlinks.hermes_browser_open(
-            url=url,
-            action_id=action_id,
-            actor_id=agent_actor,
-        )
-        return _json_dumps(res)
-
-    @safe_tool()
-    async def browser_session_inspect(
-        session_id: str,
-        capture_screenshot: bool = False,
-    ) -> str:
-        """Inspect URL, title, visible text, form controls/selectors, and CAPTCHA signals in an active Hermes browser session."""
-        res = await container.backlinks.hermes_browser_inspect(
-            session_id,
-            capture_screenshot=capture_screenshot,
-        )
-        return _json_dumps(res)
-
-    @safe_tool()
-    async def browser_session_act(
-        session_id: str,
-        action: str,
-        selector: str | None = None,
-        value: str | None = None,
-        x: int | None = None,
-        y: int | None = None,
-        key: str | None = None,
-        url: str | None = None,
-        wait_seconds: float = 1.0,
-    ) -> str:
-        """Perform one guarded browser action (goto, fill, select, click, press, scroll, wait); blocks CAPTCHA clicks."""
-        res = await container.backlinks.hermes_browser_act(
-            session_id,
-            action=action,
-            selector=selector,
-            value=value,
-            x=x,
-            y=y,
-            key=key,
-            url=url,
-            wait_seconds=wait_seconds,
-        )
-        return _json_dumps(res)
-
-    @safe_tool()
-    async def browser_session_fetch_otp(
-        session_id: str,
-        hint: str = "",
-    ) -> str:
-        """Poll Workspace Gmail OTP code or allowed-domain verification link via scoped WorkspaceOtpBroker."""
-        res = await container.backlinks.hermes_browser_fetch_otp(
-            session_id,
-            hint=hint,
-        )
-        return _json_dumps(res)
-
-    @safe_tool()
-    async def browser_session_close(
-        session_id: str,
-        outcome: str = "completed",
-        result_url: str | None = None,
-        needs_human_reason: str | None = None,
-        summary: str | None = None,
-        detected_fields: list[str] | None = None,
-    ) -> str:
-        """Close Hermes browser session, persist encrypted cookies & screenshot, and update action status within Tier 1 RBAC."""
-        res = await container.backlinks.hermes_browser_finish(
-            session_id,
-            outcome=outcome,
-            result_url=result_url,
-            needs_human_reason=needs_human_reason,
-            summary=summary,
-            detected_fields=detected_fields,
-            actor_id=agent_actor,
-            actor_scopes={agent_scope},
-            correlation_id=_corr("mcp-browser-close"),
-        )
-        return _json_dumps(res)
-
-    @safe_tool()
     async def domains_list(
         status: str = "all",
         site_type: str = "all",
@@ -1442,18 +1339,4 @@ def build_mcp_http_app(
             *sse_app.routes,
         ],
     )
-    async def _on_http_auth(principal: Any) -> None:
-        now = utcnow()
-        try:
-            await container.bus.set_hermes_last_seen(now.isoformat())
-        except Exception:
-            pass
-        try:
-            async with container.uow_factory() as uow:
-                await uow.config.touch_hermes_last_seen(
-                    now=now, throttle_seconds=60, actor_id=str(getattr(principal, "sub", "mcp:http"))
-                )
-        except Exception:
-            pass
-
-    return MCPAuthMiddleware(inner, container.auth, on_authenticated=_on_http_auth), mcp
+    return MCPAuthMiddleware(inner, container.auth), mcp

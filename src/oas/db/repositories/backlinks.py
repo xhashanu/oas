@@ -327,7 +327,26 @@ class BacklinkActionRepository(BaseRepository):
         data["payload"] = _safe_json_loads(data.get("payload_json"), {})
         data["execution_log"] = _safe_json_loads(data.get("execution_log_json"), [])
         data["judgement"] = _safe_json_loads(data.get("judgement_json"), None)
+        data["funnel_check_evidence"] = _safe_json_loads(data.get("funnel_check_evidence_json"), None)
         return data
+
+    async def update_funnel_check(
+        self,
+        action_id: int,
+        *,
+        status: str,
+        checked_at: datetime,
+        evidence: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        model = await self.session.get(BacklinkAction, action_id)
+        if model is None:
+            return None
+        model.funnel_check_status = status[:40]
+        model.funnel_checked_at = checked_at
+        model.funnel_check_evidence_json = json.dumps(evidence, ensure_ascii=False)
+        model.updated_at = utcnow()
+        await self.session.flush()
+        return self._model_to_dict(model)
 
 
 class BacklinkBrowserSessionRepository(BaseRepository):

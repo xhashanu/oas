@@ -33,6 +33,7 @@ from oas.runtime.scheduler import SchedulerRuntime
 from oas.runtime.worker import WorkerRuntime
 from oas.transport.api.middleware import CorrelationAndMetricsMiddleware
 from oas.transport.api.routes import (
+    agents,
     analytics,
     auth,
     backlinks,
@@ -93,11 +94,7 @@ def create_app(
             worker_runtime = WorkerRuntime(app_container, concurrency=worker_concurrency)
             await worker_runtime.start()
         if embedded_scheduler:
-            repo_root = Path(__file__).resolve().parents[4]
-            scheduler_runtime = SchedulerRuntime(
-                app_container,
-                cron_file=repo_root / "hermes" / "cron.yaml",
-            )
+            scheduler_runtime = SchedulerRuntime(app_container)
             await scheduler_runtime.start()
 
         try:
@@ -203,6 +200,7 @@ def create_app(
 
     # Mount all REST routers ONCE under /api/v1
     for sub_router in (
+        agents.router,
         auth.router,
         workspaces.router,
         backlinks.router,
