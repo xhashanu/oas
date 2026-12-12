@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     site_name: str = "Toolbox24"
     site_domain: str = "toolbox24.org"
     site_base_url: str = "https://toolbox24.org"
+    toolbox24_admin_api_key: SecretStr | None = None
     owner_name: str = "Ashanul"
     owner_email: str = "owner@toolbox24.org"
     repo_path: Path | None = None
