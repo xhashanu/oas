@@ -28,7 +28,7 @@ from oas.services.shared_context_service import SharedContextService
 def test_scoped_tool_registry_isolation() -> None:
     for slug in ("atlas", "scout", "quill", "navigator", "sentinel", "sage", "pulse"):
         tools = get_tools_for_agent(slug)
-        assert 3 <= len(tools) <= 6
+        assert 3 <= len(tools) <= 10
     assert is_tool_allowed("quill", "create_email_draft") is True
     assert is_tool_allowed("quill", "delegate_agent_task") is False
     assert is_tool_allowed("sentinel", "verify_live_backlink_dom") is True

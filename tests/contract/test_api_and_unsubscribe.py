@@ -829,7 +829,7 @@ async def test_tier_e_login_rate_limit_metrics_readiness_lint_and_promote(
             ov = await client.get("/api/v1/overview?period_days=7", headers=dash_headers)
             assert ov.status_code == 200
             ov_json = ov.json()
-            assert {"cse_quota", "gsc_inspect", "dataforseo", "email_verify_api"}.issubset(
+            assert {"cse_quota", "gsc_inspect", "google_ads", "google_indexing", "email_verify_api"}.issubset(
                 set(ov_json["quotas"])
             )
             assert "total_calls_saved" in ov_json["sync_savings"]

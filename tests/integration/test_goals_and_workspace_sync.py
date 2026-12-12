@@ -18,6 +18,8 @@ from oas.domain.enums import (
     CALENDAR_SCOPE,
     DRIVE_READONLY_SCOPE,
     GMAIL_READONLY_SCOPE,
+    GOOGLE_ADS_SCOPE,
+    INDEXING_SCOPE,
     ROLE_SCOPE_PRESETS,
     SHEETS_READONLY_SCOPE,
     SHEETS_SCOPE,
@@ -303,6 +305,8 @@ async def test_scope_upgrade_flow_and_granular_oauth_consent_accuracy(
         SHEETS_SCOPE,
         ANALYTICS_READONLY_SCOPE,
         WEBMASTERS_READONLY_SCOPE,
+        GOOGLE_ADS_SCOPE,
+        INDEXING_SCOPE,
     }
 
     # Authorize URL requests ALL new preset scopes
@@ -319,6 +323,8 @@ async def test_scope_upgrade_flow_and_granular_oauth_consent_accuracy(
             CALENDAR_SCOPE,
             ANALYTICS_READONLY_SCOPE,
             WEBMASTERS_READONLY_SCOPE,
+            GOOGLE_ADS_SCOPE,
+            INDEXING_SCOPE,
         ]
     )
     with respx.mock(assert_all_called=True) as router:
