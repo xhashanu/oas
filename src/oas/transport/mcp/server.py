@@ -1279,6 +1279,56 @@ def build_mcp_server(container: ServiceContainer) -> MCPServer:
         )
         return _json_dumps(res)
 
+    @safe_tool()
+    async def tb24_inspect_tool(identifier: str, language: str = "english") -> str:
+        """Inspect a ToolBox24 tool page (registry flags, SEO, FAQs, display modules)."""
+        res = await container.tool_orchestration.inspect_tool(identifier, language=language)
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def tb24_propose_tool_update(
+        identifier: str,
+        payload: dict[str, Any],
+        language: str = "english",
+        proposed_by: str = "quill",
+    ) -> str:
+        """Validate tool page updates against ToolBox24 dimensional integrity and publish proposal."""
+        res = await container.tool_orchestration.propose_tool_update(
+            identifier, payload, language=language, proposed_by=proposed_by
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def tb24_apply_tool_update(
+        identifier: str,
+        payload: dict[str, Any],
+        owner_approved: bool = False,
+    ) -> str:
+        """Apply validated tool page updates via ToolBox24 Admin API."""
+        res = await container.tool_orchestration.apply_tool_update(
+            identifier, payload, owner_approved=owner_approved
+        )
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def tb24_inspect_discipline(slug: str, language: str = "english") -> str:
+        """Inspect a ToolBox24 Scientific Discipline (axioms, benchmarks, FAQs, categories)."""
+        res = await container.tool_orchestration.inspect_discipline(slug, language=language)
+        return _json_dumps(res)
+
+    @safe_tool()
+    async def tb24_orchestrate_batch(
+        items: list[dict[str, Any]],
+        dry_run: bool = True,
+        ping_indexnow: bool = True,
+        owner_approved: bool = False,
+    ) -> str:
+        """Run dry-run or apply a coordinated batch of ToolBox24 tool page updates."""
+        res = await container.tool_orchestration.apply_batch(
+            items, dry_run=dry_run, ping_indexnow=ping_indexnow, owner_approved=owner_approved
+        )
+        return _json_dumps(res)
+
     # --- 8 Read-Only MCP Resources ---
 
     @mcp.resource("oas://prospects/new", mime_type="application/json")

@@ -72,6 +72,17 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             {"summary": {"type": "string"}, "action_url": {"type": "string"}},
             ["summary"],
         ),
+        _tool(
+            "tb24_apply_orchestration_batch",
+            "Execute a validated batch of tool/hub/discipline updates via ToolBox24 Admin API.",
+            {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "dry_run": {"type": "boolean"},
+                "ping_indexnow": {"type": "boolean"},
+                "owner_approved": {"type": "boolean"},
+            },
+            ["items"],
+        ),
     ),
     "scout": (
         _tool(
@@ -125,6 +136,16 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "get_brand_kit",
             "Fetch Brand Kit name, tagline, value prop, and target URLs.",
             {},
+        ),
+        _tool(
+            "tb24_propose_tool_content",
+            "Validate and propose tool page SEO/FAQ/editorial updates via ToolBox24 dry-run.",
+            {
+                "identifier": {"type": "string"},
+                "language": {"type": "string"},
+                "payload": {"type": "object"},
+            },
+            ["identifier", "payload"],
         ),
         _tool(
             "create_email_draft",
@@ -242,6 +263,24 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "Publish verified keyword/SEO findings to Shared Context for Scout and Atlas.",
             {"summary": {"type": "string"}, "category": {"type": "string"}, "payload": {"type": "object"}},
             ["summary"],
+        ),
+        _tool(
+            "tb24_inspect_tool",
+            "Inspect a ToolBox24 tool page (registry flags, SEO, FAQs, display modules).",
+            {"identifier": {"type": "string"}, "language": {"type": "string"}},
+            ["identifier"],
+        ),
+        _tool(
+            "tb24_inspect_discipline",
+            "Inspect a ToolBox24 Scientific Discipline (axioms, benchmarks, FAQs, categories).",
+            {"slug": {"type": "string"}, "language": {"type": "string"}},
+            ["slug"],
+        ),
+        _tool(
+            "tb24_inspect_seo_hub",
+            "Inspect a ToolBox24 SEO Hub page (metadata, editorial content, FAQs).",
+            {"hub_key": {"type": "string"}, "language": {"type": "string"}},
+            ["hub_key"],
         ),
     ),
     "pulse": (

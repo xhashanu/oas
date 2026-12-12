@@ -33,6 +33,20 @@ class CatalogSyncRequest(BaseModel):
     include_currency_pairs: bool = True
 
 
+class ToolOrchestrateRequest(BaseModel):
+    payload: dict[str, Any]
+    language: str = "english"
+    apply: bool = False
+    owner_approved: bool = False
+
+
+class BatchOrchestrateRequest(BaseModel):
+    items: list[dict[str, Any]]
+    dry_run: bool = True
+    ping_indexnow: bool = True
+    owner_approved: bool = False
+
+
 async def _summarize_catalog(
     catalog: Any,
     *,
@@ -163,3 +177,65 @@ async def sync_live_catalog(
         "output_path": str(written_path),
         "summary": summary,
     }
+
+
+@router.get("/tools/{identifier}")
+async def inspect_toolbox24_tool(
+    identifier: str,
+    request: Request,
+    language: str = Query(default="english"),
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    """Fetch full tool page state (SEO, FAQs, display modules, discipline) from ToolBox24 Admin API."""
+    svc = get_container(request).tool_orchestration
+    return await svc.inspect_tool(identifier, language=language)
+
+
+@router.post("/tools/{identifier}/orchestrate")
+async def orchestrate_toolbox24_tool(
+    identifier: str,
+    body: ToolOrchestrateRequest,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    """Validate/propose or apply coordinated AI updates to a ToolBox24 tool page."""
+    svc = get_container(request).tool_orchestration
+    if body.apply:
+        return await svc.apply_tool_update(
+            identifier,
+            {"language": body.language, **body.payload},
+            owner_approved=body.owner_approved,
+        )
+    return await svc.propose_tool_update(
+        identifier,
+        body.payload,
+        language=body.language,
+    )
+
+
+@router.get("/disciplines/{slug}")
+async def inspect_toolbox24_discipline(
+    slug: str,
+    request: Request,
+    language: str = Query(default="english"),
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    """Fetch Scientific Discipline metadata, axioms, benchmarks, and FAQs from ToolBox24 Admin API."""
+    svc = get_container(request).tool_orchestration
+    return await svc.inspect_discipline(slug, language=language)
+
+
+@router.post("/orchestrate/batch")
+async def orchestrate_toolbox24_batch(
+    body: BatchOrchestrateRequest,
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    """Run dry-run or apply a coordinated batch of ToolBox24 page updates."""
+    svc = get_container(request).tool_orchestration
+    return await svc.apply_batch(
+        body.items,
+        dry_run=body.dry_run,
+        ping_indexnow=body.ping_indexnow,
+        owner_approved=body.owner_approved,
+    )
