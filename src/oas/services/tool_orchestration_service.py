@@ -54,9 +54,9 @@ class ToolPageOrchestrationService:
 
         high_impact = sorted(k for k in payload if k in _HIGH_IMPACT_TOOL_FIELDS)
         await self._shared_context.publish(
-            agent_slug=proposed_by,
+            author_agent_slug=proposed_by,
             category="tool_orchestration_proposal",
-            summary=f"Proposed update for tool '{identifier}' ({language}); high_impact={high_impact}",
+            summary_text=f"Proposed update for tool '{identifier}' ({language}); high_impact={high_impact}",
             payload={
                 "identifier": identifier,
                 "language": language,
@@ -101,9 +101,9 @@ class ToolPageOrchestrationService:
 
         result = await self._api.update_tool(identifier, payload)
         await self._shared_context.publish(
-            agent_slug=actor,
+            author_agent_slug=actor,
             category="tool_orchestration_applied",
-            summary=f"Applied update to tool '{identifier}' ({', '.join(sorted(payload.keys()))})",
+            summary_text=f"Applied update to tool '{identifier}' ({', '.join(sorted(payload.keys()))})",
             payload={"identifier": identifier, "fields": sorted(payload.keys())},
             importance=6,
         )
@@ -131,9 +131,9 @@ class ToolPageOrchestrationService:
         res = await self._api.apply_batch(items, dry_run=dry_run, ping_indexnow=ping_indexnow)
         if not dry_run:
             await self._shared_context.publish(
-                agent_slug=actor,
+                author_agent_slug=actor,
                 category="tool_orchestration_batch",
-                summary=f"Applied orchestration batch ({len(items)} items, ping_indexnow={ping_indexnow})",
+                summary_text=f"Applied orchestration batch ({len(items)} items, ping_indexnow={ping_indexnow})",
                 payload={"count": len(items), "summary": json.dumps(res)[:500]},
                 importance=7,
             )

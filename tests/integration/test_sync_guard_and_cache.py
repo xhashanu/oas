@@ -22,7 +22,6 @@ from oas.domain.enums import AccountRole, AccountStatus, GoalCadence, GoalType, 
 from oas.domain.errors import PolicyDeniedError
 from oas.infra.ga4_client import GA4_ADMIN_API_BASE, GA4_API_BASE
 from oas.infra.gmail_client import CALENDAR_API_BASE, GMAIL_API_BASE, SHEETS_API_BASE
-from oas.config import Settings
 from oas.infra.google_keyword_planner_client import GoogleKeywordPlannerClient
 from oas.infra.gsc_client import GSC_API_BASE
 from oas.infra.search_providers import SearchRouter
