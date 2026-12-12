@@ -183,7 +183,7 @@ class Settings(BaseSettings):
     browser_use_vision_enabled: bool = True
     browser_use_otp_enabled: bool = True
     browser_use_otp_account_label: str | None = None
-    browser_use_allow_password_signup: bool = False
+    browser_use_allow_password_signup: bool = True
     browser_use_otp_initial_delay_seconds: int = Field(default=8, ge=0, le=60)
     browser_use_otp_poll_attempts: int = Field(default=6, ge=1, le=20)
     browser_use_otp_poll_interval_seconds: int = Field(default=15, ge=5, le=60)

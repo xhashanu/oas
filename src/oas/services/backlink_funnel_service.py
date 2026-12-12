@@ -2522,6 +2522,7 @@ class BacklinkFunnelService:
             target_domain=target_domain,
             workspace_account_id=acct_id,
         )
+        has_existing_vault_credentials = bool(portal_password)
 
         sensitive_data: dict[str, Any] | None = None
         new_portal_password: str | None = None
@@ -2531,13 +2532,38 @@ class BacklinkFunnelService:
             if payload_v2 is not None
             else cfg.browser_use_allow_password_signup
         )
-        if not dry_run and allow_pw_signup:
+        if not dry_run:
             email_val = str(effective_form_data.get("support_email") or "").strip()
-            if not portal_password and email_val and self._vault is not None:
+            if allow_pw_signup and not portal_password and email_val and self._vault is not None:
                 portal_user = email_val
                 portal_password = secrets.token_urlsafe(18)[:24]
                 new_portal_user = portal_user
                 new_portal_password = portal_password
+                # Persist newly generated password before browser launch so mid-signup CAPTCHA/timeout never loses it
+                await self._save_domain_session(
+                    target_domain=target_domain,
+                    workspace_account_id=acct_id,
+                    ttl_hours=self._settings.browser_use_session_ttl_hours,
+                    storage_state_json=storage_state_json,
+                    portal_username=new_portal_user,
+                    portal_password=new_portal_password,
+                )
+                if action.get("target_domain_id") is not None:
+                    async with self._uow_factory() as uow:
+                        await uow.portal_credentials.upsert_credential(
+                            target_domain_id=int(action["target_domain_id"]),
+                            backlink_action_id=action_id,
+                            workspace_account_id=acct_id,
+                            domain=target_domain,
+                            platform_name=str(action.get("funnel") or target_domain),
+                            portal_url=str(action["target_url"]),
+                            auth_method="password",
+                            login_email=email_val,
+                            username=str(effective_form_data.get("handle") or "") or None,
+                            password_enc=self._vault.encrypt_json({"password": new_portal_password}),
+                            verification_status="unverified",
+                        )
+                        await uow.commit()
             if portal_password:
                 sensitive_data = {
                     target_domain: {
@@ -2545,6 +2571,15 @@ class BacklinkFunnelService:
                         "portal_password": portal_password,
                     }
                 }
+        elif payload_v2 is not None:
+            # Strict preview mode: never register accounts or fire OTPs during dry_run
+            payload_v2 = payload_v2.model_copy(
+                update={
+                    "auth_plan": payload_v2.auth_plan.model_copy(
+                        update={"allow_registration": False, "allow_password_signup": False}
+                    )
+                }
+            )
 
         resume_url = action.get("last_paused_url") or action["target_url"]
         broker_events: list[dict[str, Any]] = []
@@ -2611,6 +2646,7 @@ class BacklinkFunnelService:
                         otp_poll_attempts=self._settings.browser_use_otp_poll_attempts,
                         otp_poll_interval_seconds=self._settings.browser_use_otp_poll_interval_seconds,
                         sensitive_data=sensitive_data,
+                        has_existing_vault_credentials=has_existing_vault_credentials,
                         cdp_url=effective_cdp,
                         shared_browser=use_shared_browser,
                         tab_id=bot_tab_id if use_shared_browser else None,
@@ -2631,6 +2667,7 @@ class BacklinkFunnelService:
                     payload_v2=payload_v2,
                     storage_state_json=storage_state_json,
                     sensitive_data=sensitive_data,
+                    has_existing_vault_credentials=has_existing_vault_credentials,
                     cdp_url=effective_cdp,
                     shared_browser=use_shared_browser,
                     tab_id=bot_tab_id if use_shared_browser else None,

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 from typing import Any
 
 from oas.agents.tool_registry import get_tools_for_agent
+from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
+from oas.domain.enums import AccountRole, SiteAuthState
 from oas.infra.llm_gateway import LlmGateway
 from oas.observability import get_logger
 from oas.services.funnel_checker_service import FunnelCheckerService
@@ -85,8 +88,31 @@ class OrchestratorService:
         }
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
+    @staticmethod
+    def _has_active_task(
+        active_tasks: list[dict[str, Any]],
+        agent_slug: str,
+        *,
+        entity_key: str | None = None,
+        entity_val: int | None = None,
+    ) -> bool:
+        for t in active_tasks:
+            if t.get("assigned_agent_slug") != agent_slug:
+                continue
+            if t.get("status") not in {"queued", "running"}:
+                continue
+            if entity_key is None:
+                return True
+            try:
+                inp = json.loads(t.get("input_json") or "{}")
+            except ValueError:
+                inp = {}
+            if inp.get(entity_key) == entity_val:
+                return True
+        return False
+
     async def tick(self, *, force: bool = False, trigger: str = "scheduled") -> dict[str, Any]:
-        """Run Atlas orchestration cycle with a 0-token dirty-state gate."""
+        """Run Atlas orchestration cycle with a 0-token dirty-state gate and deduplicated funnel wiring."""
         await self._shared_context.ensure_default_souls_seeded()
         digest = await self.get_authority_digest()
         state_hash = self.compute_state_hash(digest)
@@ -105,21 +131,133 @@ class OrchestratorService:
         )
         try:
             delegated: list[dict[str, Any]] = []
-            # Deterministic high-priority fast paths (0 tokens)
-            if digest["unverified_submissions"] > 0:
-                t = await self.delegate_task(
-                    agent_slug="sentinel",
-                    title="Verify unverified backlink submissions",
-                    objective=f"Run DOM funnel verification on {digest['unverified_submissions']} submission(s).",
-                    input_data={"mode": "sweep", "limit": 20},
-                    priority=85,
-                )
-                delegated.append(t)
+            now = utcnow()
+            moderation_cutoff = now - timedelta(hours=72)
 
             async with self._uow_factory() as uow:
+                queued_tasks = await uow.agents.list_tasks(status="queued", limit=200)
+                running_tasks = await uow.agents.list_tasks(status="running", limit=100)
+                active_tasks = [*queued_tasks, *running_tasks]
+                actions, _ = await uow.backlinks.list_filtered(limit=200)
+                blocked_domains_list, _ = await uow.target_domains.list_filtered(
+                    auth_state=SiteAuthState.BLOCKED.value,
+                    include_blocked=True,
+                    limit=500,
+                )
+                blocked_domains = {str(d.get("domain") or "").lower() for d in blocked_domains_list}
                 atlas_prof = await uow.agents.get_profile("atlas")
 
-            if atlas_prof and atlas_prof.get("enabled"):
+            # 1) Sentinel preflight for discovered actions (cap 5, skip blocked domains)
+            sentinel_count = 0
+            for act in actions:
+                if sentinel_count >= 5:
+                    break
+                aid = int(act["id"])
+                dom = str(act.get("target_domain") or "").lower()
+                if dom in blocked_domains:
+                    continue
+                if act.get("status") == "discovered" and act.get("funnel_check_status") is None:
+                    if not self._has_active_task(active_tasks, "sentinel", entity_key="action_id", entity_val=aid):
+                        t = await self.delegate_task(
+                            agent_slug="sentinel",
+                            title=f"Preflight check #{aid} ({dom})",
+                            objective=f"Pre-check funnel target {act.get('target_url')}",
+                            input_data={"action_id": aid, "phase": "preflight"},
+                            priority=80,
+                        )
+                        delegated.append(t)
+                        active_tasks.append(t)
+                        sentinel_count += 1
+
+            # 2) Sentinel post-verify for submitted actions (72h cooldown on pending_moderation)
+            for act in actions:
+                if sentinel_count >= 5:
+                    break
+                aid = int(act["id"])
+                dom = str(act.get("target_domain") or "").lower()
+                if act.get("status") not in {"submitted", "verified_live"}:
+                    continue
+                fstatus = act.get("funnel_check_status")
+                fchecked = act.get("funnel_checked_at")
+                needs_post = fstatus is None or (
+                    fstatus == "pending_moderation" and (fchecked is None or fchecked < moderation_cutoff)
+                )
+                if needs_post and not self._has_active_task(
+                    active_tasks, "sentinel", entity_key="action_id", entity_val=aid
+                ):
+                    t = await self.delegate_task(
+                        agent_slug="sentinel",
+                        title=f"Verify live link #{aid} ({dom})",
+                        objective=f"Verify DOM backlink on {act.get('result_url') or act.get('target_url')}",
+                        input_data={"action_id": aid, "phase": "post"},
+                        priority=85,
+                    )
+                    delegated.append(t)
+                    active_tasks.append(t)
+                    sentinel_count += 1
+
+            # 3) Navigator execution for approved actions (cap 3, exclude blocked/dead_404)
+            nav_count = 0
+            for act in actions:
+                if nav_count >= 3:
+                    break
+                aid = int(act["id"])
+                dom = str(act.get("target_domain") or "").lower()
+                if dom in blocked_domains:
+                    continue
+                if act.get("status") == "approved" and act.get("funnel_check_status") not in {"dead_404", "blocked"}:
+                    if not self._has_active_task(active_tasks, "navigator", entity_key="action_id", entity_val=aid):
+                        t = await self.delegate_task(
+                            agent_slug="navigator",
+                            title=f"Execute approved funnel #{aid} ({dom})",
+                            objective=f"Execute submission on {act.get('target_url')}",
+                            input_data={"action_id": aid},
+                            priority=75,
+                        )
+                        delegated.append(t)
+                        active_tasks.append(t)
+                        nav_count += 1
+
+            # 4) Quill batch drafting for discovered prospects (cap 5 via batch)
+            if digest["pending_prospects"] > 0 and not self._has_active_task(active_tasks, "quill"):
+                t = await self.delegate_task(
+                    agent_slug="quill",
+                    title="Draft personalized outreach batch",
+                    objective=f"Create grounded pending_approval drafts for up to 5 of {digest['pending_prospects']} prospects.",
+                    input_data={"limit": 5},
+                    priority=70,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
+
+            # 5) Pulse inbox sync & triage when unread replies exist
+            if digest["unread_replies"] > 0 and not self._has_active_task(active_tasks, "pulse"):
+                t = await self.delegate_task(
+                    agent_slug="pulse",
+                    title="Sync & triage unread replies",
+                    objective=f"Sync active outreach inboxes and triage {digest['unread_replies']} unread replies.",
+                    input_data={},
+                    priority=80,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
+
+            # 6) Scout discovery when pipeline is thin
+            if (
+                digest["pending_prospects"] == 0 or digest["runnable_backlink_actions"] < 3
+            ) and not self._has_active_task(active_tasks, "scout"):
+                t = await self.delegate_task(
+                    agent_slug="scout",
+                    title="Discover new prospects & backlink funnels",
+                    objective="Run queued discovery queries, email verification, and multi-funnel discovery.",
+                    input_data={"max_queries": 3, "funnel": "directory_launchpad", "limit": 5},
+                    priority=60,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
+
+            # 7) Optional Atlas LLM strategic review (only if enabled & configured)
+            if atlas_prof and atlas_prof.get("enabled") and self._llm.configured:
                 ctx_block = await self._shared_context.build_context_window(for_agent_slug="atlas")
                 tools_schema = [
                     {"name": t.name, "description": t.description, "parameters": t.parameters}
@@ -151,11 +289,13 @@ class OrchestratorService:
                             importance=7,
                             ttl_hours=24,
                         )
-                    for item in (res.parsed_json.get("delegations") or [])[:4]:
+                    for item in (res.parsed_json.get("delegations") or [])[:3]:
                         if not isinstance(item, dict):
                             continue
                         target_slug = str(item.get("agent_slug") or "").strip().lower()
                         if target_slug not in _DELEGATABLE_SLUGS:
+                            continue
+                        if self._has_active_task(active_tasks, target_slug):
                             continue
                         t = await self.delegate_task(
                             agent_slug=target_slug,
@@ -164,6 +304,7 @@ class OrchestratorService:
                             priority=int(item.get("priority") or 55),
                         )
                         delegated.append(t)
+                        active_tasks.append(t)
 
             return {
                 "status": "evaluated",
@@ -241,31 +382,132 @@ class OrchestratorService:
                     )
                 else:
                     output = await self._funnel_checker.run_sweep(limit=int(input_data.get("limit") or 20))
+
+            elif slug == "navigator" and self._container is not None:
+                if not input_data.get("action_id"):
+                    output = {"skipped": True, "reason": "no_action_id"}
+                else:
+                    aid = int(input_data["action_id"])
+                    pre = await self._funnel_checker.check_funnel_preflight(aid)
+                    pre_status = str(pre.get("funnel_check_status") or "")
+                    if pre_status in {"dead_404", "blocked"}:
+                        output = {"skipped": True, "reason": f"preflight_{pre_status}", "preflight": pre}
+                    else:
+                        exec_res = await self._container.backlinks.execute_action(
+                            aid,
+                            actor_id="agent:navigator",
+                            actor_scopes={"worker"},
+                            correlation_id=f"task-{task_id}",
+                        )
+                        post_res = None
+                        if isinstance(exec_res, dict) and exec_res.get("status") == "submitted":
+                            post_res = await self._funnel_checker.verify_live_backlink_dom(aid)
+                        output = {"execution": exec_res, "post_verify": post_res}
+
             elif slug == "scout" and self._container is not None:
-                output = await self._container.discovery.run_queued_queries(
+                q_res = await self._container.discovery.run_queries(
                     max_queries=int(input_data.get("max_queries") or 3)
                 )
-            elif slug == "quill" and self._container is not None and input_data.get("prospect_id"):
-                output = await self._container.drafts.generate_for_prospect(
-                    int(input_data["prospect_id"]),
-                    actor_id="agent:quill",
-                    actor_scope="agent:quill",
-                    correlation_id=f"task-{task_id}",
-                )
-            elif slug == "pulse" and self._container is not None:
-                output = await self._container.inbox.sync_all_active_inboxes(
-                    actor_id="agent:pulse",
-                    correlation_id=f"task-{task_id}",
-                )
-            else:
+                verif_res = None
+                if hasattr(self._container, "email_verification"):
+                    verif_res = await self._container.email_verification.verify_batch(limit=15)
+                funnel_res = None
+                if input_data.get("funnel"):
+                    funnel_res = await self._container.backlinks.discover_funnel(
+                        funnel=str(input_data["funnel"]),
+                        seed_topic=str(input_data.get("seed_topic") or "online converter utilities"),
+                        limit=int(input_data.get("limit") or 5),
+                        actor_id="agent:scout",
+                        actor_scope="worker",
+                        correlation_id=f"task-{task_id}",
+                    )
+                output = {"queries": q_res, "email_verification": verif_res, "funnel_discovery": funnel_res}
                 await self._shared_context.publish(
-                    author_agent_slug=slug,
-                    category="authority_metric",
-                    summary_text=f"{slug.title()} processed task #{task_id}: {task['title']}",
+                    author_agent_slug="scout",
+                    category="discovery",
+                    summary_text=f"Scout completed discovery task #{task_id}.",
                     entity_type="agent_task",
                     entity_id=task_id,
-                    importance=5,
-                    ttl_hours=24,
+                    importance=6,
+                    ttl_hours=48,
+                )
+
+            elif slug == "quill" and self._container is not None:
+                if input_data.get("prospect_id"):
+                    output = await self._container.drafts.generate_for_prospect(
+                        int(input_data["prospect_id"]),
+                        actor_id="agent:quill",
+                        actor_scope="agent:quill",
+                        correlation_id=f"task-{task_id}",
+                    )
+                else:
+                    lim = int(input_data.get("limit") or 5)
+                    async with self._uow_factory() as uow:
+                        disc_rows, _ = await uow.prospects.list_filtered(status="discovered", limit=lim * 2)
+                        qual_rows, _ = await uow.prospects.list_filtered(status="qualified", limit=lim * 2)
+                    candidates = [p for p in [*disc_rows, *qual_rows] if p.get("contact_email")][:lim]
+                    drafted_ids: list[int] = []
+                    for p in candidates:
+                        try:
+                            d = await self._container.drafts.create_draft(
+                                prospect_id=int(p["id"]),
+                                actor_id="agent:quill",
+                                actor_scope="agent:quill",
+                                correlation_id=f"task-{task_id}",
+                            )
+                            drafted_ids.append(int(d["id"]))
+                        except Exception as exc:
+                            logger.debug("quill_batch_skip_prospect", prospect_id=p.get("id"), error=str(exc))
+                    output = {"drafted_count": len(drafted_ids), "draft_ids": drafted_ids}
+
+            elif slug == "pulse" and self._container is not None:
+                async with self._uow_factory() as uow:
+                    active_accts = await uow.workspaces.list_active_syncable()
+                outreach_accts = [
+                    a for a in active_accts
+                    if a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+                ]
+                synced: list[dict[str, Any]] = []
+                for acct in outreach_accts:
+                    synced.append(
+                        await self._container.inbox.sync_account(
+                            account_label=acct.label,
+                            actor_id="agent:pulse",
+                            correlation_id=f"task-{task_id}",
+                        )
+                    )
+                output = {"accounts_synced": len(synced), "results": synced}
+
+            elif slug == "sage" and self._container is not None:
+                seo_res = await self._container.seo_audits.run_batch(
+                    limit=int(input_data.get("limit") or 5),
+                    force=False,
+                    check_internal_links=True,
+                    actor_id="agent:sage",
+                    actor_scope="worker",
+                    correlation_id=f"task-{task_id}",
+                )
+                analytics_res = None
+                try:
+                    analytics_res = await self._container.analytics.sync(
+                        days_back=5,
+                        inspect_limit=10,
+                        force=False,
+                        actor_id="agent:sage",
+                        actor_scope="worker",
+                        correlation_id=f"task-{task_id}",
+                    )
+                except Exception as exc:
+                    analytics_res = {"skipped_or_error": str(exc)[:140]}
+                output = {"seo_audits": seo_res, "analytics_sync": analytics_res}
+                await self._shared_context.publish(
+                    author_agent_slug="sage",
+                    category="authority_metric",
+                    summary_text=f"Sage completed SEO/analytics check (task #{task_id}).",
+                    entity_type="agent_task",
+                    entity_id=task_id,
+                    importance=6,
+                    ttl_hours=48,
                 )
 
             async with self._uow_factory() as uow:

@@ -49,7 +49,7 @@ class RuntimeConfig(BaseModel):
     browser_use_headless: bool = True
     browser_use_otp_enabled: bool = True
     browser_use_otp_account_label: str | None = None
-    browser_use_allow_password_signup: bool = False
+    browser_use_allow_password_signup: bool = True
     browser_use_daily_limit: int = Field(default=0, ge=0, le=100000)
     funnel_auto_discover_enabled: bool = False
     funnel_auto_preview_enabled: bool = True

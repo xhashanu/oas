@@ -919,6 +919,7 @@ class BrowserUseAdapter:
         otp_poll_interval_seconds: int | None = None,
         use_vision: bool | None = None,
         sensitive_data: dict[str, Any] | None = None,
+        has_existing_vault_credentials: bool = False,
         non_captcha_max_retries: int | None = None,
         cdp_url: str | None = None,
         shared_browser: bool = False,
@@ -1089,6 +1090,7 @@ class BrowserUseAdapter:
                 otp_poll_interval_seconds or self._settings.browser_use_otp_poll_interval_seconds
             ),
             "sensitive_data": sensitive_data,
+            "has_existing_vault_credentials": has_existing_vault_credentials,
             "non_captcha_max_retries": eff_retries,
         }
         scrubbed_env = build_scrubbed_subprocess_env(

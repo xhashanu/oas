@@ -539,6 +539,7 @@ def _build_strict_browser_guide(
     otp_enabled: bool,
     otp_email: str,
     has_portal_password: bool,
+    has_existing_vault_credentials: bool = False,
     dry_run: bool,
     shared_browser: bool = False,
     google_sso_enabled: bool = False,
@@ -554,21 +555,34 @@ def _build_strict_browser_guide(
         else ""
     )
 
+    if has_existing_vault_credentials:
+        auth_order_note = (
+            "   - EXISTING VAULT CREDENTIALS AVAILABLE: Try Existing Session -> Email/Password Login "
+            "(<secret:portal_email>/<secret:portal_password>) -> Google SSO -> Email OTP/Magic Link.\n"
+        )
+    else:
+        auth_order_note = (
+            "   - NEW SITE (NO EXISTING VAULT LOGIN): Do NOT waste steps trying to sign in with <secret:portal_password> as an existing user. "
+            "Follow: Existing Session -> Google SSO if offered -> Register / Create Account using "
+            "email + <secret:portal_password> (or passwordless Email OTP / Magic Link) -> Verify OTP/Link.\n"
+        )
+
     auth_block = (
         f"""
 2. ORDERED AUTHENTICATION LADDER & GOOGLE WORKSPACE OTP PROTOCOL:
    - Your Workspace email address for registration/login is: {otp_email or '<use support_email from prompt>'}.
+   - NEVER set needs_human_action=true merely because a login or registration wall is shown; use the auth ladder below first!
    - Step 0: Check existing session first; if already logged in, skip login and call record_progress(stage='logged_in', auth_method='existing_session').
-{sso_line}   - If the portal requires email/password or OTP registration/sign-in:
-     a) Prefer existing credentials (<secret:portal_email>/<secret:portal_password>) or email-based signup/login ('Continue with Email', 'Magic Link', 'Register').
-     b) {'A generated password secret is available in sensitive_data (portal_password); use it if the site requires setting or entering a password.' if has_portal_password else 'No password-signup secret was provided; prefer Google SSO or passwordless/email-OTP/magic-link flows. Only set needs_human_action=true (human_reason="password_signup_disabled") if the site strictly blocks submission without creating a brand-new password.'}
+{auth_order_note}{sso_line}   - If the portal requires email/password or OTP registration/sign-in:
+     a) {'Use existing Vault credentials (<secret:portal_email>/<secret:portal_password>) to sign in, or fall back to OTP/Register.' if has_existing_vault_credentials else 'Prefer Google SSO or passwordless/email-OTP/magic-link, or click Register/Sign Up and create an account with <secret:portal_email> and <secret:portal_password>.'}
+     b) {'A portal_password secret is available in sensitive_data; use it if the site requires setting or entering a password.' if has_portal_password else 'No password-signup secret was provided; prefer Google SSO or passwordless/email-OTP/magic-link flows. Only set needs_human_action=true (human_reason="password_signup_disabled") if the site strictly blocks submission without creating a brand-new password.'}
      c) When filling a registration form, EXPLICITLY CLICK the Register / Create Account submit button (unless CAPTCHA appears), then immediately call record_progress(stage='account_registered', ...).
      d) Immediately after submitting an email or clicking 'Send OTP' / 'Send Magic Link' / 'Verify Email' / 'Register', call the `fetch_workspace_verification_otp` tool with a short hint (e.g. the site name).
      e) When `OTP code retrieved: <code>` is returned: enter that exact code into the verification box, submit/confirm, call record_progress(stage='otp_verified'), set auth_step='otp_verified', and proceed to complete the target action.
      f) When `Verification URL retrieved: <url>` is returned: navigate directly to that URL to confirm the account, call record_progress(stage='logged_in'), set auth_step='logged_in', and then navigate to target_action_url to finish your task.
      g) If no email arrived on the first call, look for a 'Resend Code' / 'Resend Email' button, click it ONCE, and call `fetch_workspace_verification_otp` again. NEVER invent or guess an OTP code.
      h) If `STOP_OFF_DOMAIN_VERIFY_URL` is returned, stop immediately and set needs_human_action=true, human_reason='off_domain_verify_url'.
-     i) If the site ONLY allows an unsupported social OAuth with NO Google SSO / email / OTP option and you are not already signed in, stop and set needs_human_action=true, human_reason='oauth_login'.
+     i) If the site ONLY allows an unsupported social OAuth (e.g. GitHub-only / X-only) with NO Google SSO / email / OTP option and you are not already signed in, stop and set needs_human_action=true, human_reason='oauth_login'.
 """
         if otp_enabled
         else f"""
@@ -967,6 +981,7 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         otp_enabled=bool(otp_broker_url and otp_bearer_token),
         otp_email=otp_email,
         has_portal_password=sensitive_data is not None,
+        has_existing_vault_credentials=bool(spec.get("has_existing_vault_credentials", False)),
         dry_run=dry_run,
         shared_browser=shared_browser,
         google_sso_enabled=google_sso_enabled,
