@@ -49,9 +49,7 @@ class ToolPageOrchestrationService:
         val_data = validation.get("data", validation)
         if not val_data.get("valid", False):
             raise ValidationError(
-                "SCIENTIFIC_INTEGRITY_FAILED",
-                f"Validation failed for {identifier}: {val_data.get('errors')}",
-                status_code=400,
+                f"SCIENTIFIC_INTEGRITY_FAILED: Validation failed for {identifier}: {val_data.get('errors')}"
             )
 
         high_impact = sorted(k for k in payload if k in _HIGH_IMPACT_TOOL_FIELDS)
@@ -98,9 +96,7 @@ class ToolPageOrchestrationService:
         val_data = validation.get("data", validation)
         if not val_data.get("valid", False):
             raise ValidationError(
-                "SCIENTIFIC_INTEGRITY_FAILED",
-                f"Validation failed for {identifier}: {val_data.get('errors')}",
-                status_code=400,
+                f"SCIENTIFIC_INTEGRITY_FAILED: Validation failed for {identifier}: {val_data.get('errors')}"
             )
 
         result = await self._api.update_tool(identifier, payload)

@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from oas.domain.errors import IntegrationError, NotFoundError, ValidationError
+from oas.domain.errors import NotFoundError, OASError, ValidationError
 from oas.observability import get_logger
 
 logger = get_logger(__name__)
@@ -32,11 +32,7 @@ class Toolbox24AdminApiClient:
 
     def _headers(self) -> dict[str, str]:
         if not self._api_key:
-            raise ValidationError(
-                "TOOLBOX24_ADMIN_API_KEY_MISSING",
-                "TOOLBOX24_ADMIN_API_KEY is not configured in OAS settings.",
-                status_code=400,
-            )
+            raise ValidationError("TOOLBOX24_ADMIN_API_KEY is not configured in OAS settings.")
         return {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -62,13 +58,11 @@ class Toolbox24AdminApiClient:
             )
 
         if resp.status_code == 404:
-            raise NotFoundError("TOOLBOX24_RESOURCE_NOT_FOUND", f"Resource not found at {url}")
+            raise NotFoundError(f"Resource not found at {url}")
         if resp.status_code >= 400:
             detail = resp.text[:400]
-            raise IntegrationError(
-                "TOOLBOX24_API_ERROR",
-                f"ToolBox24 Admin API {method} {path} failed with HTTP {resp.status_code}: {detail}",
-                status_code=502 if resp.status_code >= 500 else resp.status_code,
+            raise OASError(
+                f"ToolBox24 Admin API {method} {path} failed with HTTP {resp.status_code}: {detail}"
             )
 
         data = resp.json() if resp.content else {}
