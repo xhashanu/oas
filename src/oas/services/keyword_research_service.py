@@ -18,6 +18,7 @@ from oas.domain.enums import (
 from oas.domain.errors import NotFoundError, ValidationError, WorkspaceAuthError
 from oas.infra.google_keyword_planner_client import (
     GoogleKeywordPlannerClient,
+    KeywordIdea,
     compute_low_hanging_score,
 )
 from oas.infra.gsc_client import GscClient
@@ -200,13 +201,8 @@ class KeywordResearchService:
             raise ValidationError("Provide at least one seed keyword or a target page URL")
 
         acct = await self._resolve_ops_account(GOOGLE_ADS_SCOPE, account_id=account_id)
-        if acct is None:
+        if account_id is not None and acct is None:
             raise NotFoundError("No active Google Workspace ops account connected")
-        if GOOGLE_ADS_SCOPE not in acct["scopes"]:
-            raise WorkspaceAuthError(
-                f"Workspace account '{acct['label']}' is missing required Google Ads scope "
-                f"({GOOGLE_ADS_SCOPE}). Re-authorize in Settings -> Workspaces."
-            )
 
         capped_serp_n = max(1, min(int(serp_top_n), 5))
 
@@ -226,15 +222,87 @@ class KeywordResearchService:
             if tq and tq not in gsc_by_query:
                 gsc_by_query[tq] = row
 
-        ideas = await self._gkp.generate_keyword_ideas(
-            account_id=acct["id"],
-            seed_keywords=seeds,
-            page_url=clean_url,
-            geo_target_id=geo_target_id,
-            language_id=language_id,
-            limit=limit,
-            bypass_cache=bypass_cache,
-        )
+        gkp_has_scope = bool(acct is not None and GOOGLE_ADS_SCOPE in acct["scopes"])
+        gkp_ready = self._gkp.is_configured() and gkp_has_scope
+        source = "google_keyword_planner"
+        fallback_reason: str | None = None
+        ideas: list[KeywordIdea] = []
+
+        if gkp_ready and acct is not None:
+            try:
+                ideas = await self._gkp.generate_keyword_ideas(
+                    account_id=acct["id"],
+                    seed_keywords=seeds,
+                    page_url=clean_url,
+                    geo_target_id=geo_target_id,
+                    language_id=language_id,
+                    limit=limit,
+                    bypass_cache=bypass_cache,
+                )
+            except Exception as exc:
+                logger.warning("gkp_generate_failed_using_gsc_fallback", error=str(exc))
+                fallback_reason = f"Google Keyword Planner error ({str(exc)[:140]}); using GSC + Seed fallback."
+        else:
+            if not self._gkp.is_configured():
+                fallback_reason = (
+                    "Google Keyword Planner not configured (set OAS_GOOGLE_ADS_DEVELOPER_TOKEN and "
+                    "OAS_GOOGLE_ADS_CUSTOMER_ID); using GSC + Seed fallback."
+                )
+            elif acct is None:
+                fallback_reason = "No active Google Workspace ops account; using GSC + Seed fallback."
+            else:
+                fallback_reason = (
+                    f"Workspace account '{acct['label']}' lacks Google Ads scope ({GOOGLE_ADS_SCOPE}); "
+                    "using GSC + Seed fallback."
+                )
+
+        if not ideas:
+            if fallback_reason is not None:
+                source = "gsc_fallback"
+            seen_kw: set[str] = set()
+            seed_lowers = [s.lower() for s in seeds]
+            for row in gsc_rows:
+                tq = str(row.get("top_query") or "").strip()
+                if not tq:
+                    continue
+                tq_low = tq.lower()
+                if tq_low in seen_kw:
+                    continue
+                row_url = str(row.get("page_url") or "")
+                matches_seed = any(sl in tq_low or tq_low in sl for sl in seed_lowers)
+                matches_url = bool(clean_url and clean_url.lower() in row_url.lower())
+                if matches_seed or matches_url:
+                    seen_kw.add(tq_low)
+                    est_vol = max(10, int(row.get("gsc_impressions") or 0) * 10)
+                    ideas.append(
+                        KeywordIdea(
+                            keyword=tq,
+                            avg_monthly_searches=est_vol,
+                            competition="LOW",
+                            competition_index=25,
+                            low_top_of_page_bid=None,
+                            high_top_of_page_bid=None,
+                            low_hanging_score=0.0,
+                        )
+                    )
+            for s in seeds:
+                s_low = s.lower()
+                if s_low not in seen_kw:
+                    seen_kw.add(s_low)
+                    gsc_match = gsc_by_query.get(s_low)
+                    est_vol = max(0, int(gsc_match.get("gsc_impressions") or 0) * 10) if gsc_match else 0
+                    ideas.append(
+                        KeywordIdea(
+                            keyword=s,
+                            avg_monthly_searches=est_vol,
+                            competition="UNKNOWN",
+                            competition_index=None,
+                            low_top_of_page_bid=None,
+                            high_top_of_page_bid=None,
+                            low_hanging_score=0.0,
+                        )
+                    )
+            ideas = ideas[:limit]
 
         # Check Google CSE 30% Scout reserve before running any SERP checks
         serp_skipped_reserve = False
@@ -314,6 +382,8 @@ class KeywordResearchService:
         items.sort(key=lambda x: (x["low_hanging_score"], x["avg_monthly_searches"]), reverse=True)
         return {
             "configured": self._gkp.is_configured(),
+            "source": source,
+            "warning": fallback_reason,
             "seeds": seeds,
             "page_url": clean_url,
             "total": len(items),

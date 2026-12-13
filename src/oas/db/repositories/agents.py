@@ -14,6 +14,7 @@ from oas.db.models import (
     AgentMemoryChunk,
     AgentProfile,
     AgentTask,
+    AgentTaskCycle,
     LlmUsageLedger,
     SharedContextEntry,
     utcnow,
@@ -76,6 +77,32 @@ def _context_dict(row: SharedContextEntry) -> dict[str, Any]:
     }
 
 
+def _cycle_dict(row: AgentTaskCycle) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "parent_cycle_id": row.parent_cycle_id,
+        "agent_slug": row.agent_slug,
+        "channel": row.channel,
+        "entity_type": row.entity_type,
+        "entity_id": row.entity_id,
+        "iteration": int(row.iteration),
+        "max_iterations": int(row.max_iterations),
+        "assigned_task_json": row.assigned_task_json,
+        "aimed_result_json": row.aimed_result_json,
+        "baseline_snapshot_json": row.baseline_snapshot_json,
+        "gained_result_json": row.gained_result_json,
+        "drawback_json": row.drawback_json,
+        "reevaluation_verdict": row.reevaluation_verdict,
+        "reevaluation_phase": row.reevaluation_phase,
+        "reevaluation_due_at": row.reevaluation_due_at,
+        "evaluated_at": row.evaluated_at,
+        "cooldown_until": row.cooldown_until,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
 def _meeting_dict(row: AgentMeeting) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -119,6 +146,32 @@ def _memory_dict(row: AgentMemoryChunk) -> dict[str, Any]:
         "last_accessed_at": row.last_accessed_at,
         "expires_at": row.expires_at,
         "created_at": row.created_at,
+    }
+
+
+def _cycle_dict(row: AgentTaskCycle) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "parent_cycle_id": row.parent_cycle_id,
+        "agent_slug": row.agent_slug,
+        "channel": row.channel,
+        "entity_type": row.entity_type,
+        "entity_id": row.entity_id,
+        "iteration": int(row.iteration),
+        "max_iterations": int(row.max_iterations),
+        "assigned_task_json": row.assigned_task_json,
+        "aimed_result_json": row.aimed_result_json,
+        "baseline_snapshot_json": row.baseline_snapshot_json,
+        "gained_result_json": row.gained_result_json,
+        "drawback_json": row.drawback_json,
+        "reevaluation_verdict": row.reevaluation_verdict,
+        "reevaluation_phase": row.reevaluation_phase,
+        "reevaluation_due_at": row.reevaluation_due_at,
+        "evaluated_at": row.evaluated_at,
+        "cooldown_until": row.cooldown_until,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
     }
 
 
@@ -633,3 +686,220 @@ class AgentRepository:
                 )
                 deleted += int(getattr(d_res, "rowcount", 0) or 0)
         return deleted
+
+    # --- Closed-Loop Agent Task Cycles ---
+
+    async def create_cycle(
+        self,
+        *,
+        task_id: int | None,
+        parent_cycle_id: int | None = None,
+        agent_slug: str,
+        channel: str,
+        entity_type: str,
+        entity_id: str,
+        iteration: int = 1,
+        max_iterations: int = 2,
+        assigned_task_json: str = "{}",
+        aimed_result_json: str = "{}",
+        baseline_snapshot_json: str = "{}",
+        reevaluation_phase: str = "immediate",
+        reevaluation_due_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        row = AgentTaskCycle(
+            task_id=task_id,
+            parent_cycle_id=parent_cycle_id,
+            agent_slug=agent_slug,
+            channel=channel,
+            entity_type=entity_type,
+            entity_id=str(entity_id)[:128],
+            iteration=max(1, iteration),
+            max_iterations=max(1, min(max_iterations, 2)),
+            assigned_task_json=assigned_task_json,
+            aimed_result_json=aimed_result_json,
+            baseline_snapshot_json=baseline_snapshot_json,
+            reevaluation_verdict="pending",
+            reevaluation_phase=reevaluation_phase,
+            reevaluation_due_at=reevaluation_due_at,
+        )
+        self._s.add(row)
+        await self._s.flush()
+        return _cycle_dict(row)
+
+    async def get_cycle(self, cycle_id: int) -> dict[str, Any] | None:
+        row = (
+            await self._s.execute(select(AgentTaskCycle).where(AgentTaskCycle.id == cycle_id))
+        ).scalar_one_or_none()
+        return _cycle_dict(row) if row is not None else None
+
+    async def list_cycles(
+        self,
+        *,
+        agent_slug: str | None = None,
+        channel: str | None = None,
+        verdict: str | None = None,
+        entity_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        stmt = select(AgentTaskCycle).order_by(AgentTaskCycle.id.desc()).limit(limit)
+        if agent_slug:
+            stmt = stmt.where(AgentTaskCycle.agent_slug == agent_slug)
+        if channel:
+            stmt = stmt.where(AgentTaskCycle.channel == channel)
+        if verdict:
+            stmt = stmt.where(AgentTaskCycle.reevaluation_verdict == verdict)
+        if entity_id:
+            stmt = stmt.where(AgentTaskCycle.entity_id == str(entity_id))
+        rows = (await self._s.execute(stmt)).scalars().all()
+        return [_cycle_dict(r) for r in rows]
+
+    async def has_active_onpage_cycle(
+        self,
+        entity_id: str,
+        *,
+        exclude_cycle_id: int | None = None,
+    ) -> bool:
+        """Return True if an unclosed onpage_seo cycle is active on this tool_slug/URL."""
+        stmt = select(AgentTaskCycle.id).where(
+            AgentTaskCycle.channel == "onpage_seo",
+            AgentTaskCycle.entity_id == str(entity_id),
+            AgentTaskCycle.reevaluation_phase != "closed",
+            AgentTaskCycle.reevaluation_verdict.in_(["pending", "iterate"]),
+        )
+        if exclude_cycle_id is not None:
+            stmt = stmt.where(AgentTaskCycle.id != exclude_cycle_id)
+        row = (await self._s.execute(stmt.limit(1))).scalar_one_or_none()
+        return row is not None
+
+    async def has_recent_rollback_cooldown(
+        self,
+        entity_id: str,
+        *,
+        agent_slug: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True if entity_id is inside a post-rollback cooldown window."""
+        ref = now or utcnow()
+        stmt = select(AgentTaskCycle.id).where(
+            AgentTaskCycle.entity_id == str(entity_id),
+            AgentTaskCycle.reevaluation_verdict == "rollback",
+            AgentTaskCycle.cooldown_until.is_not(None),
+            AgentTaskCycle.cooldown_until > ref,
+        )
+        if agent_slug:
+            stmt = stmt.where(AgentTaskCycle.agent_slug == agent_slug)
+        row = (await self._s.execute(stmt.limit(1))).scalar_one_or_none()
+        return row is not None
+
+    async def list_due_cycles(
+        self, *, now: datetime | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        ref = now or utcnow()
+        stmt = (
+            select(AgentTaskCycle)
+            .where(
+                AgentTaskCycle.reevaluation_verdict == "pending",
+                AgentTaskCycle.reevaluation_phase != "closed",
+                AgentTaskCycle.reevaluation_due_at.is_not(None),
+                AgentTaskCycle.reevaluation_due_at <= ref,
+            )
+            .order_by(AgentTaskCycle.reevaluation_due_at.asc(), AgentTaskCycle.id.asc())
+            .limit(limit)
+        )
+        rows = (await self._s.execute(stmt)).scalars().all()
+        return [_cycle_dict(r) for r in rows]
+
+    async def update_cycle_gained(
+        self,
+        cycle_id: int,
+        *,
+        gained_result_json: str,
+        drawback_json: str | None = None,
+        reevaluation_phase: str | None = None,
+        reevaluation_due_at: datetime | None = None,
+        reevaluation_verdict: str | None = None,
+    ) -> dict[str, Any] | None:
+        values: dict[str, Any] = {
+            "gained_result_json": gained_result_json,
+            "updated_at": utcnow(),
+        }
+        if drawback_json is not None:
+            values["drawback_json"] = drawback_json
+        if reevaluation_phase is not None:
+            values["reevaluation_phase"] = reevaluation_phase
+        if reevaluation_due_at is not None:
+            values["reevaluation_due_at"] = reevaluation_due_at
+        if reevaluation_verdict is not None:
+            values["reevaluation_verdict"] = reevaluation_verdict
+        await self._s.execute(
+            update(AgentTaskCycle).where(AgentTaskCycle.id == cycle_id).values(**values)
+        )
+        return await self.get_cycle(cycle_id)
+
+    async def finalize_cycle_verdict(
+        self,
+        cycle_id: int,
+        *,
+        verdict: str,
+        phase: str,
+        drawback_json: str,
+        gained_result_json: str | None = None,
+        next_due_at: datetime | None = None,
+        cooldown_until: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now = utcnow()
+        values: dict[str, Any] = {
+            "reevaluation_verdict": verdict,
+            "reevaluation_phase": phase,
+            "drawback_json": drawback_json,
+            "reevaluation_due_at": next_due_at,
+            "evaluated_at": now,
+            "updated_at": now,
+        }
+        if gained_result_json is not None:
+            values["gained_result_json"] = gained_result_json
+        if cooldown_until is not None:
+            values["cooldown_until"] = cooldown_until
+        await self._s.execute(
+            update(AgentTaskCycle).where(AgentTaskCycle.id == cycle_id).values(**values)
+        )
+        return await self.get_cycle(cycle_id)
+
+    async def get_cycle_scorecard_summary(self) -> dict[str, Any]:
+        rows = (await self._s.execute(select(AgentTaskCycle).order_by(AgentTaskCycle.id.desc()).limit(500))).scalars().all()
+        by_agent: dict[str, dict[str, Any]] = {}
+        by_channel: dict[str, dict[str, int]] = {
+            "onpage_seo": {"total": 0, "keep": 0, "iterate": 0, "rollback": 0, "pending": 0, "escalate_human_browser": 0, "discard_target": 0},
+            "offpage_seo": {"total": 0, "keep": 0, "iterate": 0, "rollback": 0, "pending": 0, "escalate_human_browser": 0, "discard_target": 0},
+        }
+        for r in rows:
+            a_stat = by_agent.setdefault(
+                r.agent_slug,
+                {
+                    "agent_slug": r.agent_slug,
+                    "total": 0,
+                    "keep": 0,
+                    "iterate": 0,
+                    "rollback": 0,
+                    "pending": 0,
+                    "escalate_human_browser": 0,
+                    "discard_target": 0,
+                    "total_cost_usd": 0.0,
+                },
+            )
+            a_stat["total"] += 1
+            v = r.reevaluation_verdict
+            if v in a_stat:
+                a_stat[v] += 1
+            ch_stat = by_channel.setdefault(
+                r.channel,
+                {"total": 0, "keep": 0, "iterate": 0, "rollback": 0, "pending": 0, "escalate_human_browser": 0, "discard_target": 0},
+            )
+            ch_stat["total"] += 1
+            if v in ch_stat:
+                ch_stat[v] += 1
+        return {
+            "total_cycles": len(rows),
+            "by_agent": list(by_agent.values()),
+            "by_channel": by_channel,
+        }

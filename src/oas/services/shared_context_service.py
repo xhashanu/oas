@@ -19,6 +19,8 @@ _ROLE_CONTEXT_BUDGETS: dict[str, int] = {
     "pulse": 500,
     "scout": 1000,
     "sage": 1000,
+    "nova": 1000,
+    "forge": 900,
     "navigator": 800,
     "sentinel": 600,
     "atlas": 1800,
@@ -26,14 +28,17 @@ _ROLE_CONTEXT_BUDGETS: dict[str, int] = {
 }
 
 _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
-    "quill": ["draft_context", "discovery", "keyword_opportunity", "authority_metric", "meeting_decision"],
+    "quill": ["draft_context", "discovery", "keyword_opportunity", "link_target_boost", "authority_metric", "meeting_decision"],
     "pulse": ["discovery", "authority_metric", "meeting_decision", "blocker"],
-    "scout": ["keyword_opportunity", "authority_metric", "meeting_decision", "discovery"],
-    "sage": ["keyword_opportunity", "authority_metric", "meeting_decision", "blocker", "funnel_audit"],
-    "navigator": ["browser_outcome", "funnel_audit", "blocker"],
-    "sentinel": ["browser_outcome", "funnel_audit"],
+    "scout": ["keyword_opportunity", "link_target_boost", "authority_metric", "meeting_decision", "discovery"],
+    "sage": ["keyword_opportunity", "authority_metric", "meeting_decision", "blocker", "funnel_audit", "cycle_drawback"],
+    "nova": ["keyword_opportunity", "authority_metric", "meeting_decision", "blocker", "funnel_audit", "cycle_drawback"],
+    "forge": ["link_target_boost", "discovery", "funnel_audit", "blocker", "meeting_decision", "cycle_drawback"],
+    "navigator": ["browser_outcome", "funnel_audit", "blocker", "link_target_boost"],
+    "sentinel": ["browser_outcome", "funnel_audit", "authority_metric"],
     "atlas": [
         "keyword_opportunity",
+        "link_target_boost",
         "authority_metric",
         "discovery",
         "draft_context",
@@ -41,14 +46,17 @@ _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
         "funnel_audit",
         "meeting_decision",
         "blocker",
+        "cycle_drawback",
     ],
     "meeting": [
         "keyword_opportunity",
+        "link_target_boost",
         "authority_metric",
         "discovery",
         "funnel_audit",
         "meeting_decision",
         "blocker",
+        "cycle_drawback",
     ],
 }
 

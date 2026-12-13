@@ -54,6 +54,7 @@ class UpdateConfigRequest(BaseModel):
     shared_browser_reuse_bot_tab: bool | None = None
     auto_execute_awesome_draft_prs: bool | None = None
     auto_execute_canonical_syndication_drafts: bool | None = None
+    onpage_daily_edit_cap: int | None = None
 
 
 class PauseRequest(BaseModel):

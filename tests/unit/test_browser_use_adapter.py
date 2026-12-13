@@ -6,7 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
@@ -492,7 +492,6 @@ async def test_browser_use_adapter_includes_tab_id_in_subprocess_spec(
     test_settings: Settings,
 ) -> None:
     import json
-    from unittest.mock import patch
 
     from oas.infra.browser_use_adapter import BrowserUseAdapter
 
@@ -936,5 +935,350 @@ async def test_timeout_after_logged_in_persists_session_and_domain_auth_state(
         cred = await uow.portal_credentials.find_latest_model_for_domain("login-first.example.org")
         assert cred is not None
         assert cred.username == "toolbox24"
+
+
+@pytest.mark.asyncio
+async def test_tier1_ultrafast_success_does_not_escalate(tmp_path: Path) -> None:
+    from oas.infra.browser_use_adapter import _default_model_for_provider
+    from oas.infra.llm_gateway import BudgetCheckResult, estimate_cost_usd
+
+    assert _default_model_for_provider("browser_use") == "bu-ultrafast"
+    assert estimate_cost_usd("bu-ultrafast", input_tokens=1_000_000, cached_tokens=0, output_tokens=1_000_000) == 1.44
+    assert estimate_cost_usd("bu-fast", input_tokens=1_000_000, cached_tokens=0, output_tokens=1_000_000) == 0.72
+
+    settings = Settings(
+        data_dir=tmp_path,
+        browser_use_enabled=True,
+        browser_use_llm_provider="browser_use",
+        browser_use_llm_api_key="bu_test_key",
+    )
+    mock_gw = MagicMock()
+    mock_gw.check_budget = AsyncMock(
+        return_value=BudgetCheckResult(True, None, 0, 100000, 0.0, 5.0, 0, 50000)
+    )
+    mock_gw.record_external_usage = AsyncMock()
+    adapter = BrowserUseAdapter(settings=settings, llm_gateway=mock_gw)
+
+    captured_specs: list[dict[str, object]] = []
+
+    async def _fake_invoke(**kwargs: object) -> tuple[int, str, str, str | None, bool]:
+        spec = kwargs["spec"]
+        assert isinstance(spec, dict)
+        captured_specs.append(spec)
+        payload = {
+            "available": True,
+            "success": True,
+            "submitted": True,
+            "needs_human_action": False,
+            "needs_escalation": False,
+            "extracted_url": "https://dir.example.org/profile/me",
+            "result_url": "https://dir.example.org/profile/me",
+            "steps_taken": 4,
+            "input_tokens": 1200,
+            "cached_tokens": 200,
+            "output_tokens": 150,
+            "cost_usd": 0.004,
+            "model": "bu-ultrafast",
+        }
+        return 0, json.dumps(payload), "", "{}", False
+
+    with (
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch.object(adapter, "_invoke_runner", side_effect=_fake_invoke),
+    ):
+        res = await adapter.run_task(
+            action_id=101,
+            target_url="https://dir.example.org/submit",
+            task_prompt="Submit listing",
+            dry_run=False,
+        )
+
+    assert len(captured_specs) == 1
+    assert captured_specs[0]["mode"] == "ultrafast"
+    assert captured_specs[0]["use_vision"] is False
+    assert captured_specs[0]["judge"] is False
+    assert res.success is True
+    assert res.tier_used == "tier1_ultrafast"
+    assert res.escalation_reason is None
+    mock_gw.record_external_usage.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tier1_escalates_to_tier2_same_tab_and_records_both_tiers(tmp_path: Path) -> None:
+    from oas.infra.llm_gateway import BudgetCheckResult
+
+    settings = Settings(
+        data_dir=tmp_path,
+        browser_use_enabled=True,
+        browser_use_llm_provider="browser_use",
+        browser_use_llm_api_key="bu_test_key",
+        browser_use_escalation_enabled=True,
+        browser_use_escalation_model="bu-4.0",
+        browser_use_escalation_max_steps=6,
+    )
+    mock_gw = MagicMock()
+    mock_gw.check_budget = AsyncMock(
+        return_value=BudgetCheckResult(True, None, 0, 100000, 0.0, 5.0, 0, 50000)
+    )
+    mock_gw.record_external_usage = AsyncMock()
+    adapter = BrowserUseAdapter(settings=settings, llm_gateway=mock_gw)
+
+    captured_specs: list[dict[str, object]] = []
+
+    async def _fake_invoke(**kwargs: object) -> tuple[int, str, str, str | None, bool]:
+        spec = kwargs["spec"]
+        assert isinstance(spec, dict)
+        captured_specs.append(spec)
+        if len(captured_specs) == 1:
+            progress_out = kwargs.get("progress_out")
+            if isinstance(progress_out, dict):
+                progress_out.update(
+                    {
+                        "stage": "logged_in",
+                        "auth_method": "password",
+                        "username": "toolbox24",
+                        "milestones": [{"stage": "logged_in"}],
+                    }
+                )
+            return (
+                0,
+                json.dumps(
+                    {
+                        "available": True,
+                        "success": False,
+                        "submitted": False,
+                        "needs_human_action": False,
+                        "needs_escalation": True,
+                        "escalation_reason": "step_budget_exhausted",
+                        "last_paused_url": "https://dir.example.org/settings/profile",
+                        "steps_taken": 8,
+                        "input_tokens": 2000,
+                        "cached_tokens": 0,
+                        "output_tokens": 300,
+                        "cost_usd": 0.006,
+                        "model": "bu-ultrafast",
+                    }
+                ),
+                "",
+                '{"cookies": [{"name": "sid", "value": "abc"}]}',
+                False,
+            )
+        return (
+            0,
+            json.dumps(
+                {
+                    "available": True,
+                    "success": True,
+                    "submitted": True,
+                    "needs_human_action": False,
+                    "extracted_url": "https://dir.example.org/u/toolbox24",
+                    "result_url": "https://dir.example.org/u/toolbox24",
+                    "steps_taken": 3,
+                    "input_tokens": 5000,
+                    "cached_tokens": 500,
+                    "output_tokens": 400,
+                    "cost_usd": 0.045,
+                    "model": "bu-4.0",
+                }
+            ),
+            "",
+            '{"cookies": [{"name": "sid", "value": "abc"}]}',
+            False,
+        )
+
+    with (
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch.object(adapter, "_invoke_runner", side_effect=_fake_invoke),
+    ):
+        res = await adapter.run_task(
+            action_id=102,
+            target_url="https://dir.example.org/submit",
+            task_prompt="Register and add profile URL",
+            dry_run=False,
+            cdp_url="http://127.0.0.1:9222",
+            shared_browser=True,
+            tab_id="TAB_PERSISTENT_1",
+        )
+
+    assert len(captured_specs) == 2
+    assert captured_specs[0]["mode"] == "ultrafast"
+    assert captured_specs[0]["use_vision"] is False
+    assert captured_specs[1]["mode"] == "default"
+    assert captured_specs[1]["use_vision"] is True
+    assert captured_specs[1]["model"] == "bu-4.0"
+    assert captured_specs[1]["tab_id"] == "TAB_PERSISTENT_1"
+    assert captured_specs[1]["cdp_url"] == "http://127.0.0.1:9222"
+    assert "logged_in" in str(captured_specs[1].get("escalation_context") or "")
+    assert res.success is True
+    assert res.tier_used == "tier2_escalated"
+    assert res.escalation_reason == "step_budget_exhausted"
+    assert res.steps_taken == 11
+    assert res.cost_usd == 0.051
+    assert mock_gw.record_external_usage.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_no_escalation_on_captcha_or_budget_denial(tmp_path: Path) -> None:
+    from oas.infra.llm_gateway import BudgetCheckResult
+
+    settings = Settings(
+        data_dir=tmp_path,
+        browser_use_enabled=True,
+        browser_use_llm_provider="browser_use",
+        browser_use_llm_api_key="bu_test_key",
+        browser_use_escalation_enabled=True,
+    )
+    mock_gw = MagicMock()
+    mock_gw.check_budget = AsyncMock(
+        return_value=BudgetCheckResult(True, None, 0, 100000, 0.0, 5.0, 0, 50000)
+    )
+    mock_gw.record_external_usage = AsyncMock()
+    adapter = BrowserUseAdapter(settings=settings, llm_gateway=mock_gw)
+
+    calls = 0
+
+    async def _captcha_invoke(**kwargs: object) -> tuple[int, str, str, str | None, bool]:
+        nonlocal calls
+        calls += 1
+        return (
+            0,
+            json.dumps(
+                {
+                    "available": True,
+                    "success": False,
+                    "submitted": False,
+                    "needs_human_action": True,
+                    "human_reason": "captcha",
+                    "needs_escalation": False,
+                    "steps_taken": 2,
+                    "model": "bu-ultrafast",
+                }
+            ),
+            "",
+            None,
+            False,
+        )
+
+    with (
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch.object(adapter, "_invoke_runner", side_effect=_captcha_invoke),
+    ):
+        res = await adapter.run_task(
+            action_id=103,
+            target_url="https://dir.example.org/submit",
+            task_prompt="Submit",
+            dry_run=False,
+        )
+    assert calls == 1
+    assert res.needs_human_action is True
+    assert res.human_reason == "captcha"
+
+    # Now verify budget denial stops Tier 2 escalation cleanly
+    mock_gw.check_budget = AsyncMock(
+        side_effect=[
+            BudgetCheckResult(True, None, 0, 100000, 0.0, 5.0, 0, 50000),
+            BudgetCheckResult(False, "daily USD cap reached", 90000, 100000, 5.1, 5.0, 40000, 50000),
+        ]
+    )
+    calls = 0
+
+    async def _needs_esc_invoke(**kwargs: object) -> tuple[int, str, str, str | None, bool]:
+        nonlocal calls
+        calls += 1
+        return (
+            0,
+            json.dumps(
+                {
+                    "available": True,
+                    "success": False,
+                    "submitted": False,
+                    "needs_human_action": False,
+                    "needs_escalation": True,
+                    "escalation_reason": "empty_ax_or_dom",
+                    "steps_taken": 3,
+                    "model": "bu-ultrafast",
+                }
+            ),
+            "",
+            None,
+            False,
+        )
+
+    with (
+        patch("oas.infra.browser_use_adapter.resolve_and_validate_host", return_value="93.184.216.34"),
+        patch.object(BrowserUseAdapter, "is_agent_available", return_value=True),
+        patch.object(adapter, "_invoke_runner", side_effect=_needs_esc_invoke),
+    ):
+        res_budget = await adapter.run_task(
+            action_id=104,
+            target_url="https://dir.example.org/submit",
+            task_prompt="Submit",
+            dry_run=False,
+        )
+    assert calls == 1
+    assert res_budget.needs_human_action is True
+    assert res_budget.human_reason == "llm_budget_exceeded"
+
+
+def test_ax_secret_guard_and_mode_resolution() -> None:
+    from oas.infra._browser_use_runner import _install_ax_secret_guard, _resolve_attempt_mode
+
+    assert _resolve_attempt_mode("auto", attempt_vision=False, model="bu-ultrafast") == "ultrafast"
+    assert _resolve_attempt_mode("auto", attempt_vision=True, model="bu-ultrafast") == "default"
+    assert _resolve_attempt_mode("default", attempt_vision=False, model="bu-ultrafast") == "default"
+
+    _install_ax_secret_guard()
+    from browser_use.ax import AxHelpers
+
+    dummy = object.__new__(AxHelpers)
+    with pytest.raises(ValueError, match="type_secret"):
+        dummy.type(42, "<secret:portal_password>")
+
+
+@pytest.mark.asyncio
+async def test_direct_tier2_routing_for_social_post_and_domain_gotcha(
+    container: ServiceContainer,
+) -> None:
+    from oas.infra.browser_use_adapter import BrowserActionResult
+
+    seen_start_tiers: list[str] = []
+
+    async def _fake_run_task(**kwargs: object) -> BrowserActionResult:
+        seen_start_tiers.append(str(kwargs.get("start_tier")))
+        return BrowserActionResult(
+            available=True,
+            success=True,
+            submitted=True,
+            extracted_url="https://dev.to/toolbox24/post",
+            result_url="https://dev.to/toolbox24/post",
+            tier_used="tier2_direct",
+        )
+
+    payload_social = normalize_and_upgrade_payload(
+        {"site_type": "social_post", "target_action_url": "https://dev.to/new"},
+        target_url="https://dev.to/new",
+        funnel="social_post",
+    )
+
+    with patch.object(container.backlinks._browser_use, "run_task", side_effect=_fake_run_task):
+        await container.backlinks._run_browser_with_session(
+            action={
+                "id": 201,
+                "target_domain": "dev.to",
+                "target_url": "https://dev.to/new",
+                "funnel": "social_post",
+            },
+            cfg=await container.config.get_runtime_config(),
+            task_prompt="Publish post",
+            form_data={},
+            dry_run=True,
+            payload_v2=payload_social,
+        )
+
+    assert seen_start_tiers == ["tier2_direct"]
+
 
 

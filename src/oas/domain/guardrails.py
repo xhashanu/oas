@@ -102,6 +102,8 @@ class GuardrailPolicyEngine:
             return cls._eval_backlink_approve(ctx, cfg)
         if action == "backlink_action.execute":
             return cls._eval_backlink_execute(ctx, cfg)
+        if action == "toolbox24.seo_write":
+            return cls._eval_toolbox24_seo_write(ctx, cfg)
 
         return PolicyDecision(
             allowed=False,
@@ -174,6 +176,28 @@ class GuardrailPolicyEngine:
 
         has_owner_scope = "admin:*" in ctx.actor_scopes or "outreach:approve" in ctx.actor_scopes
         if not has_owner_scope:
+            if cfg.autonomy_tier == AutonomyTier.FULL_AUTOPILOT:
+                if ctx.email_verification_status != EmailVerificationStatus.VERIFIED:
+                    return PolicyDecision(
+                        allowed=False,
+                        code="EMAIL_NOT_VERIFIED",
+                        reason="full_autopilot auto-approval requires recipient email verification status 'verified'",
+                    )
+                if ctx.quality_blocking_errors > 0:
+                    return PolicyDecision(
+                        allowed=False,
+                        code="DRAFT_QUALITY_BLOCKED",
+                        reason=f"Draft has {ctx.quality_blocking_errors} pre-flight quality error(s)",
+                    )
+                base_decision = cls._eval_draft_create_without_daily_cap(ctx, cfg)
+                if not base_decision.allowed:
+                    return base_decision
+                return PolicyDecision(
+                    allowed=True,
+                    code="AUTO_APPROVED_FULL_AUTOPILOT",
+                    reason=f"full_autopilot auto-approval for verified step-{ctx.draft_step_number} outreach",
+                    details={"auto_approved": True, "policy": "full_autopilot_verified"},
+                )
             if cfg.autonomy_tier == AutonomyTier.TIER1:
                 return PolicyDecision(
                     allowed=False,
@@ -411,9 +435,9 @@ class GuardrailPolicyEngine:
 
         draft_pr = True
         pr_policy = "tier1_draft_only"
-        if cfg.autonomy_tier == AutonomyTier.TIER3 and ctx.pr_validation_passed:
+        if cfg.autonomy_tier in {AutonomyTier.TIER3, AutonomyTier.FULL_AUTOPILOT} and ctx.pr_validation_passed:
             draft_pr = False
-            pr_policy = "tier3_validated_open_pr"
+            pr_policy = f"{cfg.autonomy_tier.value}_validated_open_pr"
         elif cfg.autonomy_tier == AutonomyTier.TIER2:
             allowed_exact = {
                 cls._normalize_repo_rel_path(p)
@@ -526,6 +550,18 @@ class GuardrailPolicyEngine:
         if not cfg.funnel_auto_run_logged_in_only or not cls._is_browser_driven_operation(ctx):
             return PolicyDecision(allowed=True, code="OK", reason="Site auth check not required")
         state = str(ctx.domain_auth_state or SiteAuthState.UNCLASSIFIED.value)
+        if state == SiteAuthState.BLOCKED.value:
+            return PolicyDecision(
+                allowed=False,
+                code="DOMAIN_BLOCKED",
+                reason=f"Domain '{ctx.target_domain}' is blocked",
+            )
+        if cfg.autonomy_tier == AutonomyTier.FULL_AUTOPILOT:
+            return PolicyDecision(
+                allowed=True,
+                code="OK",
+                reason="full_autopilot permits autonomous signup, Vault auth, OTP, and Google SSO",
+            )
         if state == SiteAuthState.LOGGED_IN.value and ctx.domain_auto_run_supported:
             return PolicyDecision(allowed=True, code="OK", reason="Site is logged_in and auto-run supported")
         if (
@@ -598,8 +634,13 @@ class GuardrailPolicyEngine:
             else PolicyDecision(allowed=True, code="OK", reason="OK")
         )
         tier2_auto_safe_directory = tier2_auto_safe_directory_rule and site_auth_dec.allowed
+        full_autopilot_auto = (
+            cfg.autonomy_tier == AutonomyTier.FULL_AUTOPILOT
+            and ctx.backlink_action_type != BacklinkActionType.HUMAN_CHECKLIST.value
+            and not ctx.backlink_requires_reciprocal
+        )
         if not has_owner_scope and not (
-            tier2_auto_pr or tier2_auto_syndicate or tier2_auto_safe_directory
+            tier2_auto_pr or tier2_auto_syndicate or tier2_auto_safe_directory or full_autopilot_auto
         ):
             if tier2_auto_safe_directory_rule and not site_auth_dec.allowed:
                 return site_auth_dec
@@ -665,3 +706,25 @@ class GuardrailPolicyEngine:
             )
 
         return PolicyDecision(allowed=True, code="OK", reason="Backlink action execution allowed")
+
+    @classmethod
+    def _eval_toolbox24_seo_write(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        if ctx.onpage_edits_today >= cfg.onpage_daily_edit_cap:
+            return PolicyDecision(
+                allowed=False,
+                code="ONPAGE_DAILY_EDIT_CAP_REACHED",
+                reason=f"Daily live On-Page SEO edit cap ({cfg.onpage_daily_edit_cap}) reached",
+            )
+        if not ctx.onpage_payload_valid:
+            return PolicyDecision(
+                allowed=False,
+                code="ONPAGE_PAYLOAD_INVALID",
+                reason="On-Page SEO payload failed HTML/JSON-LD/Scientific Integrity validation",
+            )
+        if not ctx.indexable_swap_valid:
+            return PolicyDecision(
+                allowed=False,
+                code="INDEXABLE_CAP_500_VIOLATION",
+                reason="Promoting converter above 500 is_indexable requires paired swap_out_slug",
+            )
+        return PolicyDecision(allowed=True, code="OK", reason="ToolBox24 live SEO write allowed")

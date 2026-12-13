@@ -1468,3 +1468,61 @@ class AgentMemoryChunk(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class AgentTaskCycle(Base):
+    """Grounded closed-loop execution cycle (Assigned -> Aimed -> Gained -> Drawback -> Re-Evaluation)."""
+
+    __tablename__ = "agent_task_cycles"
+    __table_args__ = (
+        Index("idx_cycles_due", "reevaluation_verdict", "reevaluation_due_at"),
+        Index("idx_cycles_agent_created", "agent_slug", "created_at"),
+        Index("idx_cycles_entity", "channel", "entity_type", "entity_id"),
+        Index("idx_cycles_task", "task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("agent_tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    parent_cycle_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("agent_task_cycles.id", ondelete="SET NULL"), nullable=True
+    )
+    agent_slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    channel: Mapped[str] = mapped_column(String(20), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    iteration: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    max_iterations: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default="2"
+    )
+    assigned_task_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    aimed_result_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    baseline_snapshot_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    gained_result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    drawback_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reevaluation_verdict: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="pending", server_default="pending"
+    )
+    reevaluation_phase: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="immediate", server_default="immediate"
+    )
+    reevaluation_due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )

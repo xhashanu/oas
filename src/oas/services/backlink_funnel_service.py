@@ -8,7 +8,7 @@ import re
 import secrets
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
@@ -60,6 +60,7 @@ from oas.services.domain_prospect_service import ensure_target_domain_in_uow
 
 if TYPE_CHECKING:
     from oas.services.credential_service import CredentialService
+    from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_browser_service import SharedBrowserService
 
 logger = get_logger(__name__)
@@ -334,6 +335,7 @@ class BacklinkFunnelService:
         vault: VaultCrypto | None = None,
         shared_browser: SharedBrowserService | None = None,
         credential_service: CredentialService | None = None,
+        memory_rag: MemoryRagService | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
@@ -351,6 +353,7 @@ class BacklinkFunnelService:
         self._vault = vault
         self._shared_browser = shared_browser
         self._credentials = credential_service
+        self._memory_rag = memory_rag
         self._otp_broker = (
             WorkspaceOtpBroker(uow_factory=uow_factory, gmail_client=gmail_client)
             if gmail_client is not None
@@ -2365,14 +2368,15 @@ class BacklinkFunnelService:
                     days=v2.db_commit_plan.schedule_link_verify_days,
                 )
             elif new_status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value:
+                handoff_url = f"{self._settings.public_base_url.rstrip('/')}/backlinks?action_id={action_id}"
                 await uow.outbox.emit(
                     "telegram.alert",
                     {
                         "severity": "info",
-                        "title": f"Human Handoff Needed ({action['funnel']}): {action['target_domain']}",
+                        "title": f"Human Browser Verification Needed ({action['funnel']}): {action['target_domain']}",
                         "details": (
-                            f"Action #{action_id} paused for '{reason_val}'. "
-                            "Open OAS Dashboard -> Backlink Funnels to finish."
+                            f"Action #{action_id} paused for '{reason_val}'.\n"
+                            f"Live Browser: {handoff_url}"
                         ),
                     },
                 )
@@ -2619,6 +2623,29 @@ class BacklinkFunnelService:
 
             cancel_cb = _cancel_check
 
+        start_tier: Literal["tier1", "tier2_direct"] = "tier1"
+        if payload_v2 is not None and payload_v2.site_type in {
+            SiteType.SOCIAL_POST,
+            SiteType.GUEST_POST,
+        }:
+            start_tier = "tier2_direct"
+        elif self._memory_rag is not None:
+            with contextlib.suppress(Exception):
+                gotchas = await self._memory_rag.retrieve(
+                    query=f"{target_domain} requires_vision complex_oauth",
+                    agent_slug="navigator",
+                    domain=target_domain,
+                    top_k=3,
+                )
+                if any(
+                    any(
+                        tag in str(g.get("content_text") or "").lower()
+                        for tag in ("requires_vision", "complex_oauth")
+                    )
+                    for g in gotchas
+                ):
+                    start_tier = "tier2_direct"
+
         try:
             if otp_account is not None and self._otp_broker is not None and otp_enabled_for_action:
                 async with self._otp_broker.run_session(
@@ -2651,6 +2678,7 @@ class BacklinkFunnelService:
                         shared_browser=use_shared_browser,
                         tab_id=bot_tab_id if use_shared_browser else None,
                         cancel_check=cancel_cb,
+                        start_tier=start_tier,
                     )
                     broker_events = list(otp_sess.events)
                     otp_polls = max(res.otp_attempts_used, otp_sess.polls_used)
@@ -2672,12 +2700,26 @@ class BacklinkFunnelService:
                     shared_browser=use_shared_browser,
                     tab_id=bot_tab_id if use_shared_browser else None,
                     cancel_check=cancel_cb,
+                    start_tier=start_tier,
                 )
                 otp_polls = res.otp_attempts_used
         finally:
             if use_shared_browser and self._shared_browser is not None:
                 await self._shared_browser.release_bot_lease(
                     worker_id=bot_lease_worker_id, action_id=action_id
+                )
+
+        if res.tier_used == "tier2_escalated" and res.success and self._memory_rag is not None:
+            with contextlib.suppress(Exception):
+                await self._memory_rag.ingest(
+                    memory_type="domain_gotcha",
+                    author_agent="navigator",
+                    domain=target_domain,
+                    content_text=(
+                        f"requires_vision: Tier 1 ({res.escalation_reason or 'stalled'}) "
+                        f"escalated to Tier 2 vision recovery and succeeded on {target_domain}."
+                    ),
+                    importance=7,
                 )
 
         await self._save_domain_session(
@@ -3828,7 +3870,12 @@ class BacklinkFunnelService:
             BacklinkFunnel.CONTACT_FORM.value,
             BacklinkFunnel.GITHUB_AWESOME.value,
             BacklinkFunnel.LISTICLE_ROUNDUP.value,
+            BacklinkFunnel.EMBED_WIDGET.value,
             BacklinkFunnel.DIGITAL_PR.value,
+            BacklinkFunnel.SYNDICATION_RECLAIM.value,
+            BacklinkFunnel.DEV_MARKETPLACE.value,
+            BacklinkFunnel.WIKI_CITATION.value,
+            BacklinkFunnel.DATASET_MAGNET.value,
         ]
 
         retried_summary: dict[str, Any] | None = None
@@ -3900,6 +3947,8 @@ class BacklinkFunnelService:
 
         approved_count = 0
         if approve_eligible or (
+            cfg.autonomy_tier.value == "full_autopilot"
+        ) or (
             cfg.autonomy_tier.value in {"tier2", "tier3"}
             and (cfg.funnel_auto_approve_safe_directories or cfg.auto_execute_awesome_draft_prs)
         ):

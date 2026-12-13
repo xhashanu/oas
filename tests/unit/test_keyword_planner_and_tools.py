@@ -200,3 +200,54 @@ async def test_keyword_research_service_combines_gkp_gsc_and_serp() -> None:
     idx_noindex = await svc.request_indexing(urls=["https://toolbox24.org/longtail-noindex"])
     assert idx_noindex["submitted"] == 0
     assert idx_noindex["results"][0]["skipped_reason"] == "noindex_page"
+
+
+@pytest.mark.asyncio
+async def test_keyword_research_service_falls_back_to_gsc_when_gkp_unconfigured() -> None:
+    cfg = Settings()  # No Google Ads developer token or customer ID
+    uow = MagicMock()
+    uow.__aenter__ = AsyncMock(return_value=uow)
+    uow.__aexit__ = AsyncMock(return_value=False)
+    acct = MagicMock()
+    acct.id = 1
+    acct.label = "ops"
+    acct.email_address = "ops@toolbox24.org"
+    acct.status = "active"
+    acct.account_role = "both"
+    acct.scopes_json = '["https://www.googleapis.com/auth/webmasters.readonly"]'
+    uow.workspaces.list_all = AsyncMock(return_value=[acct])
+    uow.config.get_counter = AsyncMock(return_value=0)
+    uow.analytics.list_page_opportunities = AsyncMock(
+        return_value=(
+            [
+                {
+                    "top_query": "json formatter online",
+                    "gsc_position": 8.2,
+                    "gsc_impressions": 500,
+                    "page_url": "https://toolbox24.org/json-formatter",
+                }
+            ],
+            1,
+        )
+    )
+    uow_factory = MagicMock(return_value=uow)
+
+    gkp = MagicMock()
+    gkp.is_configured.return_value = False
+    search_router = MagicMock()
+    search_router.configured_providers = []
+    gsc_mock = MagicMock()
+
+    svc = KeywordResearchService(
+        settings=cfg,
+        uow_factory=uow_factory,
+        gkp_client=gkp,
+        gsc_client=gsc_mock,
+        search_router=search_router,
+        shared_context=MagicMock(),
+    )
+    res = await svc.research_keywords(seed_keywords=["json formatter"], include_serp=False)
+    assert res["source"] == "gsc_fallback"
+    assert res["warning"] is not None
+    assert res["total"] >= 1
+    assert any(k["keyword"] == "json formatter online" for k in res["keywords"])

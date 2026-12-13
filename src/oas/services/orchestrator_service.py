@@ -6,14 +6,17 @@ import hashlib
 import json
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 from oas.agents.tool_executor import AgentToolExecutor
 from oas.agents.tool_registry import get_tools_for_agent
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
-from oas.domain.enums import AccountRole, SiteAuthState
+from oas.domain.enums import AccountRole, AutonomyTier, BacklinkFunnel, SiteAuthState
+from oas.domain.errors import ConflictError
 from oas.infra.llm_gateway import LlmGateway
 from oas.observability import get_logger
+from oas.services.closed_loop_service import ClosedLoopService
 from oas.services.funnel_checker_service import FunnelCheckerService
 from oas.services.meeting_service import MeetingService
 from oas.services.memory_rag_service import MemoryRagService
@@ -21,7 +24,12 @@ from oas.services.shared_context_service import SharedContextService
 
 logger = get_logger(__name__)
 
-_DELEGATABLE_SLUGS = {"scout", "quill", "navigator", "sentinel", "sage", "pulse"}
+_DELEGATABLE_SLUGS = {"scout", "quill", "navigator", "sentinel", "sage", "nova", "forge", "pulse"}
+_ALL_11_FUNNELS: tuple[str, ...] = tuple(
+    f.value for f in BacklinkFunnel if f != BacklinkFunnel.BROKEN_LINK
+)
+_FORGE_FUNNELS = frozenset({"github_awesome", "syndication_reclaim", "dataset_magnet", "embed_widget"})
+_BROWSER_FUNNELS = frozenset({"brand_profile", "directory_launchpad", "contact_form", "digital_pr", "dev_marketplace"})
 
 
 class OrchestratorService:
@@ -36,6 +44,7 @@ class OrchestratorService:
         meeting_service: MeetingService,
         funnel_checker: FunnelCheckerService,
         memory_rag: MemoryRagService | None = None,
+        closed_loop: ClosedLoopService | None = None,
         container_ref: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
@@ -44,8 +53,10 @@ class OrchestratorService:
         self._meetings = meeting_service
         self._funnel_checker = funnel_checker
         self._memory_rag = memory_rag
+        self._closed_loop = closed_loop
         self._container = container_ref
         self._last_state_hash: str | None = None
+        self._funnel_cursor: int = 0
 
     async def get_authority_digest(self) -> dict[str, Any]:
         """Collect compact operational & authority KPIs without raw logs."""
@@ -134,12 +145,15 @@ class OrchestratorService:
             delegated: list[dict[str, Any]] = []
             now = utcnow()
             moderation_cutoff = now - timedelta(hours=72)
+            loop_eval_summary: dict[str, Any] | None = None
+            if self._closed_loop is not None:
+                loop_eval_summary = await self._closed_loop.evaluate_due_cycles(now=now, limit=25)
 
             async with self._uow_factory() as uow:
                 queued_tasks = await uow.agents.list_tasks(status="queued", limit=200)
                 running_tasks = await uow.agents.list_tasks(status="running", limit=100)
                 active_tasks = [*queued_tasks, *running_tasks]
-                actions, _ = await uow.backlinks.list_filtered(limit=200)
+                actions, _ = await uow.backlinks.list_filtered(limit=300)
                 blocked_domains_list, _ = await uow.target_domains.list_filtered(
                     auth_state=SiteAuthState.BLOCKED.value,
                     include_blocked=True,
@@ -147,6 +161,43 @@ class OrchestratorService:
                 )
                 blocked_domains = {str(d.get("domain") or "").lower() for d in blocked_domains_list}
                 atlas_prof = await uow.agents.get_profile("atlas")
+                recent_sage_tasks = await uow.agents.list_tasks(agent_slug="sage", limit=1)
+                recent_nova_tasks = await uow.agents.list_tasks(agent_slug="nova", limit=1)
+
+            # Compute funnel ROI & 7-day pause list for zero-win high-attempt funnels
+            funnel_stats: dict[str, dict[str, Any]] = {}
+            paused_cutoff = now - timedelta(days=7)
+            for act in actions:
+                fn = str(act.get("funnel") or "")
+                st = funnel_stats.setdefault(fn, {"attempts": 0, "wins": 0, "cost_usd": 0.0, "last_at": None})
+                if act.get("status") in {"submitted", "verified_live", "failed", "rejected"}:
+                    st["attempts"] += 1
+                    st["cost_usd"] += float(act.get("cost_usd") or 0.0)
+                    c_at = act.get("created_at")
+                    if c_at is not None and (st["last_at"] is None or c_at > st["last_at"]):
+                        st["last_at"] = c_at
+                if act.get("funnel_check_status") == "verified_live" or act.get("status") == "verified_live":
+                    st["wins"] += 1
+
+            paused_funnels = {
+                fn
+                for fn, st in funnel_stats.items()
+                if st["attempts"] >= 10
+                and st["wins"] == 0
+                and st["last_at"] is not None
+                and st["last_at"] >= paused_cutoff
+            }
+            eligible_funnels = [f for f in _ALL_11_FUNNELS if f not in paused_funnels] or list(_ALL_11_FUNNELS)
+            # Prioritize winning funnels first while still rotating across all 11
+            eligible_funnels.sort(
+                key=lambda fn: (
+                    (funnel_stats.get(fn, {}).get("wins", 0) + 1)
+                    / (funnel_stats.get(fn, {}).get("attempts", 0) + 2)
+                ),
+                reverse=True,
+            )
+            chosen_funnel = eligible_funnels[self._funnel_cursor % len(eligible_funnels)]
+            self._funnel_cursor += 1
 
             # 1) Sentinel preflight for discovered actions (cap 5, skip blocked domains)
             sentinel_count = 0
@@ -197,7 +248,7 @@ class OrchestratorService:
                     active_tasks.append(t)
                     sentinel_count += 1
 
-            # 3) Navigator execution for approved actions (cap 3, exclude blocked/dead_404)
+            # 3) Navigator execution for approved browser actions (cap 3, exclude blocked/dead_404)
             nav_count = 0
             for act in actions:
                 if nav_count >= 3:
@@ -205,6 +256,8 @@ class OrchestratorService:
                 aid = int(act["id"])
                 dom = str(act.get("target_domain") or "").lower()
                 if dom in blocked_domains:
+                    continue
+                if act.get("funnel") not in _BROWSER_FUNNELS:
                     continue
                 if act.get("status") == "approved" and act.get("funnel_check_status") not in {"dead_404", "blocked"}:
                     if not self._has_active_task(active_tasks, "navigator", entity_key="action_id", entity_val=aid):
@@ -218,6 +271,40 @@ class OrchestratorService:
                         delegated.append(t)
                         active_tasks.append(t)
                         nav_count += 1
+
+            # 3b) Forge execution for approved API/code/dataset/widget actions & open bugs
+            forge_count = 0
+            for act in actions:
+                if forge_count >= 2:
+                    break
+                aid = int(act["id"])
+                dom = str(act.get("target_domain") or "").lower()
+                fn = str(act.get("funnel") or "")
+                if dom in blocked_domains or fn not in _FORGE_FUNNELS or fn in paused_funnels:
+                    continue
+                if act.get("status") == "approved" and not self._has_active_task(
+                    active_tasks, "forge", entity_key="action_id", entity_val=aid
+                ):
+                    t = await self.delegate_task(
+                        agent_slug="forge",
+                        title=f"Forge {fn} #{aid} ({dom})",
+                        objective=f"Execute {fn} on {act.get('target_url')}",
+                        input_data={"action_id": aid, "funnel": fn},
+                        priority=74,
+                    )
+                    delegated.append(t)
+                    active_tasks.append(t)
+                    forge_count += 1
+            if digest["open_bugs"] > 0 and forge_count == 0 and not self._has_active_task(active_tasks, "forge"):
+                t = await self.delegate_task(
+                    agent_slug="forge",
+                    title="Triage open SEO bugs & autofix PRs",
+                    objective="Check open seo_audit bugs and prepare validated autofix PR proposals.",
+                    input_data={"mode": "bug_autofix"},
+                    priority=62,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
 
             # 4) Quill batch drafting for discovered prospects (cap 5 via batch)
             if digest["pending_prospects"] > 0 and not self._has_active_task(active_tasks, "quill"):
@@ -243,16 +330,50 @@ class OrchestratorService:
                 delegated.append(t)
                 active_tasks.append(t)
 
-            # 6) Scout discovery when pipeline is thin
+            # 6) Scout discovery rotating across all 11 funnels & 4 discovery modes
             if (
-                digest["pending_prospects"] == 0 or digest["runnable_backlink_actions"] < 3
+                digest["pending_prospects"] == 0 or digest["runnable_backlink_actions"] < 5
             ) and not self._has_active_task(active_tasks, "scout"):
                 t = await self.delegate_task(
                     agent_slug="scout",
-                    title="Discover new prospects & backlink funnels",
+                    title=f"Discover prospects & {chosen_funnel} targets",
                     objective="Run queued discovery queries, email verification, and multi-funnel discovery.",
-                    input_data={"max_queries": 3, "funnel": "directory_launchpad", "limit": 5},
+                    input_data={"max_queries": 3, "funnel": chosen_funnel, "limit": 5},
                     priority=60,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
+
+            # 6b) Sage live SEO audit + keyword research + indexing + DB CTR fixes when stale (>12h) or open bugs exist
+            sage_stale = True
+            if recent_sage_tasks:
+                last_sage_at = recent_sage_tasks[0].get("created_at")
+                if last_sage_at is not None and last_sage_at >= (now - timedelta(hours=12)):
+                    sage_stale = False
+            if (sage_stale or digest["open_bugs"] > 0) and not self._has_active_task(active_tasks, "sage"):
+                t = await self.delegate_task(
+                    agent_slug="sage",
+                    title="Run live SEO audit, keyword & indexing cycle",
+                    objective="Audit priority pages, research keywords, apply safe DB SEO/indexability fixes, and submit unindexed URLs.",
+                    input_data={"limit": 5, "check_internal_links": True, "fetch_cwv": None},
+                    priority=65,
+                )
+                delegated.append(t)
+                active_tasks.append(t)
+
+            # 6c) Nova 5-Pillar GEO & Schema Fixer when stale (>12h)
+            nova_stale = True
+            if recent_nova_tasks:
+                last_nova_at = recent_nova_tasks[0].get("created_at")
+                if last_nova_at is not None and last_nova_at >= (now - timedelta(hours=12)):
+                    nova_stale = False
+            if nova_stale and not self._has_active_task(active_tasks, "nova"):
+                t = await self.delegate_task(
+                    agent_slug="nova",
+                    title="Run 5-Pillar GEO & Schema fixer cycle",
+                    objective="Identify low-GEO (<75) or schema-failing pages and enrich JSON-LD, FAQs, and internal links.",
+                    input_data={"limit": 3},
+                    priority=63,
                 )
                 delegated.append(t)
                 active_tasks.append(t)
@@ -312,6 +433,8 @@ class OrchestratorService:
                 "state_hash": state_hash,
                 "digest": digest,
                 "delegated": delegated,
+                "paused_funnels": sorted(paused_funnels),
+                "closed_loop_eval": loop_eval_summary,
             }
         finally:
             await self._shared_context.set_agent_status("atlas", status="idle", current_activity=None)
@@ -371,16 +494,62 @@ class OrchestratorService:
         try:
             input_data = json.loads(task.get("input_json") or "{}")
             output: dict[str, Any] = {"summary": "completed"}
+            iteration = max(1, min(2, int(input_data.get("iteration") or 1)))
+            parent_cycle_id = (
+                int(input_data["parent_cycle_id"])
+                if input_data.get("parent_cycle_id") is not None
+                else None
+            )
+
+            async def _start_tracked_cycle(
+                *,
+                channel: str,
+                entity_type: str,
+                entity_id: str,
+                aimed_result: dict[str, Any],
+                page_url: str | None = None,
+            ) -> dict[str, Any] | None:
+                if self._closed_loop is None:
+                    return None
+                try:
+                    return await self._closed_loop.start_cycle(
+                        task_id=task_id,
+                        agent_slug=slug,
+                        channel=channel,
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        assigned_task={"title": task["title"], "objective": task["objective"], **input_data},
+                        aimed_result=aimed_result,
+                        page_url=page_url,
+                        iteration=iteration,
+                        parent_cycle_id=parent_cycle_id,
+                    )
+                except ConflictError as exc:
+                    logger.info("closed_loop_cycle_locked", slug=slug, entity_id=entity_id, reason=str(exc))
+                    return {"locked": True, "reason": str(exc)}
 
             if slug == "sentinel":
                 if input_data.get("action_id"):
                     phase = str(input_data.get("phase") or "post")
                     aid = int(input_data["action_id"])
+                    cycle = await _start_tracked_cycle(
+                        channel="offpage_seo",
+                        entity_type="backlink_action",
+                        entity_id=str(aid),
+                        aimed_result={"live_backlink": True},
+                    )
                     output = (
                         await self._funnel_checker.check_funnel_preflight(aid)
                         if phase == "preflight"
                         else await self._funnel_checker.verify_live_backlink_dom(aid)
                     )
+                    if self._closed_loop is not None and cycle and cycle.get("id"):
+                        fstatus = str(output.get("funnel_check_status") or "")
+                        await self._closed_loop.record_gained_result(
+                            int(cycle["id"]),
+                            gained_result={"funnel_check_status": fstatus, "evidence": output.get("evidence")},
+                            immediate_failure=fstatus in {"dead_404", "blocked", "link_missing"},
+                        )
                 else:
                     output = await self._funnel_checker.run_sweep(limit=int(input_data.get("limit") or 20))
 
@@ -389,10 +558,23 @@ class OrchestratorService:
                     output = {"skipped": True, "reason": "no_action_id"}
                 else:
                     aid = int(input_data["action_id"])
+                    cycle = await _start_tracked_cycle(
+                        channel="offpage_seo",
+                        entity_type="backlink_action",
+                        entity_id=str(aid),
+                        aimed_result={"live_backlink_or_moderation": True},
+                    )
                     pre = await self._funnel_checker.check_funnel_preflight(aid)
                     pre_status = str(pre.get("funnel_check_status") or "")
                     if pre_status in {"dead_404", "blocked"}:
                         output = {"skipped": True, "reason": f"preflight_{pre_status}", "preflight": pre}
+                        if self._closed_loop is not None and cycle and cycle.get("id"):
+                            await self._closed_loop.record_gained_result(
+                                int(cycle["id"]),
+                                gained_result=output,
+                                drawback={"reason_code": f"preflight_{pre_status}", "blocking_factor": pre_status},
+                                immediate_failure=True,
+                            )
                     else:
                         exec_res = await self._container.backlinks.execute_action(
                             aid,
@@ -404,9 +586,94 @@ class OrchestratorService:
                         if isinstance(exec_res, dict) and exec_res.get("status") == "submitted":
                             post_res = await self._funnel_checker.verify_live_backlink_dom(aid)
                         output = {"execution": exec_res, "post_verify": post_res}
+                        if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
+                            st = str(exec_res.get("status") or "")
+                            await self._closed_loop.record_gained_result(
+                                int(cycle["id"]),
+                                gained_result={
+                                    "status": st,
+                                    "result_url": exec_res.get("result_url"),
+                                    "cost_usd": exec_res.get("cost_usd", 0.0),
+                                    "post_verify": post_res,
+                                },
+                                needs_human_browser=(st == "needs_human_action"),
+                                immediate_failure=(st == "failed"),
+                                delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                            )
+
+            elif slug == "forge" and self._container is not None:
+                executor = AgentToolExecutor(self._container)
+                if input_data.get("action_id"):
+                    aid = int(input_data["action_id"])
+                    fn = str(input_data.get("funnel") or "github_awesome")
+                    # Enforce Forge daily/weekly caps + (funnel, target_url) safety
+                    async with self._uow_factory() as uow:
+                        all_acts, _ = await uow.backlinks.list_filtered(funnel=fn, limit=200)
+                    now_utc = utcnow()
+                    day_ago = now_utc - timedelta(hours=24)
+                    week_ago = now_utc - timedelta(days=7)
+                    sub_24h = sum(
+                        1 for a in all_acts
+                        if a.get("submitted_at") is not None and a["submitted_at"] >= day_ago
+                    )
+                    sub_7d = sum(
+                        1 for a in all_acts
+                        if a.get("submitted_at") is not None and a["submitted_at"] >= week_ago
+                    )
+                    cap_hit = (
+                        (fn == "github_awesome" and sub_24h >= 3)
+                        or (fn == "syndication_reclaim" and sub_24h >= 2)
+                        or (fn == "dataset_magnet" and sub_7d >= 1)
+                    )
+                    if cap_hit:
+                        output = {"skipped": True, "reason": f"forge_rate_cap_reached:{fn}"}
+                    else:
+                        cycle = await _start_tracked_cycle(
+                            channel="offpage_seo",
+                            entity_type="backlink_action",
+                            entity_id=str(aid),
+                            aimed_result={"funnel": fn, "live_backlink": True},
+                        )
+                        exec_res = await self._container.backlinks.execute_action(
+                            aid,
+                            actor_id="agent:forge",
+                            actor_scopes={"worker"},
+                            correlation_id=f"task-{task_id}",
+                        )
+                        output = {"funnel": fn, "execution": exec_res}
+                        if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
+                            st = str(exec_res.get("status") or "")
+                            await self._closed_loop.record_gained_result(
+                                int(cycle["id"]),
+                                gained_result={"status": st, "result_url": exec_res.get("result_url")},
+                                immediate_failure=(st == "failed"),
+                                delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                            )
+                else:
+                    async with self._uow_factory() as uow:
+                        audits, _ = await uow.seo_audits.list_filtered(has_critical=True, limit=3)
+                    proposals: list[dict[str, Any]] = []
+                    for au in audits:
+                        try:
+                            pr_prop = await executor.execute(
+                                "forge",
+                                "propose_seo_fix_pr",
+                                {"audit_id": int(au["id"]), "dry_run": True},
+                                task_id=task_id,
+                            )
+                            proposals.append({"audit_id": au["id"], "result": pr_prop})
+                        except Exception as exc:
+                            proposals.append({"audit_id": au["id"], "error": str(exc)[:140]})
+                    output = {"bug_autofix_proposals": proposals}
 
             elif slug == "scout" and self._container is not None:
                 executor = AgentToolExecutor(self._container)
+                cycle = await _start_tracked_cycle(
+                    channel="offpage_seo",
+                    entity_type="discovery_batch",
+                    entity_id=str(input_data.get("funnel") or "all"),
+                    aimed_result={"min_valid_email_rate": 0.5, "min_discovered": 1},
+                )
                 ctx_res = await executor.execute(
                     "scout",
                     "read_shared_context",
@@ -459,6 +726,11 @@ class OrchestratorService:
                     "email_verification": verif_res,
                     "funnel_discovery": funnel_res,
                 }
+                if self._closed_loop is not None and cycle and cycle.get("id"):
+                    await self._closed_loop.record_gained_result(
+                        int(cycle["id"]),
+                        gained_result=output,
+                    )
                 await executor.execute(
                     "scout",
                     "publish_context",
@@ -478,19 +750,32 @@ class OrchestratorService:
 
             elif slug == "quill" and self._container is not None:
                 if input_data.get("prospect_id"):
+                    pid = int(input_data["prospect_id"])
+                    cycle = await _start_tracked_cycle(
+                        channel="offpage_seo",
+                        entity_type="prospect",
+                        entity_id=str(pid),
+                        aimed_result={"lint_passed": True, "min_reply_rate": 0.10},
+                    )
                     output = await self._container.drafts.generate_for_prospect(
-                        int(input_data["prospect_id"]),
+                        pid,
                         actor_id="agent:quill",
                         actor_scope="agent:quill",
                         correlation_id=f"task-{task_id}",
                     )
+                    if self._closed_loop is not None and cycle and cycle.get("id"):
+                        await self._closed_loop.record_gained_result(
+                            int(cycle["id"]), gained_result={"draft": output}
+                        )
                 else:
                     lim = int(input_data.get("limit") or 5)
+                    cfg_runtime = await self._container.config.get_runtime_config()
                     async with self._uow_factory() as uow:
                         disc_rows, _ = await uow.prospects.list_filtered(status="discovered", limit=lim * 2)
                         qual_rows, _ = await uow.prospects.list_filtered(status="qualified", limit=lim * 2)
                     candidates = [p for p in [*disc_rows, *qual_rows] if p.get("contact_email")][:lim]
                     drafted_ids: list[int] = []
+                    auto_approved_ids: list[int] = []
                     for p in candidates:
                         try:
                             d = await self._container.drafts.create_draft(
@@ -499,10 +784,33 @@ class OrchestratorService:
                                 actor_scope="agent:quill",
                                 correlation_id=f"task-{task_id}",
                             )
-                            drafted_ids.append(int(d["id"]))
+                            did = int(d["id"])
+                            drafted_ids.append(did)
+                            if cfg_runtime.autonomy_tier == AutonomyTier.FULL_AUTOPILOT:
+                                try:
+                                    await self._container.drafts.approve_draft(
+                                        did,
+                                        actor_id="agent:quill",
+                                        actor_scopes={"worker"},
+                                        correlation_id=f"task-{task_id}",
+                                    )
+                                    auto_approved_ids.append(did)
+                                except Exception:
+                                    pass
                         except Exception as exc:
                             logger.debug("quill_batch_skip_prospect", prospect_id=p.get("id"), error=str(exc))
-                    output = {"drafted_count": len(drafted_ids), "draft_ids": drafted_ids}
+                    if auto_approved_ids:
+                        try:
+                            await self._container.outreach.enqueue_approved_sends(
+                                account_label="auto",
+                                limit=len(auto_approved_ids),
+                                actor_id="agent:quill",
+                                actor_scope="worker",
+                                correlation_id=f"task-{task_id}",
+                            )
+                        except Exception as exc:
+                            logger.debug("quill_auto_enqueue_skipped", error=str(exc))
+                    output = {"drafted_count": len(drafted_ids), "draft_ids": drafted_ids, "auto_approved_ids": auto_approved_ids}
 
             elif slug == "pulse" and self._container is not None:
                 async with self._uow_factory() as uow:
@@ -527,7 +835,8 @@ class OrchestratorService:
                 seo_res = await self._container.seo_audits.run_batch(
                     limit=int(input_data.get("limit") or 5),
                     force=False,
-                    check_internal_links=True,
+                    check_internal_links=bool(input_data.get("check_internal_links", True)),
+                    fetch_cwv=input_data.get("fetch_cwv"),
                     actor_id="agent:sage",
                     actor_scope="worker",
                     correlation_id=f"task-{task_id}",
@@ -554,6 +863,8 @@ class OrchestratorService:
                 ][:5]
                 if not seed_kws and input_data.get("seed_keywords"):
                     seed_kws = [str(s) for s in input_data["seed_keywords"] if s][:5]
+                if not seed_kws:
+                    seed_kws = ["online converter", "pdf tools", "image converter"]
 
                 kw_res = None
                 if seed_kws and hasattr(self._container, "keyword_research"):
@@ -584,11 +895,66 @@ class OrchestratorService:
                     except Exception as exc:
                         idx_res = {"skipped_or_error": str(exc)[:140]}
 
+                # Closed-loop live DB CTR patch on top striking/low-CTR opportunity when configured
+                db_patch_res: dict[str, Any] | None = None
+                cfg_runtime = await self._container.config.get_runtime_config()
+                if (
+                    cfg_runtime.autonomy_tier == AutonomyTier.FULL_AUTOPILOT
+                    and self._container.toolbox24_db.is_configured
+                    and opps
+                ):
+                    lead_opp = next((o for o in opps if o.get("is_low_ctr") or o.get("is_striking_distance")), None)
+                    if lead_opp and lead_opp.get("page_url"):
+                        lead_url = str(lead_opp["page_url"])
+                        lead_slug = urlparse(lead_url).path.strip("/") or "home"
+                        if lead_slug != "home":
+                            cycle = await _start_tracked_cycle(
+                                channel="onpage_seo",
+                                entity_type="tool_slug",
+                                entity_id=lead_slug,
+                                aimed_result={"ctr_lift_pct": 1.5, "target_pos_max": 8},
+                                page_url=lead_url,
+                            )
+                            if cycle and not cycle.get("locked") and cycle.get("id"):
+                                pretty = lead_slug.replace("-", " ").title()
+                                top_q = str(lead_opp.get("top_query") or pretty).strip()
+                                new_title = f"{pretty} ({top_q.title()}) - Free Online Tool | ToolBox24"[:65]
+                                new_desc = f"Convert with {pretty} instantly using verified ISO formulas, examples, and lookup tables on ToolBox24."[:158]
+                                try:
+                                    db_patch_res = await executor.execute(
+                                        "sage",
+                                        "tb24_db_patch_seo",
+                                        {
+                                            "slug": lead_slug,
+                                            "payload": {"meta_title": new_title, "meta_description": new_desc},
+                                            "cycle_id": int(cycle["id"]),
+                                        },
+                                        task_id=task_id,
+                                    )
+                                    dom_ok = await self._funnel_checker.verify_onpage_live_dom(
+                                        lead_url, expected_title=new_title
+                                    )
+                                    if self._closed_loop is not None:
+                                        rev_id = (db_patch_res.get("data") or {}).get("revision_id")
+                                        await self._closed_loop.record_gained_result(
+                                            int(cycle["id"]),
+                                            gained_result={
+                                                "applied_live": True,
+                                                "revision_id": rev_id,
+                                                "patched_meta_title": new_title,
+                                                "sentinel_onpage_dom": dom_ok,
+                                            },
+                                            immediate_failure=not bool(dom_ok.get("ok", True)),
+                                        )
+                                except Exception as exc:
+                                    db_patch_res = {"error": str(exc)[:180]}
+
                 output = {
                     "seo_audits": seo_res,
                     "analytics_sync": analytics_res,
                     "keyword_research": kw_res,
                     "indexing": idx_res,
+                    "db_patch": db_patch_res,
                 }
                 top_keywords = (kw_res or {}).get("keywords", [])[:10] if isinstance(kw_res, dict) else []
                 if top_keywords:
@@ -612,6 +978,90 @@ class OrchestratorService:
                     importance=7,
                     ttl_hours=48,
                 )
+
+            elif slug == "nova" and self._container is not None:
+                executor = AgentToolExecutor(self._container)
+                async with self._uow_factory() as uow:
+                    low_geo_audits, _ = await uow.seo_audits.list_filtered(max_overall=79, limit=int(input_data.get("limit") or 3))
+                fixed_pages: list[dict[str, Any]] = []
+                cfg_runtime = await self._container.config.get_runtime_config()
+                for au in low_geo_audits:
+                    p_url = str(au.get("page_url") or "")
+                    p_slug = urlparse(p_url).path.strip("/") or "home"
+                    if p_slug == "home" or "." in p_slug.rsplit("/", 1)[-1]:
+                        continue
+                    cycle = await _start_tracked_cycle(
+                        channel="onpage_seo",
+                        entity_type="tool_slug",
+                        entity_id=p_slug,
+                        aimed_result={"min_geo_score": 80, "valid_schema": True},
+                        page_url=p_url,
+                    )
+                    if cycle and cycle.get("locked"):
+                        continue
+                    if (
+                        cfg_runtime.autonomy_tier == AutonomyTier.FULL_AUTOPILOT
+                        and self._container.toolbox24_db.is_configured
+                    ):
+                        pretty = p_slug.replace("-", " ").title()
+                        schema_obj = {
+                            "@context": "https://schema.org",
+                            "@type": "WebApplication",
+                            "name": pretty,
+                            "url": f"https://www.toolbox24.org/{p_slug}",
+                            "applicationCategory": "UtilitiesApplication",
+                            "operatingSystem": "Any",
+                        }
+                        try:
+                            patch_res = await executor.execute(
+                                "nova",
+                                "tb24_db_patch_seo",
+                                {
+                                    "slug": p_slug,
+                                    "payload": {"schema_json": schema_obj},
+                                    "cycle_id": int(cycle["id"]) if cycle and cycle.get("id") else None,
+                                },
+                                task_id=task_id,
+                            )
+                            dom_ok = await self._funnel_checker.verify_onpage_live_dom(p_url)
+                            if self._closed_loop is not None and cycle and cycle.get("id"):
+                                rev_id = (patch_res.get("data") or {}).get("revision_id")
+                                await self._closed_loop.record_gained_result(
+                                    int(cycle["id"]),
+                                    gained_result={
+                                        "applied_live": True,
+                                        "revision_id": rev_id,
+                                        "sentinel_onpage_dom": dom_ok,
+                                    },
+                                    immediate_failure=not bool(dom_ok.get("ok", True)),
+                                )
+                            fixed_pages.append({"slug": p_slug, "patch": patch_res, "dom_ok": dom_ok.get("ok")})
+                        except Exception as exc:
+                            fixed_pages.append({"slug": p_slug, "error": str(exc)[:140]})
+                    else:
+                        try:
+                            pr_res = await executor.execute(
+                                "nova",
+                                "propose_seo_fix_pr",
+                                {"audit_id": int(au["id"]), "dry_run": True},
+                                task_id=task_id,
+                            )
+                            fixed_pages.append({"slug": p_slug, "pr_proposal": pr_res})
+                        except Exception as exc:
+                            fixed_pages.append({"slug": p_slug, "error": str(exc)[:140]})
+
+                output = {"geo_checked": len(low_geo_audits), "geo_fixed": fixed_pages}
+                if fixed_pages:
+                    await executor.execute(
+                        "nova",
+                        "publish_context",
+                        {
+                            "category": "link_target_boost",
+                            "summary": f"Nova upgraded GEO/schema on {len(fixed_pages)} page(s); prioritize backlinks.",
+                            "payload": {"pages": fixed_pages},
+                        },
+                        task_id=task_id,
+                    )
 
             async with self._uow_factory() as uow:
                 updated = await uow.agents.update_task_status(

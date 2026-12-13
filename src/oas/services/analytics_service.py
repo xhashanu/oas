@@ -8,6 +8,8 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from oas.config import Settings
 from oas.db.models import BugReport
 from oas.db.uow import UoWFactory
@@ -38,6 +40,29 @@ from oas.services.sync_guard import SyncGuard, SyncOutcome
 from oas.services.workspace_service import WorkspaceService
 
 logger = get_logger(__name__)
+
+
+def _extract_google_api_error(exc: Exception) -> tuple[int | None, str]:
+    """Extract a concise, actionable message from Google HTTPStatusError or other exceptions."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        detail = ""
+        try:
+            payload = exc.response.json()
+            err_obj = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(err_obj, dict):
+                detail = str(err_obj.get("message") or "").strip()
+        except Exception:
+            detail = ""
+        if not detail:
+            detail = str(exc)
+        if status == 403 and "analyticsdata.googleapis.com" in str(exc.request.url):
+            return status, (
+                f"GA4 Data API 403 Forbidden: {detail}. "
+                "Verify Google Analytics Data API is enabled in Google Cloud Console and the connected account has Viewer+ access to this property."
+            )
+        return status, f"HTTP {status}: {detail}"
+    return None, str(exc)
 
 
 class AnalyticsService:
@@ -686,36 +711,63 @@ class AnalyticsService:
                 site_summaries: list[dict[str, Any]] = []
                 remaining_inspect = inspect_limit
                 for site in gsc_targets:
-                    s_sum, s_anom = await self._sync_single_gsc_site(
-                        ops_account_id=ops_account_id,
-                        gsc_site_url=site,
-                        gsc_start=gsc_start,
-                        gsc_end=gsc_end,
-                        catalog_stats=catalog_stats,
-                        inspect_limit=max(0, remaining_inspect),
-                        inspect_urls=inspect_urls if len(gsc_targets) == 1 else None,
-                        bound_gsc_site=resolved["gsc_site_url"],
-                    )
-                    site_summaries.append(s_sum)
-                    anomalies_created.extend(s_anom)
-                    remaining_inspect = max(0, remaining_inspect - int(s_sum["inspected_urls"]))
+                    try:
+                        s_sum, s_anom = await self._sync_single_gsc_site(
+                            ops_account_id=ops_account_id,
+                            gsc_site_url=site,
+                            gsc_start=gsc_start,
+                            gsc_end=gsc_end,
+                            catalog_stats=catalog_stats,
+                            inspect_limit=max(0, remaining_inspect),
+                            inspect_urls=inspect_urls if len(gsc_targets) == 1 else None,
+                            bound_gsc_site=resolved["gsc_site_url"],
+                        )
+                        site_summaries.append(s_sum)
+                        anomalies_created.extend(s_anom)
+                        remaining_inspect = max(0, remaining_inspect - int(s_sum["inspected_urls"]))
+                    except Exception as exc:
+                        status_code, err_msg = _extract_google_api_error(exc)
+                        logger.warning(
+                            "gsc_site_sync_failed",
+                            site_url=site,
+                            status_code=status_code,
+                            error=err_msg,
+                        )
+                        async with self._uow_factory() as uow:
+                            await uow.sync_bindings.mark_sync_result(
+                                WorkspaceBindingType.GSC_SITE.value,
+                                error=err_msg[:500],
+                            )
+                        site_summaries.append(
+                            {
+                                "skipped": True,
+                                "site_url": site,
+                                "daily_rows": 0,
+                                "page_rows": 0,
+                                "inspected_urls": 0,
+                                "status_code": status_code,
+                                "error": err_msg,
+                                "reason": err_msg,
+                            }
+                        )
 
                 if len(site_summaries) == 1 and not sync_all_in_account:
                     gsc_summary = site_summaries[0]
                 else:
                     gsc_summary = {
-                        "skipped": False,
+                        "skipped": all(bool(s.get("skipped")) for s in site_summaries),
                         "start_date": gsc_start.isoformat(),
                         "end_date": gsc_end.isoformat(),
                         "sites_count": len(site_summaries),
                         "sites": site_summaries,
-                        "daily_rows": sum(int(s["daily_rows"]) for s in site_summaries),
-                        "page_rows": sum(int(s["page_rows"]) for s in site_summaries),
-                        "inspected_urls": sum(int(s["inspected_urls"]) for s in site_summaries),
+                        "daily_rows": sum(int(s.get("daily_rows") or 0) for s in site_summaries),
+                        "page_rows": sum(int(s.get("page_rows") or 0) for s in site_summaries),
+                        "inspected_urls": sum(int(s.get("inspected_urls") or 0) for s in site_summaries),
                         "inspect_stopped_reason": next(
                             (s["inspect_stopped_reason"] for s in site_summaries if s.get("inspect_stopped_reason")),
                             None,
                         ),
+                        "errors": [s["error"] for s in site_summaries if s.get("error")],
                     }
 
             if ga4_targets:
@@ -726,27 +778,53 @@ class AnalyticsService:
                     else self._settings.site_base_url
                 )
                 for prop_id in ga4_targets:
-                    p_sum = await self._sync_single_ga4_property(
-                        ops_account_id=ops_account_id,
-                        ga4_property_id=prop_id,
-                        ga4_start=ga4_start,
-                        ga4_end=ga4_end,
-                        site_base_url=single_base,
-                        bound_ga4_prop=resolved["ga4_property_id"],
-                    )
-                    prop_summaries.append(p_sum)
+                    try:
+                        p_sum = await self._sync_single_ga4_property(
+                            ops_account_id=ops_account_id,
+                            ga4_property_id=prop_id,
+                            ga4_start=ga4_start,
+                            ga4_end=ga4_end,
+                            site_base_url=single_base,
+                            bound_ga4_prop=resolved["ga4_property_id"],
+                        )
+                        prop_summaries.append(p_sum)
+                    except Exception as exc:
+                        status_code, err_msg = _extract_google_api_error(exc)
+                        logger.warning(
+                            "ga4_property_sync_failed",
+                            property_id=prop_id,
+                            status_code=status_code,
+                            error=err_msg,
+                        )
+                        async with self._uow_factory() as uow:
+                            await uow.sync_bindings.mark_sync_result(
+                                WorkspaceBindingType.GA4_PROPERTY.value,
+                                error=err_msg[:500],
+                            )
+                        prop_summaries.append(
+                            {
+                                "skipped": True,
+                                "property_id": prop_id,
+                                "daily_rows": 0,
+                                "page_rows": 0,
+                                "status_code": status_code,
+                                "error": err_msg,
+                                "reason": err_msg,
+                            }
+                        )
 
                 if len(prop_summaries) == 1 and not sync_all_in_account:
                     ga4_summary = prop_summaries[0]
                 else:
                     ga4_summary = {
-                        "skipped": False,
+                        "skipped": all(bool(p.get("skipped")) for p in prop_summaries),
                         "start_date": ga4_start.isoformat(),
                         "end_date": ga4_end.isoformat(),
                         "properties_count": len(prop_summaries),
                         "properties": prop_summaries,
-                        "daily_rows": sum(int(p["daily_rows"]) for p in prop_summaries),
-                        "page_rows": sum(int(p["page_rows"]) for p in prop_summaries),
+                        "daily_rows": sum(int(p.get("daily_rows") or 0) for p in prop_summaries),
+                        "page_rows": sum(int(p.get("page_rows") or 0) for p in prop_summaries),
+                        "errors": [p["error"] for p in prop_summaries if p.get("error")],
                     }
 
             # Evaluate lag-safe WoW click drops per synced GSC site (plus legacy 'default' scope)

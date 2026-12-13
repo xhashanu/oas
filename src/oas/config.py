@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from oas.domain.enums import AutonomyTier
 from oas.domain.models import RuntimeConfig as RuntimeConfig
 
 _THREAD_SPOOF_RE = re.compile(r"(?:^|\b)(?:re|fwd?)\s*:|\(\d+\)|\[\d+\s*unread\]", re.IGNORECASE)
@@ -94,6 +95,11 @@ class Settings(BaseSettings):
     site_domain: str = "toolbox24.org"
     site_base_url: str = "https://toolbox24.org"
     toolbox24_admin_api_key: SecretStr | None = None
+    toolbox24_db_api_url: str | None = None
+    toolbox24_db_api_token: SecretStr | None = None
+    toolbox24_db_api_hmac_secret: SecretStr | None = None
+    onpage_daily_edit_cap: int = Field(default=20, ge=1, le=200)
+    autonomy_mode: AutonomyTier | None = None
     owner_name: str = "Ashanul"
     owner_email: str = "owner@toolbox24.org"
     repo_path: Path | None = None
@@ -182,6 +188,13 @@ class Settings(BaseSettings):
     browser_use_llm_base_url: str | None = None
     browser_use_headless: bool = True
     browser_use_vision_enabled: bool = True
+    browser_use_mode: Literal["auto", "default", "ultrafast"] = "auto"
+    browser_use_judge_enabled: bool = False
+    browser_use_primary_max_steps: int = Field(default=8, ge=3, le=20)
+    browser_use_escalation_enabled: bool = True
+    browser_use_escalation_provider: str | None = None
+    browser_use_escalation_model: str | None = None
+    browser_use_escalation_max_steps: int = Field(default=6, ge=2, le=12)
     browser_use_otp_enabled: bool = True
     browser_use_otp_account_label: str | None = None
     browser_use_allow_password_signup: bool = True
@@ -257,8 +270,14 @@ class Settings(BaseSettings):
         "pagespeed_api_key",
         "browser_use_llm_api_key",
         "browser_use_llm_base_url",
+        "browser_use_escalation_provider",
+        "browser_use_escalation_model",
         "browser_use_otp_account_label",
         "browser_relay_token",
+        "toolbox24_db_api_url",
+        "toolbox24_db_api_token",
+        "toolbox24_db_api_hmac_secret",
+        "autonomy_mode",
         mode="before",
     )
     @classmethod
@@ -277,6 +296,13 @@ class Settings(BaseSettings):
     @field_validator("browser_use_llm_provider", mode="before")
     @classmethod
     def _normalize_browser_use_provider(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower() or "auto"
+        return v
+
+    @field_validator("browser_use_mode", mode="before")
+    @classmethod
+    def _normalize_browser_use_mode(cls, v: Any) -> Any:
         if isinstance(v, str):
             return v.strip().lower() or "auto"
         return v

@@ -28,12 +28,14 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _ROLE_ALLOWED_MEMORY_TYPES: dict[str, list[str]] = {
-    "atlas": ["meeting_decision", "playbook", "seo_lesson", "winning_copy", "domain_gotcha", "episodic"],
+    "atlas": ["meeting_decision", "playbook", "seo_lesson", "geo_pattern", "winning_copy", "domain_gotcha", "episodic"],
     "scout": ["domain_gotcha", "playbook", "episodic"],
     "quill": ["winning_copy", "reply_objection", "domain_gotcha", "playbook"],
     "navigator": ["domain_gotcha", "playbook"],
-    "sentinel": ["domain_gotcha", "playbook", "episodic"],
-    "sage": ["seo_lesson", "meeting_decision", "playbook"],
+    "sentinel": ["domain_gotcha", "playbook", "seo_lesson", "episodic"],
+    "sage": ["seo_lesson", "geo_pattern", "meeting_decision", "playbook"],
+    "nova": ["geo_pattern", "seo_lesson", "meeting_decision", "playbook"],
+    "forge": ["domain_gotcha", "playbook", "seo_lesson", "episodic"],
     "pulse": ["reply_objection", "winning_copy", "playbook"],
 }
 

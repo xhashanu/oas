@@ -69,11 +69,15 @@ async def get_office_room_state(
         context_entries = await uow.agents.list_context_entries(limit=25)
         usage_global = await uow.agents.get_daily_usage_summary()
         usage_by_agent = await uow.agents.get_daily_usage_by_agent()
+        cycles = await uow.agents.list_cycles(limit=40)
+        cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
     return {
         "agents": profiles,
         "tasks": tasks,
         "meetings": meetings,
         "shared_context": context_entries,
+        "cycles": cycles,
+        "cycle_scorecard": cycle_scorecard,
         "usage": {
             "global": usage_global,
             "by_agent": usage_by_agent,
@@ -82,6 +86,49 @@ async def get_office_room_state(
             "llm_configured": c.llm_gateway.configured,
         },
     }
+
+
+@router.get("/cycles")
+async def list_agent_cycles(
+    request: Request,
+    agent_slug: str | None = None,
+    channel: str | None = None,
+    verdict: str | None = None,
+    limit: int = 50,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    c = get_container(request)
+    async with c.uow_factory() as uow:
+        items = await uow.agents.list_cycles(
+            agent_slug=agent_slug,
+            channel=channel,
+            verdict=verdict,
+            limit=max(1, min(limit, 200)),
+        )
+        scorecard = await uow.agents.get_cycle_scorecard_summary()
+    return {"items": items, "scorecard": scorecard}
+
+
+@router.post("/cycles/evaluate")
+async def evaluate_due_agent_cycles(
+    request: Request,
+    limit: int = 30,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    _ensure_not_mcp_agent(principal)
+    c = get_container(request)
+    return await c.closed_loop.evaluate_due_cycles(limit=max(1, min(limit, 100)))
+
+
+@router.post("/cycles/{cycle_id}/rollback")
+async def force_rollback_agent_cycle(
+    cycle_id: int,
+    request: Request,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    _ensure_not_mcp_agent(principal)
+    c = get_container(request)
+    return await c.closed_loop.force_rollback_cycle(cycle_id, actor_id=principal.sub)
 
 
 @router.get("/usage")

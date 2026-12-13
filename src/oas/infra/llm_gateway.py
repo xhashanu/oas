@@ -18,6 +18,8 @@ logger = get_logger(__name__)
 
 # Approximate blended $/1M token rates for budget circuit-breaking
 _MODEL_RATES_PER_M: dict[str, tuple[float, float]] = {
+    "bu-ultrafast": (0.24, 1.20),
+    "bu-fast": (0.12, 0.60),
     "gemini-2.5-flash-lite": (0.075, 0.30),
     "gemini-2.5-flash": (0.15, 0.60),
     "gpt-4o-mini": (0.15, 0.60),
@@ -33,6 +35,8 @@ _ROLE_MAX_OUTPUT_TOKENS: dict[str, int] = {
     "meeting": 180,
     "scout": 300,
     "sage": 450,
+    "nova": 500,
+    "forge": 450,
     "sentinel": 200,
 }
 

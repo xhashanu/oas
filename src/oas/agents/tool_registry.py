@@ -38,7 +38,7 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "delegate_agent_task",
             "Delegate a task to a specific employee subagent.",
             {
-                "agent_slug": {"type": "string", "enum": ["scout", "quill", "navigator", "sentinel", "sage", "pulse"]},
+                "agent_slug": {"type": "string", "enum": ["scout", "quill", "navigator", "sentinel", "sage", "nova", "forge", "pulse"]},
                 "title": {"type": "string"},
                 "objective": {"type": "string"},
                 "priority": {"type": "integer"},
@@ -83,6 +83,17 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             },
             ["items"],
         ),
+        _tool(
+            "evaluate_closed_loops",
+            "Evaluate due closed-loop agent cycles and trigger auto-rollbacks or iterations.",
+            {"limit": {"type": "integer"}},
+        ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables (secrets denied).",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
     ),
     "scout": (
         _tool(
@@ -123,6 +134,18 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "Share discovered page/domain context with Quill and Sentinel.",
             {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}, "payload": {"type": "object"}},
             ["summary"],
+        ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
+        _tool(
+            "oas_db_mutate",
+            "Scoped mutation restricted to query_queue, growth_goals, bug_reports, or agent_memory_chunks.",
+            {"table": {"type": "string"}, "operation": {"type": "string"}, "payload": {"type": "object"}},
+            ["table", "operation", "payload"],
         ),
     ),
     "quill": (
@@ -165,6 +188,12 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}},
             ["summary"],
         ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
     ),
     "navigator": (
         _tool(
@@ -196,6 +225,12 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             {"reason": {"type": "string"}},
             ["reason"],
         ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
     ),
     "sentinel": (
         _tool(
@@ -209,6 +244,23 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "Fetch result_url/profile_url and verify target link, rel, anchor, and noindex in DOM.",
             {"action_id": {"type": "integer"}},
             ["action_id"],
+        ),
+        _tool(
+            "verify_onpage_live_dom",
+            "Verify live ToolBox24 HTML HTTP 200, title, h1, robots, and JSON-LD after DB writes.",
+            {"page_url": {"type": "string"}, "expected_title": {"type": "string"}, "expected_h1": {"type": "string"}, "expect_indexable": {"type": "boolean"}},
+            ["page_url"],
+        ),
+        _tool(
+            "tb24_db_sitemap_parity",
+            "Read live MariaDB indexable counts vs sitemap parity via scoped DB Bridge.",
+            {},
+        ),
+        _tool(
+            "trigger_tool_rollback",
+            "Trigger automatic rollback of a broken ToolBox24 SEO edit via revision snapshot.",
+            {"slug": {"type": "string"}, "revision_id": {"type": "integer"}, "reason": {"type": "string"}},
+            ["slug"],
         ),
         _tool(
             "update_funnel_check_status",
@@ -253,10 +305,16 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             ["url"],
         ),
         _tool(
-            "propose_seo_fix_pr",
-            "Generate a dry-run SEO fix patch proposal for owner review.",
-            {"url": {"type": "string"}, "issue_summary": {"type": "string"}},
-            ["url", "issue_summary"],
+            "tb24_db_patch_seo",
+            "Patch live ToolBox24 tool title/meta/H1/content/FAQs via HMAC DB Bridge (auto-snapshot + cache purge).",
+            {"slug": {"type": "string"}, "payload": {"type": "object"}, "cycle_id": {"type": "integer"}, "expected_revision_id": {"type": "integer"}},
+            ["slug", "payload"],
+        ),
+        _tool(
+            "tb24_db_rotate_indexability",
+            "Promote a converter tool into the Top-500 indexable set paired with a swap_out_slug.",
+            {"slug": {"type": "string"}, "is_indexable": {"type": "boolean"}, "swap_out_slug": {"type": "string"}},
+            ["slug", "is_indexable"],
         ),
         _tool(
             "publish_context",
@@ -281,6 +339,117 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "Inspect a ToolBox24 SEO Hub page (metadata, editorial content, FAQs).",
             {"hub_key": {"type": "string"}, "language": {"type": "string"}},
             ["hub_key"],
+        ),
+    ),
+    "nova": (
+        _tool(
+            "run_seo_audit",
+            "Run 5-Pillar GEO + Schema + Wave-1 SSR audit for a URL.",
+            {"url": {"type": "string"}},
+            ["url"],
+        ),
+        _tool(
+            "tb24_db_get_tool",
+            "Read live ToolBox24 tool SEO, FAQs, schema_json, and internal_links_json via DB Bridge.",
+            {"slug": {"type": "string"}, "language": {"type": "string"}},
+            ["slug"],
+        ),
+        _tool(
+            "tb24_db_patch_seo",
+            "Patch live ToolBox24 GEO content, FAQs, schema_json, and internal_links_json with auto-snapshot.",
+            {"slug": {"type": "string"}, "payload": {"type": "object"}, "cycle_id": {"type": "integer"}, "expected_revision_id": {"type": "integer"}},
+            ["slug", "payload"],
+        ),
+        _tool(
+            "tb24_db_purge_cache",
+            "Purge Redis FPC + Cloudflare edge cache for specific ToolBox24 URLs/slugs.",
+            {"slugs": {"type": "array", "items": {"type": "string"}}, "urls": {"type": "array", "items": {"type": "string"}}},
+        ),
+        _tool(
+            "tb24_inspect_discipline",
+            "Inspect a ToolBox24 Scientific Discipline (axioms, benchmarks, FAQs).",
+            {"slug": {"type": "string"}, "language": {"type": "string"}},
+            ["slug"],
+        ),
+        _tool(
+            "tb24_inspect_seo_hub",
+            "Inspect a ToolBox24 SEO Hub page.",
+            {"hub_key": {"type": "string"}, "language": {"type": "string"}},
+            ["hub_key"],
+        ),
+        _tool(
+            "propose_seo_fix_pr",
+            "Generate a root AI/robots.txt/llms.txt SEO fix PR proposal.",
+            {"audit_id": {"type": "integer"}, "dry_run": {"type": "boolean"}},
+            ["audit_id"],
+        ),
+        _tool(
+            "publish_context",
+            "Publish GEO fixes and link_target_boost signals to Shared Context.",
+            {"summary": {"type": "string"}, "category": {"type": "string"}, "payload": {"type": "object"}},
+            ["summary"],
+        ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
+    ),
+    "forge": (
+        _tool(
+            "discover_backlink_funnel",
+            "Discover targets for github_awesome, syndication_reclaim, dataset_magnet, embed_widget, or dev_marketplace.",
+            {"funnel": {"type": "string"}, "seed_topic": {"type": "string"}, "limit": {"type": "integer"}},
+            ["funnel"],
+        ),
+        _tool(
+            "execute_github_awesome_pr",
+            "Execute a guarded GitHub awesome-list PR (max 3/day, CONTRIBUTING checked).",
+            {"action_id": {"type": "integer"}},
+            ["action_id"],
+        ),
+        _tool(
+            "execute_canonical_syndication",
+            "Syndicate GSC-indexed (>=2d) article with rel=canonical back to www.toolbox24.org (max 2/day).",
+            {"action_id": {"type": "integer"}},
+            ["action_id"],
+        ),
+        _tool(
+            "prepare_dataset_artifact",
+            "Prepare reproducible converter/benchmark dataset package for Zenodo/HF/Kaggle (max 1/week).",
+            {"action_id": {"type": "integer"}},
+            ["action_id"],
+        ),
+        _tool(
+            "generate_embed_widget",
+            "Generate compliant rel='nofollow' embeddable widget/SVG badge payload.",
+            {"action_id": {"type": "integer"}},
+            ["action_id"],
+        ),
+        _tool(
+            "propose_seo_fix_pr",
+            "Generate an antigravity-autofix PR for a broken ToolBox24 route or SEO bug.",
+            {"audit_id": {"type": "integer"}, "dry_run": {"type": "boolean"}},
+            ["audit_id"],
+        ),
+        _tool(
+            "publish_context",
+            "Publish engineering funnel outcomes to Shared Context.",
+            {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}, "payload": {"type": "object"}},
+            ["summary"],
+        ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
+        ),
+        _tool(
+            "oas_db_mutate",
+            "Scoped mutation restricted to bug_reports, growth_goals, or agent_memory_chunks.",
+            {"table": {"type": "string"}, "operation": {"type": "string"}, "payload": {"type": "object"}},
+            ["table", "operation", "payload"],
         ),
     ),
     "pulse": (
@@ -312,6 +481,12 @@ AGENT_TOOL_REGISTRY: dict[str, tuple[ScopedToolDef, ...]] = {
             "Publish reply/win signal to Shared Context.",
             {"summary": {"type": "string"}, "entity_type": {"type": "string"}, "entity_id": {"type": "integer"}},
             ["summary"],
+        ),
+        _tool(
+            "oas_db_query",
+            "Read-only scoped query against allowed OAS business tables.",
+            {"table": {"type": "string"}, "filters": {"type": "object"}, "limit": {"type": "integer"}},
+            ["table"],
         ),
     ),
 }

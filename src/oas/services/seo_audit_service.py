@@ -317,7 +317,7 @@ class SeoAuditService:
         force: bool = False,
         check_internal_links: bool = False,
         check_spa: bool = False,
-        fetch_cwv: bool = False,
+        fetch_cwv: bool | None = None,
         actor_id: str,
         actor_scope: str,
         correlation_id: str,

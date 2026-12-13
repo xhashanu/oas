@@ -57,6 +57,8 @@ class AgentToolExecutor:
                 raise ValidationError("publish_context requires non-empty summary")
             default_cat = {
                 "sage": "keyword_opportunity",
+                "nova": "link_target_boost",
+                "forge": "discovery",
                 "scout": "discovery",
                 "quill": "draft_context",
                 "sentinel": "funnel_audit",
@@ -254,5 +256,136 @@ class AgentToolExecutor:
                 participant_slugs=[str(x) for x in (p.get("participants") or [])],
             )
             return dict(meeting_res)
+
+        if tool_name == "evaluate_closed_loops":
+            return await self._c.closed_loop.evaluate_due_cycles(
+                limit=int(p.get("limit") or 30)
+            )
+
+        # --- Scoped Local OAS DB Accessor ---
+        if tool_name == "oas_db_query":
+            return await self._c.oas_db_accessor.query(
+                table=str(p["table"]),
+                filters=p.get("filters") if isinstance(p.get("filters"), dict) else None,
+                limit=int(p.get("limit") or 25),
+            )
+
+        if tool_name == "oas_db_mutate":
+            return await self._c.oas_db_accessor.mutate(
+                table=str(p["table"]),
+                operation=str(p["operation"]),
+                payload=dict(p.get("payload") or {}),
+                agent_slug=slug,
+            )
+
+        # --- ToolBox24 Admin API & Scoped DB Bridge ---
+        if tool_name == "tb24_inspect_tool":
+            return await self._c.tool_orchestration.inspect_tool(
+                str(p["identifier"]),
+                language=str(p.get("language") or "english"),
+            )
+
+        if tool_name == "tb24_inspect_discipline":
+            return await self._c.tool_orchestration.inspect_discipline(
+                str(p["slug"]),
+                language=str(p.get("language") or "english"),
+            )
+
+        if tool_name == "tb24_inspect_seo_hub":
+            return await self._c.tool_orchestration.inspect_seo_hub(
+                str(p["hub_key"]),
+                language=str(p.get("language") or "english"),
+            )
+
+        if tool_name == "tb24_propose_tool_content":
+            return await self._c.tool_orchestration.propose_tool_update(
+                str(p["identifier"]),
+                dict(p.get("payload") or {}),
+                language=str(p.get("language") or "english"),
+                proposed_by=slug,
+            )
+
+        if tool_name == "tb24_apply_orchestration_batch":
+            return await self._c.tool_orchestration.apply_batch(
+                list(p.get("items") or []),
+                dry_run=bool(p.get("dry_run", True)),
+                ping_indexnow=bool(p.get("ping_indexnow", True)),
+                owner_approved=bool(p.get("owner_approved", False)),
+                actor=slug,
+            )
+
+        if tool_name == "tb24_db_get_tool":
+            return await self._c.toolbox24_db.get_tool(
+                str(p["slug"]),
+                language=str(p.get("language") or "english"),
+            )
+
+        if tool_name == "tb24_db_patch_seo":
+            return await self._c.toolbox24_db.patch_tool_seo(
+                str(p["slug"]),
+                dict(p.get("payload") or {}),
+                changed_by=actor_id,
+                cycle_id=int(p["cycle_id"]) if p.get("cycle_id") is not None else None,
+                expected_revision_id=(
+                    int(p["expected_revision_id"])
+                    if p.get("expected_revision_id") is not None
+                    else None
+                ),
+            )
+
+        if tool_name == "tb24_db_rotate_indexability":
+            return await self._c.toolbox24_db.rotate_indexability(
+                str(p["slug"]),
+                is_indexable=bool(p.get("is_indexable", True)),
+                swap_out_slug=str(p["swap_out_slug"]) if p.get("swap_out_slug") else None,
+            )
+
+        if tool_name == "tb24_db_sitemap_parity":
+            return await self._c.toolbox24_db.get_sitemap_parity()
+
+        if tool_name == "tb24_db_purge_cache":
+            return await self._c.toolbox24_db.purge_cache(
+                urls=[str(u) for u in (p.get("urls") or [])] if p.get("urls") else None,
+                slugs=[str(s) for s in (p.get("slugs") or [])] if p.get("slugs") else None,
+            )
+
+        if tool_name == "trigger_tool_rollback":
+            return await self._c.toolbox24_db.rollback_tool_seo(
+                str(p["slug"]),
+                revision_id=int(p["revision_id"]) if p.get("revision_id") is not None else None,
+                reason=str(p.get("reason") or "sentinel_dom_failure"),
+            )
+
+        if tool_name == "verify_onpage_live_dom":
+            return await self._c.funnel_checker.verify_onpage_live_dom(
+                str(p["page_url"]),
+                expected_title=str(p["expected_title"]) if p.get("expected_title") else None,
+                expected_h1=str(p["expected_h1"]) if p.get("expected_h1") else None,
+                expect_indexable=(
+                    bool(p["expect_indexable"]) if p.get("expect_indexable") is not None else None
+                ),
+            )
+
+        if tool_name == "propose_seo_fix_pr":
+            return await self._c.seo_audits.generate_fix_pr(
+                int(p["audit_id"]),
+                dry_run=bool(p.get("dry_run", True)),
+                actor_id=actor_id,
+                actor_scope="worker",
+                correlation_id=corr,
+            )
+
+        if tool_name in {
+            "execute_github_awesome_pr",
+            "execute_canonical_syndication",
+            "prepare_dataset_artifact",
+            "generate_embed_widget",
+        }:
+            return await self._c.backlinks.execute_action(
+                int(p["action_id"]),
+                actor_id=actor_id,
+                actor_scopes={"worker"},
+                correlation_id=corr,
+            )
 
         return {"status": "noop", "tool": tool_name, "args": json.loads(json.dumps(p, default=str))}

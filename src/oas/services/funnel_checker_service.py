@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -277,3 +278,86 @@ class FunnelCheckerService:
                 }
             )
         return {"checked": len(results), "results": results}
+
+    async def verify_onpage_live_dom(
+        self,
+        page_url: str,
+        *,
+        expected_title: str | None = None,
+        expected_h1: str | None = None,
+        expect_indexable: bool | None = None,
+    ) -> dict[str, Any]:
+        """0-token Wave-1 SSR DOM check after Sage/Nova DB writes (HTTP 200, robots, JSON-LD, no placeholders)."""
+        status_code: int | None = None
+        reasons: list[str] = []
+        title_found: str | None = None
+        h1_found: str | None = None
+        is_noindex = False
+        invalid_jsonld = 0
+        has_placeholder = False
+
+        try:
+            resp = await self._http.get(page_url, timeout=12.0, max_read_bytes=524_288)
+            status_code = int(resp.status_code)
+            html = resp.text or ""
+            x_robots = str(resp.headers.get("x-robots-tag") or "").lower()
+            if status_code >= 400:
+                reasons.append(f"http_{status_code}")
+            else:
+                soup = BeautifulSoup(html, "html.parser")
+                title_el = soup.find("title")
+                title_found = title_el.get_text(" ", strip=True) if title_el else None
+                h1_el = soup.find("h1")
+                h1_found = h1_el.get_text(" ", strip=True) if h1_el else None
+                meta_robots = soup.find("meta", attrs={"name": re.compile(r"^robots$", re.I)})
+                meta_content = str(meta_robots.get("content") or "").lower() if meta_robots else ""
+                is_noindex = ("noindex" in x_robots) or ("noindex" in meta_content)
+
+                if expect_indexable is True and is_noindex:
+                    reasons.append("accidental_noindex")
+                if expect_indexable is False and not is_noindex:
+                    reasons.append("expected_noindex_missing")
+                if expected_title and title_found and expected_title.lower() not in title_found.lower():
+                    reasons.append("title_cache_mismatch")
+                if expected_h1 and h1_found and expected_h1.lower() not in h1_found.lower():
+                    reasons.append("h1_cache_mismatch")
+
+                if re.search(r"\{\{[^}]+\}\}|\[INSERT[^\]]*\]", html):
+                    has_placeholder = True
+                    reasons.append("template_placeholder_leaked")
+
+                for script in soup.find_all("script", attrs={"type": re.compile(r"application/ld\+json", re.I)}):
+                    raw_j = (script.string or script.get_text() or "").strip()
+                    if not raw_j:
+                        continue
+                    try:
+                        json.loads(raw_j)
+                    except ValueError:
+                        invalid_jsonld += 1
+                if invalid_jsonld > 0:
+                    reasons.append("invalid_jsonld")
+        except Exception as exc:
+            reasons.append(f"fetch_error:{str(exc)[:100]}")
+
+        ok = len(reasons) == 0
+        if self._shared_context is not None:
+            await self._shared_context.publish(
+                author_agent_slug="sentinel",
+                category="funnel_audit",
+                summary_text=f"On-page DOM parity on {page_url}: {'OK' if ok else ','.join(reasons)}",
+                payload={"page_url": page_url, "http_status": status_code, "ok": ok, "reasons": reasons},
+                importance=8 if not ok else 5,
+                ttl_hours=48,
+            )
+        return {
+            "ok": ok,
+            "page_url": page_url,
+            "http_status": status_code,
+            "title": title_found,
+            "h1": h1_found,
+            "is_noindex": is_noindex,
+            "invalid_jsonld": invalid_jsonld,
+            "has_placeholder": has_placeholder,
+            "reason": reasons[0] if reasons else "ok",
+            "reasons": reasons,
+        }

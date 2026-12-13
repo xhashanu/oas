@@ -29,11 +29,11 @@ DEFAULT_NATIVE_SPECS: tuple[ScheduledJobSpec, ...] = (
     ),
     ScheduledJobSpec(
         name="agent_orchestrator_tick",
-        cron="0 */2 * * *",
+        cron="*/15 * * * *",
         job_type="agent_orchestrator_tick",
-        slot_granularity="hour",
+        slot_granularity="minute",
         priority=75,
-        payload={"trigger": "scheduled_2h"},
+        payload={"trigger": "scheduled_15m"},
     ),
     ScheduledJobSpec(
         name="agent_weekly_strategy_meeting",
@@ -123,5 +123,13 @@ DEFAULT_NATIVE_SPECS: tuple[ScheduledJobSpec, ...] = (
             "discovery_source": "auto",
             "retry_failed": False,
         },
+    ),
+    ScheduledJobSpec(
+        name="closed_loop_reevaluate",
+        cron="*/15 * * * *",
+        job_type="closed_loop_reevaluate",
+        slot_granularity="minute",
+        priority=70,
+        payload={"limit": 30},
     ),
 )

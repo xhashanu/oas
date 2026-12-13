@@ -179,7 +179,7 @@ export interface RuntimeConfig {
   version: number;
   outbound_paused: boolean;
   pause_reason: string | null;
-  autonomy_tier: "tier1" | "tier2" | "tier3";
+  autonomy_tier: "tier1" | "tier2" | "tier3" | "full_autopilot";
   daily_draft_cap: number;
   max_pages_per_pr: number;
   domain_cooldown_days: number;
@@ -2297,6 +2297,29 @@ export const api = {
 
   getOfficeState: () => request<OfficeRoomStateResponse>("/agents/office"),
 
+  listAgentCycles: (params?: { agent_slug?: string; channel?: string; verdict?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.agent_slug) sp.set("agent_slug", params.agent_slug);
+    if (params?.channel) sp.set("channel", params.channel);
+    if (params?.verdict) sp.set("verdict", params.verdict);
+    if (params?.limit) sp.set("limit", String(params.limit));
+    const q = sp.toString();
+    return request<{ items: AgentTaskCycleItem[]; scorecard: CycleScorecardSummary }>(
+      `/agents/cycles${q ? `?${q}` : ""}`
+    );
+  },
+
+  evaluateAgentCycles: (limit = 30) =>
+    request<Record<string, unknown>>(`/agents/cycles/evaluate?limit=${limit}`, {
+      method: "POST",
+    }),
+
+  rollbackAgentCycle: (cycleId: number) =>
+    request<{ cycle: AgentTaskCycleItem; rollback: Record<string, unknown> }>(
+      `/agents/cycles/${cycleId}/rollback`,
+      { method: "POST" }
+    ),
+
   updateAgentProfile: (
     slug: string,
     body: {
@@ -3000,11 +3023,64 @@ export interface AgentMemoryItem {
   rag_score?: number;
 }
 
+export interface AgentTaskCycleItem {
+  id: number;
+  task_id: number | null;
+  parent_cycle_id: number | null;
+  agent_slug: string;
+  channel: string;
+  entity_type: string;
+  entity_id: string;
+  iteration: number;
+  max_iterations: number;
+  assigned_task_json: string;
+  aimed_result_json: string;
+  baseline_snapshot_json: string;
+  gained_result_json: string | null;
+  drawback_json: string | null;
+  reevaluation_verdict: string;
+  reevaluation_phase: string;
+  reevaluation_due_at: string | null;
+  evaluated_at: string | null;
+  cooldown_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CycleScorecardSummary {
+  total_cycles: number;
+  by_agent: Array<{
+    agent_slug: string;
+    total: number;
+    keep: number;
+    iterate: number;
+    rollback: number;
+    pending: number;
+    escalate_human_browser: number;
+    discard_target: number;
+    total_cost_usd: number;
+  }>;
+  by_channel: Record<
+    string,
+    {
+      total: number;
+      keep: number;
+      iterate: number;
+      rollback: number;
+      pending: number;
+      escalate_human_browser: number;
+      discard_target: number;
+    }
+  >;
+}
+
 export interface OfficeRoomStateResponse {
   agents: AgentProfileItem[];
   tasks: AgentTaskItem[];
   meetings: AgentMeetingDetail[];
   shared_context: SharedContextItem[];
+  cycles?: AgentTaskCycleItem[];
+  cycle_scorecard?: CycleScorecardSummary;
   usage: {
     global: {
       input_tokens: number;

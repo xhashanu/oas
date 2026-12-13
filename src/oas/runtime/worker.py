@@ -568,4 +568,9 @@ class WorkerRuntime:
             )
             return {"pruned_count": deleted}
 
+        if job_type == "closed_loop_reevaluate":
+            return await self._c.closed_loop.evaluate_due_cycles(
+                limit=int(payload.get("limit", 30))
+            )
+
         raise ValueError(f"Unknown job_type: '{job_type}'")

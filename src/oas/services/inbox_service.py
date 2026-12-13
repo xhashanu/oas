@@ -46,6 +46,10 @@ _OPT_OUT_RE = re.compile(
     r"\b(?:unsubscribe|remove me|take me off|do not contact|stop emailing|opt[\s-]?out)\b",
     re.IGNORECASE,
 )
+_SPAM_COMPLAINT_RE = re.compile(
+    r"\b(?:report(?:ed|ing)?\s+(?:you|this)\s+(?:as\s+)?spam|marked\s+as\s+spam|spam\s+complaint|unsolicited\s+(?:spam|email)|abuse@|spamhaus)\b",
+    re.IGNORECASE,
+)
 _OOO_RE = re.compile(
     r"\b(?:out of (?:the )?office|auto[\s-]?reply|automatic reply|away until|on vacation)\b",
     re.IGNORECASE,
@@ -235,19 +239,42 @@ class InboxService:
                     # Safe automated side effects inside transaction
                     if classification == ReplyClassification.OPT_OUT:
                         target_addr = (matched_sent["to_email"] if matched_sent else msg["from_email"]).lower()
+                        is_complaint = bool(
+                            _SPAM_COMPLAINT_RE.search(f"{msg['subject']}\n{msg['body_text']}")
+                        )
                         await uow.suppression.upsert_entry(
                             entry_type=SuppressionEntryType.EMAIL.value,
                             value=target_addr,
-                            reason=SuppressionReason.OPT_OUT.value,
+                            reason=(
+                                SuppressionReason.COMPLAINT.value
+                                if is_complaint
+                                else SuppressionReason.OPT_OUT.value
+                            ),
                             source_ref=f"reply:{created_reply['id']}",
                         )
                         suppressed_count += 1
-                        action_taken = "auto_suppressed"
+                        action_taken = "auto_complaint_pause" if is_complaint else "auto_suppressed"
                         if prospect_id is not None:
                             cancelled_ids = await uow.drafts.cancel_for_prospect(prospect_id)
                             await uow.jobs.cancel_queued_send_jobs_for_drafts(cancelled_ids)
                             await uow.prospects.update_fields(
                                 prospect_id, status=ProspectStatus.SUPPRESSED.value
+                            )
+                        if is_complaint:
+                            await uow.config.set_keys(
+                                {
+                                    "outbound_paused": True,
+                                    "pause_reason": f"Auto-paused: spam complaint from {target_addr}",
+                                },
+                                actor_id="system:complaint_breaker",
+                            )
+                            await uow.outbox.emit(
+                                "telegram.alert",
+                                {
+                                    "severity": "critical",
+                                    "title": "Outbound Paused: Spam Complaint Received",
+                                    "details": f"Complaint from {target_addr} on reply #{created_reply['id']}.",
+                                },
                             )
 
                     elif classification == ReplyClassification.HARD_BOUNCE:

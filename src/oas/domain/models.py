@@ -63,6 +63,7 @@ class RuntimeConfig(BaseModel):
     shared_browser_reuse_bot_tab: bool = True
     auto_execute_awesome_draft_prs: bool = False
     auto_execute_canonical_syndication_drafts: bool = False
+    onpage_daily_edit_cap: int = Field(default=20, ge=1, le=200)
 
     @model_validator(mode="after")
     def _validate_gaps(self) -> RuntimeConfig:
@@ -160,6 +161,11 @@ class PolicyContext(BaseModel):
     backlink_is_preview: bool = False
     backlink_is_auto_cycle: bool = False
     backlink_approved_by: str | None = None
+
+    # On-Page SEO DB Bridge inputs
+    onpage_edits_today: int = 0
+    onpage_payload_valid: bool = True
+    indexable_swap_valid: bool = True
 
 
 class PolicyDecision(BaseModel):

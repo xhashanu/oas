@@ -14,7 +14,7 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -98,7 +98,7 @@ def _default_model_for_provider(provider: str) -> str:
         "openai": "gpt-4o-mini",
         "anthropic": "claude-sonnet-4-0",
         "ollama": "qwen2.5:7b",
-        "browser_use": "bu-4.0",
+        "browser_use": "bu-ultrafast",
     }.get(provider, "gpt-4o-mini")
 
 
@@ -294,6 +294,8 @@ class BrowserActionResult:
     retry_count: int = 0
     steps_taken: int = 0
     cost_usd: float = 0.0
+    tier_used: Literal["tier1_ultrafast", "tier2_escalated", "tier2_direct"] = "tier1_ultrafast"
+    escalation_reason: str | None = None
     error: str | None = None
 
 
@@ -925,6 +927,7 @@ class BrowserUseAdapter:
         shared_browser: bool = False,
         tab_id: str | None = None,
         cancel_check: Callable[[], Awaitable[bool]] | None = None,
+        start_tier: Literal["tier1", "tier2_direct"] = "tier1",
     ) -> BrowserActionResult:
         """Run a browser-use LLM agent task inside a scrubbed subprocess with strict domain & SSRF bounds."""
         safe_url = await self._validate_safe_target(target_url)
@@ -1059,7 +1062,7 @@ class BrowserUseAdapter:
         )
 
         user_data_dir = str(self.domain_profile_dir(domain)) if not cdp_url else None
-        spec: dict[str, Any] = {
+        base_spec: dict[str, Any] = {
             "action": "agent_task",
             "task": full_task,
             "target_url": safe_url,
@@ -1073,13 +1076,8 @@ class BrowserUseAdapter:
             "form_data": form_data or {},
             "payload_v2": payload_v2_obj.model_dump(mode="json") if payload_v2_obj is not None else None,
             "headless": eff_headless,
-            "max_steps": self._settings.browser_use_max_steps,
             "timeout_seconds": self._settings.browser_use_timeout_seconds,
-            "provider": provider,
-            "model": eff_model,
-            "base_url": base_url,
             "screenshot_path": str(screenshot_target),
-            "use_vision": eff_use_vision,
             "otp_broker_url": otp_broker_url,
             "otp_bearer_token": otp_bearer_token,
             "otp_email": otp_email
@@ -1092,23 +1090,205 @@ class BrowserUseAdapter:
             "sensitive_data": sensitive_data,
             "has_existing_vault_credentials": has_existing_vault_credentials,
             "non_captcha_max_retries": eff_retries,
+            "judge": self._settings.browser_use_judge_enabled,
+            "tier_managed": True,
         }
+
+        if start_tier == "tier2_direct":
+            esc_llm = resolve_browser_llm_config(
+                self._settings,
+                provider_override=llm_provider or self._settings.browser_use_escalation_provider,
+                model_override=llm_model or self._settings.browser_use_escalation_model,
+            )
+            t2_provider = esc_llm.provider if esc_llm.configured else provider
+            t2_model = esc_llm.model if esc_llm.configured else eff_model
+            t2_key = esc_llm.api_key if esc_llm.configured else llm_key
+            t2_base = esc_llm.base_url if esc_llm.configured else base_url
+            res_direct, _, _ = await self._execute_single_tier(
+                action_id=action_id,
+                eff_resume_url=eff_resume_url,
+                dry_run=dry_run,
+                base_spec=base_spec,
+                tier_label="tier2_direct",
+                runner_tier="tier2",
+                mode="default",
+                use_vision=eff_use_vision,
+                max_steps=self._settings.browser_use_escalation_max_steps,
+                provider=t2_provider,
+                model=t2_model,
+                api_key=t2_key,
+                base_url=t2_base,
+                storage_state_json=storage_state_json,
+                cancel_check=cancel_check,
+            )
+            return res_direct
+
+        t1_mode = "default" if self._settings.browser_use_mode == "default" else "ultrafast"
+        t1_res, t1_needs_esc, t1_esc_reason = await self._execute_single_tier(
+            action_id=action_id,
+            eff_resume_url=eff_resume_url,
+            dry_run=dry_run,
+            base_spec=base_spec,
+            tier_label="tier1_ultrafast",
+            runner_tier="tier1",
+            mode=t1_mode,
+            use_vision=False,
+            max_steps=self._settings.browser_use_primary_max_steps,
+            provider=provider,
+            model=eff_model,
+            api_key=llm_key,
+            base_url=base_url,
+            storage_state_json=storage_state_json,
+            cancel_check=cancel_check,
+        )
+
+        if (
+            t1_res.success
+            or not t1_needs_esc
+            or not self._settings.browser_use_escalation_enabled
+            or not eff_use_vision
+        ):
+            return t1_res
+
+        if self._llm_gateway is not None:
+            budget = await self._llm_gateway.check_budget("navigator")
+            if not budget.allowed:
+                return BrowserActionResult(
+                    available=t1_res.available,
+                    success=False,
+                    submitted=False,
+                    needs_human_action=True,
+                    human_reason="llm_budget_exceeded",
+                    extracted_url=t1_res.extracted_url,
+                    result_url=t1_res.result_url,
+                    profile_url=t1_res.profile_url,
+                    auth_method_used=t1_res.auth_method_used,
+                    username_used=t1_res.username_used,
+                    milestones=t1_res.milestones,
+                    storage_state_json=t1_res.storage_state_json,
+                    last_paused_url=t1_res.last_paused_url,
+                    auth_events=t1_res.auth_events,
+                    otp_attempts_used=t1_res.otp_attempts_used,
+                    steps_taken=t1_res.steps_taken,
+                    cost_usd=t1_res.cost_usd,
+                    tier_used="tier1_ultrafast",
+                    escalation_reason=t1_esc_reason,
+                    summary=f"Tier 2 escalation paused: {budget.reason}",
+                    error=budget.reason,
+                )
+
+        esc_llm = resolve_browser_llm_config(
+            self._settings,
+            provider_override=llm_provider or self._settings.browser_use_escalation_provider,
+            model_override=llm_model or self._settings.browser_use_escalation_model,
+        )
+        t2_provider = esc_llm.provider if esc_llm.configured else provider
+        t2_model = esc_llm.model if esc_llm.configured else eff_model
+        t2_key = esc_llm.api_key if esc_llm.configured else llm_key
+        t2_base = esc_llm.base_url if esc_llm.configured else base_url
+
+        milestone_stages = [
+            str(m.get("stage") or "") for m in t1_res.milestones if isinstance(m, dict) and m.get("stage")
+        ]
+        esc_ctx_parts = [f"Tier 1 (ultrafast) stopped with reason: {t1_esc_reason or 'incomplete'}."]
+        if milestone_stages:
+            esc_ctx_parts.append(f"Completed milestones: {', '.join(milestone_stages)}.")
+        if t1_res.auth_method_used or t1_res.username_used:
+            esc_ctx_parts.append(
+                f"Auth state: method={t1_res.auth_method_used or 'unknown'}, username={t1_res.username_used or 'unknown'}."
+            )
+        if t1_res.last_paused_url:
+            esc_ctx_parts.append(f"Current/paused URL: {t1_res.last_paused_url}.")
+        if t1_res.summary:
+            esc_ctx_parts.append(f"Tier 1 summary: {t1_res.summary[:300]}")
+        esc_context = " ".join(esc_ctx_parts)
+
+        t2_spec = dict(base_spec)
+        if cdp_url:
+            # Keep same open tab on shared/CDP browser without reloading
+            t2_spec["resume_url"] = t1_res.last_paused_url or eff_resume_url
+        t2_res, _, _ = await self._execute_single_tier(
+            action_id=action_id,
+            eff_resume_url=str(t2_spec["resume_url"]),
+            dry_run=dry_run,
+            base_spec=t2_spec,
+            tier_label="tier2_escalated",
+            runner_tier="tier2",
+            mode="default",
+            use_vision=True,
+            max_steps=self._settings.browser_use_escalation_max_steps,
+            provider=t2_provider,
+            model=t2_model,
+            api_key=t2_key,
+            base_url=t2_base,
+            storage_state_json=t1_res.storage_state_json or storage_state_json,
+            cancel_check=cancel_check,
+            escalation_context=esc_context,
+        )
+        t2_res.steps_taken = t1_res.steps_taken + t2_res.steps_taken
+        t2_res.cost_usd = round(t1_res.cost_usd + t2_res.cost_usd, 6)
+        t2_res.escalation_reason = t1_esc_reason
+        if t1_res.milestones and not t2_res.milestones:
+            t2_res.milestones = list(t1_res.milestones)
+        elif t1_res.milestones and t2_res.milestones:
+            t2_res.milestones = [*t1_res.milestones, *t2_res.milestones]
+        if t1_res.auth_events:
+            t2_res.auth_events = [*t1_res.auth_events, *t2_res.auth_events]
+        t2_res.otp_attempts_used = max(t1_res.otp_attempts_used, t2_res.otp_attempts_used)
+        return t2_res
+
+    async def _execute_single_tier(
+        self,
+        *,
+        action_id: int,
+        eff_resume_url: str,
+        dry_run: bool,
+        base_spec: dict[str, Any],
+        tier_label: Literal["tier1_ultrafast", "tier2_escalated", "tier2_direct"],
+        runner_tier: Literal["tier1", "tier2"],
+        mode: str,
+        use_vision: bool,
+        max_steps: int,
+        provider: str,
+        model: str,
+        api_key: str | None,
+        base_url: str | None,
+        storage_state_json: str | None,
+        cancel_check: Callable[[], Awaitable[bool]] | None,
+        escalation_context: str | None = None,
+    ) -> tuple[BrowserActionResult, bool, str | None]:
+        spec = dict(base_spec)
+        spec["tier"] = runner_tier
+        spec["mode"] = mode
+        spec["use_vision"] = use_vision
+        spec["max_steps"] = max_steps
+        spec["provider"] = provider
+        spec["model"] = model
+        spec["base_url"] = base_url
+        if escalation_context:
+            spec["escalation_context"] = escalation_context
+
         scrubbed_env = build_scrubbed_subprocess_env(
             provider=provider,
-            llm_api_key=llm_key,
+            llm_api_key=api_key,
             llm_base_url=base_url,
         )
 
         if self._llm_gateway is not None:
             budget = await self._llm_gateway.check_budget("navigator")
             if not budget.allowed:
-                return BrowserActionResult(
-                    available=True,
-                    success=False,
-                    needs_human_action=True,
-                    human_reason="llm_budget_exceeded",
-                    summary=f"Navigator paused: {budget.reason}",
-                    error=budget.reason,
+                return (
+                    BrowserActionResult(
+                        available=True,
+                        success=False,
+                        needs_human_action=True,
+                        human_reason="llm_budget_exceeded",
+                        tier_used=tier_label,
+                        summary=f"Navigator paused: {budget.reason}",
+                        error=budget.reason,
+                    ),
+                    False,
+                    None,
                 )
 
         progress_out: dict[str, Any] = {}
@@ -1137,65 +1317,85 @@ class BrowserUseAdapter:
             rescued_url = cp_result_url or cp_profile_url
             rescued_state = state_out_ref.get("storage_state_json")
             if (cp_completed or cp_stage == "profile_saved") and rescued_url is not None and not dry_run:
-                return BrowserActionResult(
-                    available=True,
-                    success=True,
-                    submitted=True,
-                    needs_human_action=False,
-                    extracted_url=rescued_url,
-                    result_url=rescued_url,
-                    profile_url=cp_profile_url or rescued_url,
-                    auth_method_used=progress_out.get("auth_method"),
-                    username_used=progress_out.get("username"),
-                    backlink_placed=bool(progress_out.get("backlink_placed", True)),
-                    rescued_from_checkpoint=True,
-                    milestones=cp_milestones,
-                    storage_state_json=rescued_state,
-                    summary=str(
-                        progress_out.get("summary")
-                        or f"Rescued completed outcome ({cp_stage}) from progress checkpoint after timeout."
+                return (
+                    BrowserActionResult(
+                        available=True,
+                        success=True,
+                        submitted=True,
+                        needs_human_action=False,
+                        extracted_url=rescued_url,
+                        result_url=rescued_url,
+                        profile_url=cp_profile_url or rescued_url,
+                        auth_method_used=progress_out.get("auth_method"),
+                        username_used=progress_out.get("username"),
+                        backlink_placed=bool(progress_out.get("backlink_placed", True)),
+                        rescued_from_checkpoint=True,
+                        milestones=cp_milestones,
+                        storage_state_json=rescued_state,
+                        tier_used=tier_label,
+                        summary=str(
+                            progress_out.get("summary")
+                            or f"Rescued completed outcome ({cp_stage}) from progress checkpoint after timeout."
+                        ),
+                        error=None,
                     ),
-                    error=None,
+                    False,
+                    None,
                 )
             if cp_milestones or cp_stage in {"logged_in", "account_registered", "otp_verified", "needs_google_login"}:
-                return BrowserActionResult(
+                return (
+                    BrowserActionResult(
+                        available=True,
+                        success=False,
+                        submitted=False,
+                        needs_human_action=True,
+                        human_reason="google_sso_login_required" if cp_stage == "needs_google_login" else "timeout",
+                        extracted_url=rescued_url,
+                        result_url=cp_result_url,
+                        profile_url=cp_profile_url,
+                        auth_method_used=progress_out.get("auth_method"),
+                        username_used=progress_out.get("username"),
+                        rescued_from_checkpoint=True,
+                        milestones=cp_milestones,
+                        storage_state_json=rescued_state,
+                        tier_used=tier_label,
+                        summary=f"Timed out after {self._settings.browser_use_timeout_seconds}s; rescued milestone(s): {cp_stage or 'progress'}.",
+                        error=f"browser-use subprocess timed out after {self._settings.browser_use_timeout_seconds}s",
+                    ),
+                    cp_stage != "needs_google_login" and runner_tier == "tier1",
+                    "timeout" if runner_tier == "tier1" else None,
+                )
+            return (
+                BrowserActionResult(
                     available=True,
                     success=False,
-                    submitted=False,
                     needs_human_action=True,
-                    human_reason="google_sso_login_required" if cp_stage == "needs_google_login" else "timeout",
-                    extracted_url=rescued_url,
-                    result_url=cp_result_url,
-                    profile_url=cp_profile_url,
-                    auth_method_used=progress_out.get("auth_method"),
-                    username_used=progress_out.get("username"),
-                    rescued_from_checkpoint=True,
-                    milestones=cp_milestones,
+                    human_reason="timeout",
                     storage_state_json=rescued_state,
-                    summary=f"Timed out after {self._settings.browser_use_timeout_seconds}s; rescued milestone(s): {cp_stage or 'progress'}.",
+                    tier_used=tier_label,
                     error=f"browser-use subprocess timed out after {self._settings.browser_use_timeout_seconds}s",
-                )
-            return BrowserActionResult(
-                available=True,
-                success=False,
-                needs_human_action=True,
-                human_reason="timeout",
-                storage_state_json=rescued_state,
-                error=f"browser-use subprocess timed out after {self._settings.browser_use_timeout_seconds}s",
+                ),
+                runner_tier == "tier1",
+                "timeout" if runner_tier == "tier1" else None,
             )
 
         if cancelled_by_owner:
-            return BrowserActionResult(
-                available=True,
-                success=False,
-                needs_human_action=True,
-                human_reason="owner_takeover",
-                last_paused_url=eff_resume_url,
-                storage_state_json=out_state_json,
-                milestones=list(progress_out.get("milestones") or []),
-                auth_method_used=progress_out.get("auth_method"),
-                username_used=progress_out.get("username"),
-                summary="Paused immediately for owner takeover in Live Browser.",
+            return (
+                BrowserActionResult(
+                    available=True,
+                    success=False,
+                    needs_human_action=True,
+                    human_reason="owner_takeover",
+                    last_paused_url=eff_resume_url,
+                    storage_state_json=out_state_json,
+                    milestones=list(progress_out.get("milestones") or []),
+                    auth_method_used=progress_out.get("auth_method"),
+                    username_used=progress_out.get("username"),
+                    tier_used=tier_label,
+                    summary="Paused immediately for owner takeover in Live Browser.",
+                ),
+                False,
+                None,
             )
 
         if rc != 0 or not stdout_text:
@@ -1205,23 +1405,33 @@ class BrowserUseAdapter:
                 returncode=rc,
                 stderr=stderr_text[:400],
             )
-            return BrowserActionResult(
-                available=True,
-                success=False,
-                storage_state_json=out_state_json,
-                milestones=list(progress_out.get("milestones") or []),
-                error=stderr_text[:400] or f"Subprocess exited with code {rc}",
+            return (
+                BrowserActionResult(
+                    available=True,
+                    success=False,
+                    storage_state_json=out_state_json,
+                    milestones=list(progress_out.get("milestones") or []),
+                    tier_used=tier_label,
+                    error=stderr_text[:400] or f"Subprocess exited with code {rc}",
+                ),
+                False,
+                None,
             )
 
         try:
             payload = json.loads(stdout_text.splitlines()[-1])
         except ValueError as exc:
-            return BrowserActionResult(
-                available=True,
-                success=False,
-                storage_state_json=out_state_json,
-                milestones=list(progress_out.get("milestones") or []),
-                error=f"Malformed browser-use output: {exc}",
+            return (
+                BrowserActionResult(
+                    available=True,
+                    success=False,
+                    storage_state_json=out_state_json,
+                    milestones=list(progress_out.get("milestones") or []),
+                    tier_used=tier_label,
+                    error=f"Malformed browser-use output: {exc}",
+                ),
+                False,
+                None,
             )
 
         extracted_url = await self._sanitize_optional_url(
@@ -1257,14 +1467,16 @@ class BrowserUseAdapter:
             with contextlib.suppress(Exception):
                 await self._llm_gateway.record_external_usage(
                     agent_slug="navigator",
-                    model=str(payload.get("model") or eff_model),
+                    model=str(payload.get("model") or model),
                     input_tokens=int(payload.get("input_tokens") or 0),
                     cached_tokens=int(payload.get("cached_tokens") or 0),
                     output_tokens=int(payload.get("output_tokens") or 0),
                     est_cost_usd=float(payload.get("cost_usd") or 0.0),
                 )
 
-        return BrowserActionResult(
+        needs_esc = bool(payload.get("needs_escalation", False))
+        esc_reason = payload.get("escalation_reason")
+        res = BrowserActionResult(
             available=bool(payload.get("available", True)),
             success=success_flag,
             submitted=submitted_flag,
@@ -1290,8 +1502,11 @@ class BrowserUseAdapter:
             retry_count=int(payload.get("retry_count") or 0),
             steps_taken=int(payload.get("steps_taken") or 0),
             cost_usd=float(payload.get("cost_usd") or 0.0),
+            tier_used=tier_label,
+            escalation_reason=str(esc_reason) if esc_reason else None,
             error=payload.get("error"),
         )
+        return res, needs_esc, (str(esc_reason) if esc_reason else None)
 
     async def discover_with_browser(
         self,
@@ -1360,6 +1575,8 @@ class BrowserUseAdapter:
             "model": eff_model,
             "base_url": base_url,
             "use_vision": self._settings.browser_use_vision_enabled,
+            "mode": self._settings.browser_use_mode,
+            "judge": self._settings.browser_use_judge_enabled,
             "max_steps": self._settings.browser_use_max_steps,
             "timeout_seconds": min(150, self._settings.browser_use_timeout_seconds),
             "screenshot_path": str(shot_target) if shot_target else None,

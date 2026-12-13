@@ -451,9 +451,18 @@ export function GrowthSeoView({
         const ga4Info = res.ga4 as Record<string, unknown> | undefined;
         const gscCount = Number(gscInfo?.sites_count ?? (gscInfo?.skipped ? 0 : 1));
         const ga4Count = Number(ga4Info?.properties_count ?? (ga4Info?.skipped ? 0 : 1));
+        const partialErrors = [
+          ...(Array.isArray(ga4Info?.errors) ? (ga4Info.errors as string[]) : []),
+          ...(Array.isArray(gscInfo?.errors) ? (gscInfo.errors as string[]) : []),
+          ...(typeof ga4Info?.error === "string" ? [ga4Info.error] : []),
+          ...(typeof gscInfo?.error === "string" ? [gscInfo.error] : []),
+        ].filter(Boolean);
         onNotify(
           `Loaded all data in account: ${ga4Count} GA4 propert${ga4Count === 1 ? "y" : "ies"}, ${gscCount} GSC site${gscCount === 1 ? "" : "s"}`
         );
+        if (partialErrors.length > 0) {
+          onNotify(partialErrors[0], "error");
+        }
         await handleDiscover(acct, true, force);
       }
       await load();
@@ -490,10 +499,19 @@ export function GrowthSeoView({
           "error"
         );
       } else {
+        const gscInfo = res.gsc as Record<string, unknown> | undefined;
+        const ga4Info = res.ga4 as Record<string, unknown> | undefined;
         const anomalies = Array.isArray(res.anomalies_created) ? res.anomalies_created.length : 0;
+        const partialErrors = [
+          ...(typeof ga4Info?.error === "string" ? [ga4Info.error] : []),
+          ...(typeof gscInfo?.error === "string" ? [gscInfo.error] : []),
+        ].filter(Boolean);
         onNotify(
           `${force ? "Force" : "Selected"} analytics sync finished (${anomalies} new anomaly bugs flagged)`
         );
+        if (partialErrors.length > 0) {
+          onNotify(partialErrors[0], "error");
+        }
       }
       await load();
     } catch (err) {

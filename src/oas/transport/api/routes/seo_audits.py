@@ -98,7 +98,7 @@ async def run_seo_audit(
         force=body.force,
         check_internal_links=body.check_internal_links,
         check_spa=body.check_spa,
-        fetch_cwv=bool(body.fetch_cwv) if body.fetch_cwv is not None else False,
+        fetch_cwv=body.fetch_cwv,
         actor_id=principal.sub,
         actor_scope=actor_scope,
         correlation_id=corr_id,

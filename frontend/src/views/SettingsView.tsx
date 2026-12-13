@@ -70,6 +70,7 @@ const AUTONOMY_OPTIONS = [
   { value: "tier1", label: "tier1 (Supervised — All drafts & actions require human approval)" },
   { value: "tier2", label: "tier2 (Balanced Auto — Policy-gated follow-ups & safe PRs)" },
   { value: "tier3", label: "tier3 (Full Guardrail Auto)" },
+  { value: "full_autopilot", label: "full_autopilot (Closed-Loop Autonomous — Human Browser Verification Only)" },
 ];
 
 const VARIANT_OPTIONS = [

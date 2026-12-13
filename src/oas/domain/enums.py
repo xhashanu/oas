@@ -33,6 +33,7 @@ class AutonomyTier(StrEnum):
     TIER1 = "tier1"
     TIER2 = "tier2"
     TIER3 = "tier3"
+    FULL_AUTOPILOT = "full_autopilot"
 
 
 class ProspectStatus(StrEnum):
@@ -306,6 +307,7 @@ TIER_MAX_PR_PAGES: dict[AutonomyTier, int] = {
     AutonomyTier.TIER1: 250,
     AutonomyTier.TIER2: 1000,
     AutonomyTier.TIER3: 5000,
+    AutonomyTier.FULL_AUTOPILOT: 5000,
 }
 
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"

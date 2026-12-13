@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Brain, Play, RefreshCw, Trash2, Users } from "lucide-react";
+import { Bot, Brain, Play, RefreshCw, RotateCcw, Trash2, Users } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -10,13 +12,23 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import {
   AgentMeetingDetail,
   AgentMemoryItem,
   AgentProfileItem,
+  AgentTaskCycleItem,
   api,
   OfficeRoomStateResponse,
 } from "../api/client";
@@ -32,7 +44,25 @@ const STATUS_BADGE_VARIANT: Record<string, "neutral" | "info" | "success" | "war
   error: "error",
 };
 
-type OfficeSubtab = "meetings" | "context" | "memory" | "tasks";
+type OfficeSubtab = "scorecard" | "meetings" | "context" | "memory" | "tasks";
+
+const VERDICT_BADGE_VARIANT: Record<string, "neutral" | "info" | "success" | "warning" | "error"> = {
+  pending: "info",
+  keep: "success",
+  iterate: "warning",
+  rollback: "error",
+  escalate_human_browser: "warning",
+  discard_target: "neutral",
+};
+
+function safeFormatJson(raw: string | null | undefined): string {
+  if (!raw) return "—";
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
 
 export function OfficeRoomView({
   onNotify,
@@ -43,7 +73,12 @@ export function OfficeRoomView({
   const [loading, setLoading] = useState(true);
   const [selectedAgent, setSelectedAgent] = useState<AgentProfileItem | null>(null);
   const [soulModalOpen, setSoulModalOpen] = useState(false);
-  const [subtab, setSubtab] = useState<OfficeSubtab>("meetings");
+  const [subtab, setSubtab] = useState<OfficeSubtab>("scorecard");
+  const [cycleChannelFilter, setCycleChannelFilter] = useState<string>("all");
+  const [cycleVerdictFilter, setCycleVerdictFilter] = useState<string>("all");
+  const [selectedCycle, setSelectedCycle] = useState<AgentTaskCycleItem | null>(null);
+  const [evaluatingLoops, setEvaluatingLoops] = useState(false);
+  const [rollingBackId, setRollingBackId] = useState<number | null>(null);
 
   const [meetingTopic, setMeetingTopic] = useState("");
   const [activeMeeting, setActiveMeeting] = useState<AgentMeetingDetail | null>(null);
@@ -145,6 +180,33 @@ export function OfficeRoomView({
       await loadMemories(memoryQuery);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Delete failed", "error");
+    }
+  }
+
+  async function handleEvaluateCycles() {
+    setEvaluatingLoops(true);
+    try {
+      const res = await api.evaluateAgentCycles(30);
+      onNotify(`Evaluated ${String(res.due_count ?? 0)} due cycle(s)`);
+      await loadOffice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Cycle evaluation failed", "error");
+    } finally {
+      setEvaluatingLoops(false);
+    }
+  }
+
+  async function handleForceRollback(cycleId: number) {
+    setRollingBackId(cycleId);
+    try {
+      await api.rollbackAgentCycle(cycleId);
+      onNotify(`Cycle #${cycleId} rolled back to baseline snapshot`);
+      setSelectedCycle(null);
+      await loadOffice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Rollback failed", "error");
+    } finally {
+      setRollingBackId(null);
     }
   }
 
@@ -268,6 +330,12 @@ export function OfficeRoomView({
 
               <HStack gap={2} wrap="wrap">
                 <Button
+                  label="Closed-Loop Scorecard"
+                  size="sm"
+                  variant={subtab === "scorecard" ? "primary" : "secondary"}
+                  onClick={() => setSubtab("scorecard")}
+                />
+                <Button
                   label="Meeting Room"
                   size="sm"
                   variant={subtab === "meetings" ? "primary" : "secondary"}
@@ -292,6 +360,165 @@ export function OfficeRoomView({
                   onClick={() => setSubtab("tasks")}
                 />
               </HStack>
+
+              {subtab === "scorecard" && (
+                <Card>
+                  <VStack gap={4}>
+                    <HStack justify="between" align="center" width="100%" wrap="wrap" gap={3}>
+                      <VStack gap={0.5}>
+                        <Heading level={3}>Closed-Loop Scorecard &amp; Cycle Inspector</Heading>
+                        <Text type="supporting" color="secondary">
+                          Assigned -&gt; Aimed -&gt; Gained -&gt; Drawback -&gt; Re-Evaluation (2-iteration cap + auto-rollback)
+                        </Text>
+                      </VStack>
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <Selector
+                          label="Channel"
+                          options={[
+                            { value: "all", label: "All Channels" },
+                            { value: "onpage_seo", label: "On-Page SEO" },
+                            { value: "offpage_seo", label: "Off-Page SEO" },
+                          ]}
+                          value={cycleChannelFilter}
+                          onChange={setCycleChannelFilter}
+                        />
+                        <Selector
+                          label="Verdict"
+                          options={[
+                            { value: "all", label: "All Verdicts" },
+                            { value: "pending", label: "pending" },
+                            { value: "keep", label: "keep" },
+                            { value: "iterate", label: "iterate" },
+                            { value: "rollback", label: "rollback" },
+                            { value: "escalate_human_browser", label: "escalate_human_browser" },
+                            { value: "discard_target", label: "discard_target" },
+                          ]}
+                          value={cycleVerdictFilter}
+                          onChange={setCycleVerdictFilter}
+                        />
+                        <Button
+                          label={evaluatingLoops ? "Evaluating..." : "Re-Evaluate Due Cycles"}
+                          icon={<Icon icon={RefreshCw} size="xsm" />}
+                          size="sm"
+                          variant="primary"
+                          isDisabled={evaluatingLoops}
+                          onClick={() => void handleEvaluateCycles()}
+                        />
+                      </HStack>
+                    </HStack>
+
+                    {state?.cycle_scorecard && (
+                      <Grid columns={{ minWidth: 220, max: 3 }} gap={3}>
+                        <Card>
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">Total Tracked Cycles</Text>
+                            <Heading level={3}>{state.cycle_scorecard.total_cycles}</Heading>
+                          </VStack>
+                        </Card>
+                        <Card>
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">On-Page SEO (Keep / Rollback)</Text>
+                            <Heading level={3}>
+                              {state.cycle_scorecard.by_channel.onpage_seo?.keep ?? 0} /{" "}
+                              {state.cycle_scorecard.by_channel.onpage_seo?.rollback ?? 0}
+                            </Heading>
+                          </VStack>
+                        </Card>
+                        <Card>
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">Off-Page SEO (Keep / Human Gate)</Text>
+                            <Heading level={3}>
+                              {state.cycle_scorecard.by_channel.offpage_seo?.keep ?? 0} /{" "}
+                              {state.cycle_scorecard.by_channel.offpage_seo?.escalate_human_browser ?? 0}
+                            </Heading>
+                          </VStack>
+                        </Card>
+                      </Grid>
+                    )}
+
+                    <Divider />
+
+                    {(() => {
+                      const rows = (state?.cycles ?? []).filter((c) => {
+                        if (cycleChannelFilter !== "all" && c.channel !== cycleChannelFilter) return false;
+                        if (cycleVerdictFilter !== "all" && c.reevaluation_verdict !== cycleVerdictFilter) return false;
+                        return true;
+                      });
+                      if (rows.length === 0) {
+                        return (
+                          <EmptyState
+                            title="No closed-loop cycles yet"
+                            description="Run Atlas Tick to create tracked Assigned -> Aimed -> Gained -> Re-Evaluation cycles."
+                          />
+                        );
+                      }
+                      return (
+                        <Table aria-label="Closed-loop agent cycles">
+                          <TableHeader>
+                            <TableHeaderCell>Agent</TableHeaderCell>
+                            <TableHeaderCell>Channel / Target</TableHeaderCell>
+                            <TableHeaderCell>Iter</TableHeaderCell>
+                            <TableHeaderCell>Phase</TableHeaderCell>
+                            <TableHeaderCell>Verdict</TableHeaderCell>
+                            <TableHeaderCell>Actions</TableHeaderCell>
+                          </TableHeader>
+                          <TableBody>
+                            {rows.map((c) => (
+                              <TableRow key={c.id}>
+                                <TableCell>
+                                  <Badge label={c.agent_slug} variant="info" />
+                                </TableCell>
+                                <TableCell>
+                                  <VStack gap={0.5}>
+                                    <Text size="sm" weight="semibold">
+                                      {c.entity_type}: {c.entity_id}
+                                    </Text>
+                                    <Text type="supporting" color="secondary">
+                                      {c.channel}
+                                    </Text>
+                                  </VStack>
+                                </TableCell>
+                                <TableCell>
+                                  <Text size="sm">{c.iteration}/{c.max_iterations}</Text>
+                                </TableCell>
+                                <TableCell>
+                                  <Badge label={c.reevaluation_phase} variant="neutral" />
+                                </TableCell>
+                                <TableCell>
+                                  <Badge
+                                    label={c.reevaluation_verdict}
+                                    variant={VERDICT_BADGE_VARIANT[c.reevaluation_verdict] ?? "neutral"}
+                                  />
+                                </TableCell>
+                                <TableCell>
+                                  <HStack gap={1}>
+                                    <Button
+                                      label="Inspect"
+                                      size="sm"
+                                      variant="secondary"
+                                      onClick={() => setSelectedCycle(c)}
+                                    />
+                                    {c.channel === "onpage_seo" && c.reevaluation_verdict !== "rollback" && (
+                                      <Button
+                                        label="Rollback"
+                                        icon={<Icon icon={RotateCcw} size="xsm" />}
+                                        size="sm"
+                                        variant="destructive"
+                                        isDisabled={rollingBackId === c.id}
+                                        onClick={() => void handleForceRollback(c.id)}
+                                      />
+                                    )}
+                                  </HStack>
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      );
+                    })()}
+                  </VStack>
+                </Card>
+              )}
 
               {subtab === "meetings" && (
                 <Card>
@@ -492,6 +719,64 @@ export function OfficeRoomView({
         onSaved={() => void loadOffice()}
         onNotify={onNotify}
       />
+
+      <Dialog isOpen={selectedCycle !== null} onOpenChange={(open) => { if (!open) setSelectedCycle(null); }}>
+        <DialogHeader
+          title={selectedCycle ? `Cycle #${selectedCycle.id} (${selectedCycle.agent_slug} · ${selectedCycle.entity_id})` : "Cycle Detail"}
+        />
+        {selectedCycle && (
+          <VStack gap={3}>
+            <HStack gap={2} wrap="wrap">
+              <Badge label={selectedCycle.channel} variant="info" />
+              <Badge label={`Iter ${selectedCycle.iteration}/${selectedCycle.max_iterations}`} variant="neutral" />
+              <Badge
+                label={selectedCycle.reevaluation_verdict}
+                variant={VERDICT_BADGE_VARIANT[selectedCycle.reevaluation_verdict] ?? "neutral"}
+              />
+            </HStack>
+            {selectedCycle.reevaluation_verdict === "rollback" && (
+              <Banner
+                status="error"
+                title="Auto-Rolled Back"
+                description="Restored pre-execution MariaDB SEO snapshot and activated 30-day re-edit cooldown."
+              />
+            )}
+            <Card>
+              <VStack gap={1}>
+                <Text size="sm" weight="semibold">Aimed Result</Text>
+                <Text type="code" size="sm">{safeFormatJson(selectedCycle.aimed_result_json)}</Text>
+              </VStack>
+            </Card>
+            <Card>
+              <VStack gap={1}>
+                <Text size="sm" weight="semibold">Baseline Snapshot</Text>
+                <Text type="code" size="sm">{safeFormatJson(selectedCycle.baseline_snapshot_json)}</Text>
+              </VStack>
+            </Card>
+            <Card>
+              <VStack gap={1}>
+                <Text size="sm" weight="semibold">Gained Result</Text>
+                <Text type="code" size="sm">{safeFormatJson(selectedCycle.gained_result_json)}</Text>
+              </VStack>
+            </Card>
+            <Card>
+              <VStack gap={1}>
+                <Text size="sm" weight="semibold">Drawback Analysis</Text>
+                <Text type="code" size="sm">{safeFormatJson(selectedCycle.drawback_json)}</Text>
+              </VStack>
+            </Card>
+            {selectedCycle.channel === "onpage_seo" && selectedCycle.reevaluation_verdict !== "rollback" && (
+              <Button
+                label={rollingBackId === selectedCycle.id ? "Rolling back..." : "Force Rollback to Baseline"}
+                variant="destructive"
+                size="sm"
+                isDisabled={rollingBackId === selectedCycle.id}
+                onClick={() => void handleForceRollback(selectedCycle.id)}
+              />
+            )}
+          </VStack>
+        )}
+      </Dialog>
     </>
   );
 }

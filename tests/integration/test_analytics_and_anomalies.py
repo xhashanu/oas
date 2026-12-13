@@ -560,3 +560,61 @@ async def test_sync_all_in_account_and_scoped_display_filters(
         assert all("site-b" not in p["page_url"] for p in pages_a)
     finally:
         await c.close()
+
+
+async def test_ga4_403_does_not_crash_gsc_sync_and_surfaces_error(
+    migrated_settings: Settings,
+) -> None:
+    """When GA4 runReport returns 403 Forbidden, GSC sync still succeeds and GA4 error is reported."""
+    c = build_container(migrated_settings)
+    try:
+        ops_id = await _seed_ops_account(c, role=AccountRole.BOTH)
+        with respx.mock(assert_all_called=False) as router:
+            router.post(
+                f"{GSC_API_BASE}/sites/sc-domain%3Atoolbox24.org/searchAnalytics/query"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "rows": [
+                            {
+                                "keys": ["2026-12-08"],
+                                "clicks": 42,
+                                "impressions": 500,
+                                "ctr": 0.084,
+                                "position": 6.2,
+                            }
+                        ]
+                    },
+                )
+            )
+            router.post("https://analyticsdata.googleapis.com/v1beta/properties/559416271:runReport").mock(
+                return_value=httpx.Response(
+                    403,
+                    json={
+                        "error": {
+                            "code": 403,
+                            "message": "Google Analytics Data API has not been used in project 12345 or it is disabled.",
+                            "status": "PERMISSION_DENIED",
+                        }
+                    },
+                )
+            )
+
+            sync_res = await c.analytics.sync(
+                account_id=ops_id,
+                ga4_property_id="559416271",
+                gsc_site_url="sc-domain:toolbox24.org",
+                days_back=2,
+                inspect_limit=0,
+                force=True,
+                actor_scope="dashboard:write",
+            )
+            assert sync_res["synced"] is True
+            assert sync_res["gsc"]["skipped"] is False
+            assert sync_res["gsc"]["daily_rows"] == 1
+            assert sync_res["ga4"]["skipped"] is True
+            assert sync_res["ga4"]["status_code"] == 403
+            assert "Google Analytics Data API has not been used" in sync_res["ga4"]["error"]
+    finally:
+        await c.close()

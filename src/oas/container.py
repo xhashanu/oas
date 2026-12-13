@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from oas.agents.oas_db_accessor import OasDbToolAccessor
 from oas.config import DynamicConfigStore, Settings, get_settings
 from oas.db.engine import create_db_engine, create_session_factory
 from oas.db.uow import UoWFactory, make_uow_factory
@@ -33,6 +34,7 @@ from oas.infra.site_adapters.git_updater import GitUpdaterAdapter
 from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
 from oas.infra.site_adapters.static_catalog import StaticJsonCatalogAdapter
 from oas.infra.site_adapters.toolbox24_api import Toolbox24AdminApiClient
+from oas.infra.toolbox24_db_api import Toolbox24DbApiClient
 from oas.infra.spa_renderer import SpaRenderer
 from oas.infra.telegram_client import TelegramHttpClient
 from oas.infra.vault import VaultCrypto
@@ -40,6 +42,7 @@ from oas.infra.workspace_ops_sync import WorkspaceOpsSyncClient
 from oas.services.analytics_service import AnalyticsService
 from oas.services.auth_service import AuthService
 from oas.services.backlink_funnel_service import BacklinkFunnelService
+from oas.services.closed_loop_service import ClosedLoopService
 from oas.services.config_service import ConfigService
 from oas.services.credential_service import CredentialService
 from oas.services.discovery_service import DiscoveryService
@@ -132,6 +135,9 @@ class ServiceContainer:
     orchestrator: OrchestratorService
     toolbox24_api: Toolbox24AdminApiClient
     tool_orchestration: ToolPageOrchestrationService
+    toolbox24_db: Toolbox24DbApiClient
+    oas_db_accessor: OasDbToolAccessor
+    closed_loop: ClosedLoopService
 
     async def close(self) -> None:
         await self.cdp_browser.close_all()
@@ -193,6 +199,13 @@ def build_container(
         base_url=cfg.site_base_url,
         api_key=_unwrap_secret(cfg.toolbox24_admin_api_key),
     )
+    toolbox24_db_client = Toolbox24DbApiClient(
+        base_url=cfg.toolbox24_db_api_url,
+        token=_unwrap_secret(cfg.toolbox24_db_api_token),
+        hmac_secret=_unwrap_secret(cfg.toolbox24_db_api_hmac_secret),
+        daily_edit_cap=cfg.onpage_daily_edit_cap,
+    )
+    oas_db_accessor = OasDbToolAccessor(uow_factory)
     ga4_client = Ga4Client(gmail)
     gsc_client = GscClient(
         gmail,
@@ -337,6 +350,7 @@ def build_container(
         vault=vault,
         shared_browser=shared_browser_svc,
         credential_service=credential_svc,
+        memory_rag=memory_rag_svc,
     )
     draft_svc = DraftService(
         settings=cfg,
@@ -445,6 +459,14 @@ def build_container(
         shared_context=shared_context_svc,
         memory_rag=memory_rag_svc,
     )
+    closed_loop_svc = ClosedLoopService(
+        uow_factory=uow_factory,
+        memory_rag=memory_rag_svc,
+        shared_context=shared_context_svc,
+        toolbox24_db=toolbox24_db_client,
+        funnel_checker=funnel_checker_svc,
+        site_base_url=cfg.site_base_url,
+    )
     meeting_svc = MeetingService(
         uow_factory=uow_factory,
         llm=llm_gateway,
@@ -458,6 +480,7 @@ def build_container(
         meeting_service=meeting_svc,
         funnel_checker=funnel_checker_svc,
         memory_rag=memory_rag_svc,
+        closed_loop=closed_loop_svc,
     )
 
     container = ServiceContainer(
@@ -518,6 +541,9 @@ def build_container(
         orchestrator=orchestrator_svc,
         toolbox24_api=toolbox24_api_client,
         tool_orchestration=tool_orchestration_svc,
+        toolbox24_db=toolbox24_db_client,
+        oas_db_accessor=oas_db_accessor,
+        closed_loop=closed_loop_svc,
     )
     orchestrator_svc._container = container
     return container

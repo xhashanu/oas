@@ -13,7 +13,7 @@ from oas.services.shared_context_service import SharedContextService
 
 logger = get_logger(__name__)
 
-_VALID_AGENTS = {"atlas", "scout", "quill", "navigator", "sentinel", "sage", "pulse"}
+_VALID_AGENTS = {"atlas", "scout", "quill", "navigator", "sentinel", "sage", "pulse", "nova", "forge"}
 
 
 class MeetingService:

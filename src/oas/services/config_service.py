@@ -63,9 +63,12 @@ class ConfigService:
                     "shared_browser_max_human_tabs",
                     "shared_browser_tab_idle_ttl_seconds",
                     "shared_browser_reuse_bot_tab",
+                    "onpage_daily_edit_cap",
                 ):
                     if cfg_key not in raw:
                         raw[cfg_key] = getattr(self._settings, cfg_key)
+                if "autonomy_tier" not in raw and self._settings.autonomy_mode is not None:
+                    raw["autonomy_tier"] = self._settings.autonomy_mode.value
         raw["version"] = version
         cfg = RuntimeConfig.model_validate(raw)
         self._store.set_cached(cfg)

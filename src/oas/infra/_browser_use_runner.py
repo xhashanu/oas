@@ -155,6 +155,54 @@ def _classify_llm_error_reason(error_text: str | None) -> str | None:
     return None
 
 
+def _resolve_attempt_mode(
+    configured_mode: str,
+    *,
+    attempt_vision: bool,
+    model: str = "",
+) -> str:
+    """Resolve browser-use Agent mode: vision recovery always uses 'default'; 'auto' uses 'ultrafast'."""
+    if attempt_vision:
+        return "default"
+    norm = (configured_mode or "auto").strip().lower()
+    if norm in {"default", "ultrafast"}:
+        return norm
+    _ = model
+    return "ultrafast"
+
+
+_SECRET_PLACEHOLDER_RE = __import__("re").compile(r"<secret:([^>]+)>")
+_AX_SECRET_GUARD_INSTALLED = False
+
+
+def _install_ax_secret_guard() -> None:
+    """Prevent bu.type(id, '<secret:name>') from typing literal placeholder text in ultrafast mode."""
+    global _AX_SECRET_GUARD_INSTALLED
+    if _AX_SECRET_GUARD_INSTALLED:
+        return
+    try:
+        from browser_use.ax import AxHelpers
+    except Exception:
+        return
+    orig_type = getattr(AxHelpers, "type", None)
+    if not callable(orig_type):
+        return
+
+    def _guarded_type(self: Any, id: int, text: str, enter: bool = False) -> Any:
+        if isinstance(text, str):
+            m = _SECRET_PLACEHOLDER_RE.search(text)
+            if m:
+                secret_name = m.group(1).strip()
+                raise ValueError(
+                    f"Do not pass '<secret:{secret_name}>' to bu.type(). "
+                    f"Use type_secret('{secret_name}', {id}) instead."
+                )
+        return orig_type(self, id, text, enter=enter)
+
+    setattr(AxHelpers, "type", _guarded_type)  # noqa: B010
+    _AX_SECRET_GUARD_INSTALLED = True
+
+
 def _normalize_ollama_v1_url(base_url: str | None) -> str:
     raw = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
     if not raw.endswith("/v1"):
@@ -572,6 +620,7 @@ def _build_strict_browser_guide(
 2. ORDERED AUTHENTICATION LADDER & GOOGLE WORKSPACE OTP PROTOCOL:
    - Your Workspace email address for registration/login is: {otp_email or '<use support_email from prompt>'}.
    - NEVER set needs_human_action=true merely because a login or registration wall is shown; use the auth ladder below first!
+   - SECRET TYPING IN ULTRAFAST MODE: Always use `type_secret('portal_email', id)` and `type_secret('portal_password', id)` for secret fields (never pass `<secret:...>` to `bu.type()`).
    - Step 0: Check existing session first; if already logged in, skip login and call record_progress(stage='logged_in', auth_method='existing_session').
 {auth_order_note}{sso_line}   - If the portal requires email/password or OTP registration/sign-in:
      a) {'Use existing Vault credentials (<secret:portal_email>/<secret:portal_password>) to sign in, or fall back to OTP/Register.' if has_existing_vault_credentials else 'Prefer Google SSO or passwordless/email-OTP/magic-link, or click Register/Sign Up and create an account with <secret:portal_email> and <secret:portal_password>.'}
@@ -709,11 +758,18 @@ async def _run_agent_discover(spec: dict[str, Any]) -> dict[str, Any]:
     run_error: str | None = None
 
     try:
+        eff_disc_mode = _resolve_attempt_mode(
+            str(spec.get("mode") or "auto"),
+            attempt_vision=bool(use_vision),
+            model=str(spec.get("model") or ""),
+        )
         agent_kwargs: dict[str, Any] = {
             "task": " ".join(task_parts),
             "llm": llm,
             "browser": browser,
             "output_model_schema": BrowserDiscoveryOutput,
+            "mode": eff_disc_mode,
+            "judge": bool(spec.get("judge", False)),
         }
         if not use_vision:
             agent_kwargs["use_vision"] = False
@@ -976,6 +1032,12 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         if payload_v2_obj is not None
         else str(spec["task"])
     )
+    escalation_context = str(spec.get("escalation_context") or "").strip()
+    if escalation_context:
+        effective_task = (
+            f"[TIER-2 VISION RECOVERY CONTEXT — CONTINUE FROM CURRENT PAGE STATE WITHOUT RE-REGISTERING]\n"
+            f"{escalation_context}\n\n{effective_task}"
+        )
 
     guide = _build_strict_browser_guide(
         otp_enabled=bool(otp_broker_url and otp_bearer_token),
@@ -1102,18 +1164,34 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 await asyncio.sleep(0.4)
                 await restore_cdp_local_storage(browser, raw_state)
 
+        _install_ax_secret_guard()
         rescued_from_checkpoint = False
         input_tokens_total = 0
         cached_tokens_total = 0
         output_tokens_total = 0
-        eff_max_steps = min(int(max_steps), 12)
-        for attempt in range(1 + max_retries):
+        tier_managed = bool(spec.get("tier_managed", False))
+        tier_name = str(spec.get("tier") or "tier1").strip().lower()
+        configured_mode = str(spec.get("mode") or "auto")
+        judge_enabled = bool(spec.get("judge", False))
+        eff_max_steps = min(int(max_steps), 20 if tier_managed else 12)
+        loop_attempts = 1 if tier_managed else (1 + max_retries)
+        last_result_status = "completed"
+        for attempt in range(loop_attempts):
             if attempt > 0:
                 retry_count += 1
-            # Primary pass uses DOM text mode (use_vision=False) to save 1000-2000 tokens/step;
-            # escalate to 2-step vision recovery only if prior attempt failed on empty DOM / loop.
-            attempt_vision = bool(use_vision and attempt > 0)
-            attempt_steps = 2 if attempt_vision else eff_max_steps
+            if tier_managed:
+                attempt_vision = bool(use_vision)
+                attempt_steps = eff_max_steps
+            else:
+                # Legacy non-tiered fallback: primary pass uses DOM text mode (use_vision=False);
+                # escalate to 2-step vision recovery only if prior attempt failed on empty DOM / loop.
+                attempt_vision = bool(use_vision and attempt > 0)
+                attempt_steps = 2 if attempt_vision else eff_max_steps
+            attempt_mode = _resolve_attempt_mode(
+                configured_mode,
+                attempt_vision=attempt_vision,
+                model=str(spec.get("model") or ""),
+            )
             agent_kwargs: dict[str, Any] = {
                 "task": effective_task,
                 "llm": llm,
@@ -1122,6 +1200,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 "extend_system_message": guide,
                 "output_model_schema": BrowserUseStructuredOutput,
                 "use_vision": attempt_vision,
+                "mode": attempt_mode,
+                "judge": judge_enabled,
             }
             if sensitive_data is not None:
                 agent_kwargs["sensitive_data"] = sensitive_data
@@ -1180,6 +1260,7 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                     cost_usd += float(result.total_cost or 0.0)
 
                 result_status = str(getattr(result, "status", "completed") or "completed")
+                last_result_status = result_status
                 if result_status in {"timeout", "max_steps"} and not run_error:
                     run_error = f"Agent stopped with status={result_status}"
 
@@ -1346,6 +1427,48 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         and (True if dry_run and (structured or final_text) else submitted_flag)
     )
 
+    needs_escalation = False
+    escalation_reason: str | None = None
+    if tier_managed and tier_name == "tier1" and not success_flag:
+        non_escalatable_reasons = {
+            "captcha",
+            "prompt_injection",
+            "owner_takeover",
+            "off_domain_verify_url",
+            "robots_disallowed",
+            "llm_rate_limited",
+            "llm_unavailable",
+            "google_sso_login_required",
+            "password_signup_disabled",
+            "oauth_login",
+        }
+        if (
+            not captcha_flag
+            and not injection_flag
+            and not off_domain_flag
+            and llm_error_reason is None
+            and not bool(structured.get("requires_reciprocal_link"))
+            and (human_reason not in non_escalatable_reasons)
+        ):
+            err_low = str(run_error or "").lower()
+            if human_reason in {"unverified_dom_completion", "invalid_current_url", "placeholder_or_auth_url"}:
+                needs_escalation = True
+                escalation_reason = str(human_reason)
+                needs_human = False
+                human_reason = None
+            elif last_result_status == "max_steps" or "max_steps" in err_low:
+                needs_escalation = True
+                escalation_reason = "step_budget_exhausted"
+            elif any(tok in err_low for tok in ("empty", "no elements", "ax", "dom")):
+                needs_escalation = True
+                escalation_reason = "empty_ax_or_dom"
+            elif any(tok in err_low for tok in ("repeat", "loop", "stuck")):
+                needs_escalation = True
+                escalation_reason = "repeat_action_loop"
+            elif not needs_human:
+                needs_escalation = True
+                escalation_reason = "incomplete_submission"
+
     extracted_final = structured.get("extracted_url") or tracker.state.get("result_url") or tracker.state.get("profile_url")
     profile_final = structured.get("profile_url") or tracker.state.get("profile_url")
     return {
@@ -1354,6 +1477,8 @@ async def _execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "submitted": submitted_flag,
         "needs_human_action": needs_human,
         "human_reason": human_reason,
+        "needs_escalation": needs_escalation,
+        "escalation_reason": escalation_reason,
         "last_paused_url": (structured.get("paused_url") or last_paused_url or off_domain_url or initial_url)
         if needs_human
         else None,
