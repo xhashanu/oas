@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bs4 import BeautifulSoup
 
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
-from oas.domain.enums import BacklinkActionStatus, SiteAuthState
+from oas.domain.enums import BacklinkActionStatus, BacklinkActionType, SiteAuthState
 from oas.domain.urls import canonical_domain
 from oas.infra.http_safe import SafeHttpClient
 from oas.infra.politeness import DomainPolitenessLimiter, RobotsDisallowedError
 from oas.observability import get_logger
 from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_context_service import SharedContextService
+
+if TYPE_CHECKING:
+    from oas.infra.github_sync import GitHubSyncClient
 
 logger = get_logger(__name__)
 
@@ -49,12 +52,14 @@ class FunnelCheckerService:
         politeness: DomainPolitenessLimiter | None = None,
         shared_context: SharedContextService | None = None,
         memory_rag: MemoryRagService | None = None,
+        github_sync: GitHubSyncClient | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._http = http_client
         self._politeness = politeness
         self._shared_context = shared_context
         self._memory_rag = memory_rag
+        self._github = github_sync
 
     async def check_funnel_preflight(self, action_id: int) -> dict[str, Any]:
         """Verify target funnel URL is live and submittable before Navigator launches a browser."""
@@ -65,6 +70,10 @@ class FunnelCheckerService:
 
         target_url = str(action.get("target_url") or "").strip()
         domain = str(action.get("target_domain") or canonical_domain(target_url))
+        action_type = str(action.get("action_type") or "")
+        payload = action.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
         status_code: int | None = None
         funnel_status = "preflight_ok"
         reason = "reachable"
@@ -74,7 +83,15 @@ class FunnelCheckerService:
         is_toxic_farm = False
         robots_blocked = False
 
-        if self._politeness is not None:
+        if action_type == BacklinkActionType.GITHUB_PR.value:
+            if bool(payload.get("archived")) or bool(payload.get("disabled")):
+                funnel_status = "dead_404"
+                reason = "github_repo_archived"
+            elif payload.get("allow_forking") is False:
+                funnel_status = "github_fork_disabled"
+                reason = "github_fork_disabled"
+
+        if funnel_status == "preflight_ok" and self._politeness is not None:
             try:
                 await self._politeness.acquire(
                     target_url,
@@ -86,7 +103,7 @@ class FunnelCheckerService:
                 funnel_status = "robots_disallowed"
                 reason = str(exc)[:180]
 
-        if not robots_blocked:
+        if funnel_status == "preflight_ok" and not robots_blocked:
             try:
                 resp = await self._http.get(target_url, timeout=12.0, max_read_bytes=262_144)
                 status_code = int(resp.status_code)
@@ -109,7 +126,14 @@ class FunnelCheckerService:
                     }
                     ext_domains.discard("")
                     ext_domains.discard(canonical_domain(target_url))
-                    is_toxic_farm = bool(_TOXIC_FARM_RE.search(html[:30_000])) or len(ext_domains) > 250
+                    # Awesome-lists on GitHub/GitLab naturally link to >250 external domains
+                    is_git_curated = action_type == BacklinkActionType.GITHUB_PR.value or domain in {
+                        "github.com",
+                        "gitlab.com",
+                    }
+                    is_toxic_farm = bool(_TOXIC_FARM_RE.search(html[:30_000])) or (
+                        not is_git_curated and len(ext_domains) > 250
+                    )
                     if is_toxic_farm:
                         funnel_status = "toxic_link_farm"
                         reason = (
@@ -152,12 +176,16 @@ class FunnelCheckerService:
                     action_id,
                     status=BacklinkActionStatus.REJECTED.value,
                 )
-            # 2) CAPTCHA/Turnstile parks ONLY the action in needs_human_action (never block whole domain)
-            elif funnel_status == "captcha_required":
+            # 2) CAPTCHA/Turnstile or disabled GitHub forking parks ONLY the action in needs_human_action
+            elif funnel_status in {"captcha_required", "github_fork_disabled"}:
                 updated = await uow.backlinks.update_fields(
                     action_id,
                     status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
-                    needs_human_reason="captcha_wall_detected",
+                    needs_human_reason=(
+                        "captcha_wall_detected"
+                        if funnel_status == "captcha_required"
+                        else "github_fork_disabled"
+                    ),
                 )
             # 3) Confirmed toxic link farm rejects action AND blocks TargetDomain
             elif funnel_status == "toxic_link_farm":

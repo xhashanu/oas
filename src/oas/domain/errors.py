@@ -31,6 +31,23 @@ class PolicyDeniedError(OASError):
         super().__init__(f"[{code}] {reason}")
 
 
+class GitHubPermissionError(PolicyDeniedError):
+    """Raised when GitHub rejects a fork/PR operation due to token scopes or repo policy."""
+
+    def __init__(
+        self,
+        code: str,
+        reason: str,
+        *,
+        repo_slug: str | None = None,
+        default_branch: str | None = None,
+        status_code: int = 403,
+    ) -> None:
+        self.repo_slug = repo_slug
+        self.default_branch = default_branch
+        super().__init__(code=code, reason=reason, status_code=status_code)
+
+
 class QuietHoursError(PolicyDeniedError):
     """Raised when sending is deferred due to configured recipient quiet hours."""
 

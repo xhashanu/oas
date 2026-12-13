@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
@@ -36,6 +37,7 @@ from oas.domain.enums import (
 from oas.domain.errors import (
     ConflictError,
     ExternalRateLimitError,
+    GitHubPermissionError,
     LlmUnavailableError,
     NotFoundError,
     PolicyDeniedError,
@@ -1761,6 +1763,10 @@ class BacklinkFunnelService:
                             "contributing_excerpt": repo_meta.get("contributing_excerpt"),
                             "readme_excerpt": repo_meta.get("target_file_excerpt"),
                             "stars": repo_meta.get("stars"),
+                            "default_branch": repo_meta.get("default_branch"),
+                            "archived": bool(repo_meta.get("archived", False)),
+                            "disabled": bool(repo_meta.get("disabled", False)),
+                            "allow_forking": repo_meta.get("allow_forking", True),
                         },
                     }
                 )
@@ -3362,23 +3368,52 @@ class BacklinkFunnelService:
             if not entry_md:
                 raise ValidationError("GitHub PR payload missing entry_markdown")
 
-            inspected = await self._github.inspect_external_repo(slug, target_file=file_path)
-            existing_content = str(inspected.get("target_file_full") or "")
-            if self._settings.site_domain.lower() in existing_content.lower():
-                updated_content = existing_content
-            else:
-                updated_content = existing_content.rstrip() + f"\n{entry_md}\n"
+            try:
+                inspected = await self._github.inspect_external_repo(slug, target_file=file_path)
+                default_branch = str(inspected.get("default_branch") or payload.get("default_branch") or "main")
+                if bool(inspected.get("archived")) or bool(inspected.get("disabled")):
+                    raise GitHubPermissionError(
+                        "GITHUB_REPO_ARCHIVED",
+                        f"Repository '{slug}' is archived or disabled",
+                        repo_slug=slug,
+                        default_branch=default_branch,
+                    )
+                if inspected.get("allow_forking") is False:
+                    raise GitHubPermissionError(
+                        "GITHUB_FORK_DISABLED",
+                        f"Repository '{slug}' has disabled forking",
+                        repo_slug=slug,
+                        default_branch=default_branch,
+                    )
+                existing_content = str(inspected.get("target_file_full") or "")
+                if self._settings.site_domain.lower() in existing_content.lower():
+                    updated_content = existing_content
+                else:
+                    updated_content = existing_content.rstrip() + f"\n{entry_md}\n"
 
-            pr_res = await self._github.open_external_awesome_pr(
-                repo_slug=slug,
-                branch_name=branch_name,
-                file_path=file_path,
-                updated_content=updated_content,
-                commit_message=str(payload.get("pr_title") or f"Add {self._settings.site_name}"),
-                pr_title=str(payload.get("pr_title") or f"Add {self._settings.site_name}"),
-                pr_body=str(payload.get("pr_body") or f"Add {self._settings.site_name}"),
-                draft=bool(payload.get("draft", True)),
-            )
+                pr_res = await self._github.open_external_awesome_pr(
+                    repo_slug=slug,
+                    branch_name=branch_name,
+                    file_path=file_path,
+                    updated_content=updated_content,
+                    commit_message=str(payload.get("pr_title") or f"Add {self._settings.site_name}"),
+                    pr_title=str(payload.get("pr_title") or f"Add {self._settings.site_name}"),
+                    pr_body=str(payload.get("pr_body") or f"Add {self._settings.site_name}"),
+                    draft=bool(payload.get("draft", True)),
+                )
+            except ExternalRateLimitError:
+                raise
+            except (GitHubPermissionError, PolicyDeniedError, ValidationError, httpx.HTTPStatusError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
+                    raise
+                return await self._handle_github_pr_execution_block(
+                    action=action,
+                    payload=payload,
+                    slug=slug,
+                    file_path=file_path,
+                    exc=exc,
+                    now=now,
+                )
 
             async with self._uow_factory() as uow:
                 await uow.prs.upsert_pr(
@@ -3993,6 +4028,11 @@ class BacklinkFunnelService:
                 )
             candidates = [*failed_rows, *approved_rows]
 
+        paused_funnels: set[str] = set()
+        if not action_ids and not funnel:
+            async with self._uow_factory() as uow:
+                paused_funnels = await self._active_paused_funnels_in_uow(uow)
+
         retried_ids: list[int] = []
         executed_count = 0
         errors: list[dict[str, Any]] = []
@@ -4000,6 +4040,8 @@ class BacklinkFunnelService:
 
         for row in candidates:
             aid = int(row["id"])
+            if paused_funnels and str(row.get("funnel") or "") in paused_funnels:
+                continue
             try:
                 if row["status"] == BacklinkActionStatus.FAILED.value:
                     async with self._uow_factory() as uow:
@@ -4332,8 +4374,19 @@ class BacklinkFunnelService:
             now_exec = utcnow()
             day_slot = now_exec.strftime("%Y%m%d")
             async with self._uow_factory() as uow:
+                paused_funnels = await self._active_paused_funnels_in_uow(uow)
                 for idx, row in enumerate(approved_rows[: max(5, limit_per_funnel)]):
                     aid = int(row["id"])
+                    if str(row.get("funnel") or "") in paused_funnels:
+                        continue
+                    if str(row.get("funnel_check_status") or "") in {
+                        "dead_404",
+                        "blocked",
+                        "robots_disallowed",
+                        "toxic_link_farm",
+                        "github_fork_disabled",
+                    }:
+                        continue
                     try:
                         await uow.jobs.enqueue(
                             job_type="backlink_execute_action",
@@ -4726,3 +4779,117 @@ class BacklinkFunnelService:
             "outcome": outcome_norm,
             "action": (await self._enrich_actions([updated]))[0] if updated else None,
         }
+
+    @staticmethod
+    async def _active_paused_funnels_in_uow(uow: Any) -> set[str]:
+        entries = await uow.agents.list_context_entries(categories=["funnel_cooldown"], limit=25)
+        paused: set[str] = set()
+        for entry in entries:
+            try:
+                parsed = json.loads(entry.get("payload_json") or "{}")
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("funnel"):
+                paused.add(str(parsed["funnel"]))
+        return paused
+
+    async def _handle_github_pr_execution_block(
+        self,
+        *,
+        action: dict[str, Any],
+        payload: dict[str, Any],
+        slug: str,
+        file_path: str,
+        exc: Exception,
+        now: Any,
+    ) -> dict[str, Any]:
+        """Transition blocked GitHub PR actions out of 'approved' so Atlas/workers never retry-loop."""
+        action_id = int(action["id"])
+        default_branch = (
+            getattr(exc, "default_branch", None)
+            or str(payload.get("default_branch") or "main")
+        )
+        clean_file = file_path.lstrip("/")
+        manual_edit_url = f"https://github.com/{slug}/edit/{default_branch}/{clean_file}"
+
+        err_code = str(getattr(exc, "code", "") or "")
+        http_status = (
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        )
+        is_unavailable = err_code == "GITHUB_REPO_ARCHIVED" or http_status in {404, 410}
+
+        if is_unavailable:
+            new_status = BacklinkActionStatus.REJECTED.value
+            reason_key = "github_repo_unavailable"
+            paused_url = None
+        else:
+            new_status = BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
+            if err_code == "GITHUB_FORK_FORBIDDEN" or http_status == 403:
+                reason_key = "github_fork_forbidden"
+            elif err_code == "GITHUB_FORK_DISABLED":
+                reason_key = "github_fork_disabled"
+            else:
+                reason_key = "github_pr_manual_required"
+            paused_url = manual_edit_url
+
+        updated_payload = {
+            **payload,
+            "manual_edit_url": manual_edit_url,
+            "fork_error": str(exc)[:300],
+        }
+        async with self._uow_factory() as uow:
+            updated = await uow.backlinks.update_fields(
+                action_id,
+                status=new_status,
+                needs_human_reason=reason_key[:80],
+                last_paused_url=paused_url,
+                payload_json=json.dumps(updated_payload),
+            )
+            await uow.backlinks.append_log(
+                action_id,
+                {
+                    "event": "github_pr_blocked",
+                    "status": new_status,
+                    "reason": reason_key,
+                    "error": str(exc)[:300],
+                    "manual_edit_url": manual_edit_url,
+                },
+            )
+            if reason_key == "github_fork_forbidden":
+                paused_funnels = await self._active_paused_funnels_in_uow(uow)
+                if BacklinkFunnel.GITHUB_AWESOME.value not in paused_funnels:
+                    await uow.agents.add_context_entry(
+                        author_agent_slug="forge",
+                        category="funnel_cooldown",
+                        entity_type="backlink_action",
+                        entity_id=action_id,
+                        summary_text=(
+                            "Paused automated github_awesome PR execution for 24h: GitHub token "
+                            "returned 403 on /forks (use a classic PAT with public_repo scope)."
+                        ),
+                        payload_json=json.dumps(
+                            {
+                                "funnel": BacklinkFunnel.GITHUB_AWESOME.value,
+                                "reason": "github_fork_forbidden",
+                            }
+                        ),
+                        importance=9,
+                        expires_at=now + timedelta(hours=24),
+                    )
+                    await uow.outbox.emit(
+                        "telegram.alert",
+                        {
+                            "severity": "warning",
+                            "title": "GitHub Awesome PRs Paused (403 Forbidden on /forks)",
+                            "details": (
+                                f"Action #{action_id} ({slug}) moved to Human Gate. "
+                                "Update OAS_GITHUB_TOKEN to a classic PAT with 'public_repo' scope "
+                                "to re-enable automatic forks."
+                            ),
+                        },
+                    )
+            await uow.outbox.emit(
+                "ws.broadcast",
+                {"type": "backlink_action.updated", "payload": updated},
+            )
+        return (await self._enrich_actions([updated]))[0] if updated else action

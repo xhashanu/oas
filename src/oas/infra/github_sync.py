@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 from datetime import datetime
@@ -9,13 +10,30 @@ from typing import Any
 
 import httpx
 
-from oas.domain.errors import ExternalRateLimitError, ValidationError
+from oas.domain.errors import ExternalRateLimitError, GitHubPermissionError, ValidationError
 
 _ISSUE_REF_RE = re.compile(
     r"\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+#(\d+)\b",
     re.IGNORECASE,
 )
 _OAS_BUG_ID_RE = re.compile(r"OAS Bug ID:\s*#(\d+)\b", re.IGNORECASE)
+
+
+def _extract_github_error_message(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"])
+    except ValueError:
+        pass
+    return resp.text[:300]
+
+
+def _github_retry_after_seconds(resp: httpx.Response, default: int = 600) -> int:
+    raw = resp.headers.get("Retry-After")
+    if raw and raw.isdigit():
+        return max(60, min(3600, int(raw)))
+    return default
 
 
 def _parse_github_dt(raw: str | None) -> datetime | None:
@@ -289,13 +307,30 @@ class GitHubSyncClient:
         close_after = self._http is None
         try:
             resp = await client.request(method, url, headers=headers, params=params, json=json_body)
-            if resp.status_code in {403, 429} and "rate limit" in resp.text.lower():
+            detail_msg = _extract_github_error_message(resp) if resp.status_code >= 400 else ""
+            if resp.status_code in {403, 429} and (
+                "rate limit" in detail_msg.lower()
+                or resp.headers.get("X-RateLimit-Remaining") == "0"
+            ):
                 raise ExternalRateLimitError(
-                    f"GitHub API rate limit exceeded ({resp.status_code})",
-                    retry_after_seconds=600,
+                    f"GitHub API rate limit exceeded ({resp.status_code}): {detail_msg}",
+                    retry_after_seconds=_github_retry_after_seconds(resp),
                 )
             if allow_statuses and resp.status_code in allow_statuses:
                 return resp
+            if resp.status_code == 403:
+                msg_low = detail_msg.lower()
+                if "fork" in msg_low and "disabled" in msg_low:
+                    err_code = "GITHUB_FORK_DISABLED"
+                elif path == "/forks" or "personal access token" in msg_low or "accessible" in msg_low:
+                    err_code = "GITHUB_FORK_FORBIDDEN"
+                else:
+                    err_code = "GITHUB_API_FORBIDDEN"
+                raise GitHubPermissionError(
+                    err_code,
+                    f"GitHub API 403 Forbidden for {clean_repo}{path}: {detail_msg or 'Forbidden'}",
+                    repo_slug=clean_repo,
+                )
             resp.raise_for_status()
             return resp
         finally:
@@ -348,6 +383,9 @@ class GitHubSyncClient:
             "default_branch": default_branch,
             "stars": int(meta.get("stargazers_count") or 0),
             "description": str(meta.get("description") or ""),
+            "archived": bool(meta.get("archived")),
+            "disabled": bool(meta.get("disabled")),
+            "allow_forking": meta.get("allow_forking", True),
             "contributing_excerpt": contributing_text,
             "target_file": target_file,
             "target_file_sha": readme_sha,
@@ -372,30 +410,62 @@ class GitHubSyncClient:
             raise ValidationError("Branch name cannot be main or master")
 
         meta_resp = await self._request_absolute_repo("GET", repo_slug, "")
-        default_branch = str(meta_resp.json().get("default_branch") or "main")
+        meta = meta_resp.json()
+        default_branch = str(meta.get("default_branch") or "main")
+        if bool(meta.get("archived")) or bool(meta.get("disabled")):
+            raise GitHubPermissionError(
+                "GITHUB_REPO_ARCHIVED",
+                f"Repository '{repo_slug}' is archived or disabled and cannot accept PRs",
+                repo_slug=repo_slug,
+                default_branch=default_branch,
+            )
+        if meta.get("allow_forking") is False:
+            raise GitHubPermissionError(
+                "GITHUB_FORK_DISABLED",
+                f"Repository '{repo_slug}' has disabled forking",
+                repo_slug=repo_slug,
+                default_branch=default_branch,
+            )
 
         ref_resp = await self._request_absolute_repo(
             "GET", repo_slug, f"/git/ref/heads/{default_branch}"
         )
         base_sha = str(ref_resp.json()["object"]["sha"])
 
-        fork_resp = await self._request_absolute_repo(
-            "POST", repo_slug, "/forks", json_body={}, allow_statuses={200, 201, 202}
-        )
+        try:
+            fork_resp = await self._request_absolute_repo(
+                "POST", repo_slug, "/forks", json_body={}, allow_statuses={200, 201, 202}
+            )
+        except GitHubPermissionError as exc:
+            raise GitHubPermissionError(
+                exc.code,
+                exc.reason,
+                repo_slug=repo_slug,
+                default_branch=default_branch,
+                status_code=exc.status_code,
+            ) from exc
         fork_data = fork_resp.json()
         fork_full_name = str(fork_data.get("full_name") or "")
         fork_owner = str((fork_data.get("owner") or {}).get("login") or "")
         if not fork_full_name or not fork_owner:
             raise ValidationError("GitHub fork response missing owner/full_name")
 
-        # Create branch on fork (ignore 422 if branch already exists)
-        await self._request_absolute_repo(
-            "POST",
-            fork_full_name,
-            "/git/refs",
-            json_body={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
-            allow_statuses={201, 422},
-        )
+        # Create branch on fork (ignore 422 if branch already exists; retry briefly if async 202 fork is initializing)
+        for attempt in range(3):
+            try:
+                await self._request_absolute_repo(
+                    "POST",
+                    fork_full_name,
+                    "/git/refs",
+                    json_body={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+                    allow_statuses={201, 422},
+                )
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {404, 409} and attempt < 2:
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
 
         # Resolve current file SHA on fork branch
         clean_file = file_path.lstrip("/")

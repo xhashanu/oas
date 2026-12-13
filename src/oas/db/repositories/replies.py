@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 
 from oas.db.models import EmailSent, Prospect, Reply, utcnow
 from oas.db.repositories.base import BaseRepository
@@ -97,10 +98,27 @@ class ReplyRepository(BaseRepository):
         stmt = select(func.count(Reply.id)).where(Reply.status.in_(["new", "triaged"]))
         return int((await self.session.execute(stmt)).scalar_one() or 0)
 
-    async def count_since(self, since: datetime, classification: str | None = None) -> int:
+    async def count_since(
+        self,
+        since: datetime,
+        classification: str | None = None,
+        *,
+        exclude_classifications: Sequence[str] | None = None,
+        exclude_uncorrelated_other: bool = False,
+    ) -> int:
         filters: list[Any] = [Reply.received_at >= since]
         if classification:
             filters.append(Reply.classification == classification)
+        if exclude_classifications:
+            filters.append(Reply.classification.notin_(list(exclude_classifications)))
+        if exclude_uncorrelated_other:
+            filters.append(
+                or_(
+                    Reply.classification != "other",
+                    Reply.email_sent_id.is_not(None),
+                    Reply.prospect_id.is_not(None),
+                )
+            )
         stmt = select(func.count(Reply.id)).where(*filters)
         return int((await self.session.execute(stmt)).scalar_one() or 0)
 

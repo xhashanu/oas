@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { CheckCheck, RefreshCw } from "lucide-react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -46,6 +46,7 @@ export function JobsView({
   const [status, setStatus] = useState("all");
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [selectedJob, setSelectedJob] = useState<JobItem | null>(null);
+  const [reconciling, setReconciling] = useState(false);
 
   const load = async () => {
     try {
@@ -92,6 +93,24 @@ export function JobsView({
     }
   };
 
+  const reconcileAll = async () => {
+    setReconciling(true);
+    try {
+      const res = await api.reconcileJobs({
+        include_all_failed_jobs: true,
+        acknowledge_tasks: true,
+      });
+      onNotify(
+        `Reconciled ${res.summary.jobs_cleared} job(s), ${res.summary.drafts_reconciled} draft(s), ${res.summary.backlinks_reconciled} backlink(s), ${res.summary.tasks_acknowledged} task(s)`
+      );
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Reconciliation failed", "error");
+    } finally {
+      setReconciling(false);
+    }
+  };
+
   const formattedLogs =
     selectedJob?.logs && selectedJob.logs.length > 0
       ? selectedJob.logs
@@ -113,14 +132,24 @@ export function JobsView({
                   Inspect worker queues, retry dead-letter tasks, or review job execution logs
                 </Text>
               </VStack>
-              <Button
-                variant="ghost"
-                size="sm"
-                isIconOnly
-                label="Refresh jobs"
-                icon={<RefreshCw className="w-3.5 h-3.5" />}
-                onClick={() => void load()}
-              />
+              <HStack gap={2} align="center">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<CheckCheck className="w-3.5 h-3.5" />}
+                  label={reconciling ? "Reconciling..." : "Reconcile & Clear Errors"}
+                  isDisabled={reconciling}
+                  onClick={() => void reconcileAll()}
+                />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  isIconOnly
+                  label="Refresh jobs"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  onClick={() => void load()}
+                />
+              </HStack>
             </HStack>
           </LayoutHeader>
         )
@@ -129,15 +158,25 @@ export function JobsView({
         <LayoutContent padding={0}>
           <VStack gap={4}>
             {embedded && (
-              <HStack justify="between" align="center">
+              <HStack justify="between" align="center" wrap="wrap" gap={2}>
                 <Heading level={3}>Background Job Queue</Heading>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<RefreshCw className="w-3.5 h-3.5" />}
-                  label="Refresh Jobs"
-                  onClick={() => void load()}
-                />
+                <HStack gap={2} align="center">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<CheckCheck className="w-3.5 h-3.5" />}
+                    label={reconciling ? "Reconciling..." : "Reconcile & Clear Errors"}
+                    isDisabled={reconciling}
+                    onClick={() => void reconcileAll()}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<RefreshCw className="w-3.5 h-3.5" />}
+                    label="Refresh Jobs"
+                    onClick={() => void load()}
+                  />
+                </HStack>
               </HStack>
             )}
             <TabList value={status} onChange={setStatus} size="sm" hasDivider>

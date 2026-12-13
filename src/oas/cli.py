@@ -25,8 +25,10 @@ from oas.observability import configure_logging, get_logger
 app = typer.Typer(name="oas", help="OAS v2.0 Autonomous Multi-Agent & Workspace Host CLI")
 db_app = typer.Typer(name="db", help="Database migrations, seeding, and key generation")
 config_app = typer.Typer(name="config", help="Inspect and update DB-backed OAS runtime config")
+ops_app = typer.Typer(name="ops", help="Operational remediation and maintenance commands")
 app.add_typer(db_app, name="db")
 app.add_typer(config_app, name="config")
+app.add_typer(ops_app, name="ops")
 
 DEFAULT_SEED_QUERIES: list[tuple[str, str, int]] = [
     ('intitle:"resources" "unit conversion" site:.edu', "broken_link", 80),
@@ -380,6 +382,54 @@ def config_set(
 
     out = asyncio.run(_run())
     typer.echo(json.dumps({key: out.get(key)}, indent=2))
+
+
+@ops_app.command("reconcile")
+def ops_reconcile(
+    apply: bool = typer.Option(
+        False,
+        "--apply/--dry-run",
+        help="Apply reconciliation changes (default: dry-run preview)",
+    ),
+    all_failed_jobs: bool = typer.Option(
+        True,
+        "--all-failed-jobs/--only-matched-jobs",
+        help="Clear all failed/dead-letter jobs after domain state reconciliation",
+    ),
+    ack_tasks: bool = typer.Option(
+        True,
+        "--ack-tasks/--no-ack-tasks",
+        help="Acknowledge historical failed AgentTask rows as resolved_failed",
+    ),
+) -> None:
+    """Reconcile failed/dead-letter jobs, wedged drafts, blocked GitHub PR actions, and failed tasks."""
+    import asyncio
+    import json
+
+    from oas.config import get_settings
+    from oas.db.engine import create_db_engine, create_session_factory
+    from oas.db.uow import make_uow_factory
+    from oas.services.job_service import JobService
+
+    async def _run() -> dict[str, object]:
+        settings = get_settings()
+        engine = create_db_engine(settings.database_url)
+        try:
+            uow_factory = make_uow_factory(create_session_factory(engine))
+            service = JobService(uow_factory)
+            return await service.reconcile_errors(
+                dry_run=not apply,
+                include_all_failed_jobs=all_failed_jobs,
+                acknowledge_tasks=ack_tasks,
+                actor_id="cli:ops",
+                actor_scope="ops",
+                correlation_id="cli-ops-reconcile",
+            )
+        finally:
+            await engine.dispose()
+
+    result = asyncio.run(_run())
+    typer.echo(json.dumps(result, indent=2, default=str))
 
 
 @app.command("dev")

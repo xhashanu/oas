@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Brain, FileText, Play, RefreshCw, RotateCcw, Send, Trash2, TrendingUp, Users } from "lucide-react";
+import { Bot, Brain, CheckCheck, FileText, Play, RefreshCw, RotateCcw, Send, Trash2, TrendingUp, Users } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -87,6 +87,7 @@ export function OfficeRoomView({
   const [rollingBackId, setRollingBackId] = useState<number | null>(null);
   const [sendingBrief, setSendingBrief] = useState(false);
   const [loggingReport, setLoggingReport] = useState(false);
+  const [reconcilingErrors, setReconcilingErrors] = useState(false);
   const [reportNote, setReportNote] = useState("");
   const [sendReportTelegram, setSendReportTelegram] = useState(false);
   const [showFullReportMd, setShowFullReportMd] = useState(false);
@@ -267,6 +268,24 @@ export function OfficeRoomView({
     }
   }
 
+  async function handleReconcileErrors() {
+    setReconcilingErrors(true);
+    try {
+      const res = await api.reconcileJobs({
+        include_all_failed_jobs: true,
+        acknowledge_tasks: true,
+      });
+      onNotify(
+        `Reconciled ${res.summary.jobs_cleared} job(s), ${res.summary.drafts_reconciled} draft(s), ${res.summary.backlinks_reconciled} backlink(s), ${res.summary.tasks_acknowledged} task(s)`
+      );
+      await loadOffice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Reconciliation failed", "error");
+    } finally {
+      setReconcilingErrors(false);
+    }
+  }
+
   if (loading && !state) {
     return <LoadingState text="Loading OAS Office Room..." />;
   }
@@ -419,6 +438,16 @@ export function OfficeRoomView({
                         variant="ghost"
                         onClick={() => setShowFullReportMd((v) => !v)}
                       />
+                      {totalErrorCount > 0 && (
+                        <Button
+                          label={reconcilingErrors ? "Reconciling..." : "Reconcile & Clear Errors"}
+                          icon={<Icon icon={CheckCheck} size="xsm" />}
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={reconcilingErrors}
+                          onClick={() => void handleReconcileErrors()}
+                        />
+                      )}
                       <Button
                         label={loggingReport ? "Logging..." : "Log & Report"}
                         icon={<Icon icon={FileText} size="xsm" />}
@@ -442,6 +471,14 @@ export function OfficeRoomView({
                       }
                     />
                   )}
+                  {(briefReport.metrics.alerts?.length ?? 0) > 0 && (
+                    <Banner
+                      status="warning"
+                      container="section"
+                      title="Operational Configuration & Safeguard Alerts"
+                      description={briefReport.metrics.alerts?.join(" · ")}
+                    />
+                  )}
 
                   <Grid columns={{ minWidth: 165, max: 4 }} gap={2}>
                     <Section variant="muted" padding={3}>
@@ -462,7 +499,10 @@ export function OfficeRoomView({
                           {briefReport.metrics.verified_live_backlinks} live links · {briefReport.metrics.links_won_7d} won
                         </Text>
                         <Text type="supporting" color="secondary">
-                          {briefReport.metrics.emails_sent_7d} sent · {briefReport.metrics.pending_human_verifications} human gate
+                          {briefReport.metrics.emails_sent_7d} sent ·{" "}
+                          {briefReport.metrics.pending_human_browser !== undefined
+                            ? `${briefReport.metrics.pending_human_browser} browser / ${briefReport.metrics.pending_human_manual ?? 0} manual`
+                            : `${briefReport.metrics.pending_human_verifications} human gate`}
                         </Text>
                       </VStack>
                     </Section>

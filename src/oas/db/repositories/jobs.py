@@ -354,6 +354,25 @@ class JobRepository(BaseRepository):
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return self._model_to_dict(row) if row is not None else None
 
+    async def cancel_terminal_error_job(
+        self, job_id: int, *, result_json: str
+    ) -> dict[str, Any] | None:
+        """Archive a failed or dead_letter job as cancelled while preserving result metadata."""
+        stmt = (
+            update(JobQueue)
+            .where(JobQueue.id == job_id, JobQueue.status.in_(["failed", "dead_letter"]))
+            .values(
+                status="cancelled",
+                completed_at=utcnow(),
+                lease_expires_at=None,
+                claimed_by=None,
+                result_json=result_json,
+            )
+            .returning(JobQueue)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return self._model_to_dict(row) if row is not None else None
+
     async def cancel_queued_send_jobs_for_drafts(self, draft_ids: list[int]) -> int:
         """Cancel queued send_email jobs whose payload references any cancelled draft_id."""
         if not draft_ids:
@@ -394,6 +413,28 @@ class JobRepository(BaseRepository):
             except ValueError:
                 continue
             if payload.get("account_id") == account_id:
+                return True
+        return False
+
+    async def has_active_send_job_for_draft(
+        self,
+        draft_id: int,
+        *,
+        statuses: tuple[str, ...] = ("queued", "running"),
+    ) -> bool:
+        import json
+
+        stmt = select(JobQueue).where(
+            JobQueue.job_type == "send_email",
+            JobQueue.status.in_(list(statuses)),
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        for job in rows:
+            try:
+                payload = json.loads(job.payload_json)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and payload.get("draft_id") == draft_id:
                 return True
         return False
 

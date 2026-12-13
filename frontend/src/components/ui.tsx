@@ -58,6 +58,7 @@ const BADGE_VARIANT_MAP: Record<string, BadgeVariant> = {
   bounced: "error",
   suppressed: "error",
   failed: "error",
+  resolved_failed: "neutral",
   dead_letter: "error",
   paused: "neutral",
   cancelled: "neutral",

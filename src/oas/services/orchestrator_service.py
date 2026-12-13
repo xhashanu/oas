@@ -502,8 +502,13 @@ class OrchestratorService:
                     if act.get("status") != "pending_approval":
                         continue
                     fn_name = str(act.get("funnel") or "")
+                    dom = str(act.get("target_domain") or "").lower()
+                    if dom in blocked_domains or fn_name in paused_funnels:
+                        continue
                     fstatus = act.get("funnel_check_status")
                     if fn_name in _BROWSER_FUNNELS and fstatus != "preflight_ok":
+                        continue
+                    if fstatus in {"dead_404", "blocked", "robots_disallowed", "toxic_link_farm", "github_fork_disabled"}:
                         continue
                     aid = int(act["id"])
                     try:
@@ -781,6 +786,7 @@ class OrchestratorService:
         await self._shared_context.set_agent_status(
             slug, status="working", current_task_id=task_id, current_activity=task["title"]
         )
+        active_cycle_id: int | None = None
         try:
             input_data = json.loads(task.get("input_json") or "{}")
             output: dict[str, Any] = {"summary": "completed"}
@@ -799,10 +805,11 @@ class OrchestratorService:
                 aimed_result: dict[str, Any],
                 page_url: str | None = None,
             ) -> dict[str, Any] | None:
+                nonlocal active_cycle_id
                 if self._closed_loop is None:
                     return None
                 try:
-                    return await self._closed_loop.start_cycle(
+                    started = await self._closed_loop.start_cycle(
                         task_id=task_id,
                         agent_slug=slug,
                         channel=channel,
@@ -814,6 +821,9 @@ class OrchestratorService:
                         iteration=iteration,
                         parent_cycle_id=parent_cycle_id,
                     )
+                    if started and started.get("id"):
+                        active_cycle_id = int(started["id"])
+                    return started
                 except ConflictError as exc:
                     logger.info("closed_loop_cycle_locked", slug=slug, entity_id=entity_id, reason=str(exc))
                     return {"locked": True, "reason": str(exc)}
@@ -962,8 +972,13 @@ class OrchestratorService:
                                 st = str(exec_res.get("status") or "")
                                 await self._closed_loop.record_gained_result(
                                     int(cycle["id"]),
-                                    gained_result={"status": st, "result_url": exec_res.get("result_url")},
-                                    immediate_failure=(st == "failed"),
+                                    gained_result={
+                                        "status": st,
+                                        "result_url": exec_res.get("result_url"),
+                                        "needs_human_reason": exec_res.get("needs_human_reason"),
+                                    },
+                                    needs_human_browser=(st == "needs_human_action"),
+                                    immediate_failure=(st in {"failed", "rejected"}),
                                     delayed_days=3 if st in {"submitted", "verified_live"} else None,
                                 )
                 else:
@@ -1277,6 +1292,16 @@ class OrchestratorService:
                                         )
                                 except Exception as exc:
                                     db_patch_res = {"error": str(exc)[:180]}
+                                    if self._closed_loop is not None:
+                                        await self._closed_loop.record_gained_result(
+                                            int(cycle["id"]),
+                                            gained_result=db_patch_res,
+                                            drawback={
+                                                "reason_code": "db_patch_failed",
+                                                "blocking_factor": type(exc).__name__,
+                                            },
+                                            immediate_failure=True,
+                                        )
 
                 output = {
                     "seo_audits": seo_res,
@@ -1319,19 +1344,19 @@ class OrchestratorService:
                     p_slug = urlparse(p_url).path.strip("/") or "home"
                     if p_slug == "home" or "." in p_slug.rsplit("/", 1)[-1]:
                         continue
-                    cycle = await _start_tracked_cycle(
-                        channel="onpage_seo",
-                        entity_type="tool_slug",
-                        entity_id=p_slug,
-                        aimed_result={"min_geo_score": 80, "valid_schema": True},
-                        page_url=p_url,
-                    )
-                    if cycle and cycle.get("locked"):
-                        continue
                     if (
                         cfg_runtime.autonomy_tier == AutonomyTier.FULL_AUTOPILOT
                         and self._container.toolbox24_db.is_configured
                     ):
+                        cycle = await _start_tracked_cycle(
+                            channel="onpage_seo",
+                            entity_type="tool_slug",
+                            entity_id=p_slug,
+                            aimed_result={"min_geo_score": 80, "valid_schema": True},
+                            page_url=p_url,
+                        )
+                        if cycle and cycle.get("locked"):
+                            continue
                         pretty = p_slug.replace("-", " ").title()
                         schema_obj = {
                             "@context": "https://schema.org",
@@ -1367,6 +1392,16 @@ class OrchestratorService:
                             fixed_pages.append({"slug": p_slug, "patch": patch_res, "dom_ok": dom_ok.get("ok")})
                         except Exception as exc:
                             fixed_pages.append({"slug": p_slug, "error": str(exc)[:140]})
+                            if self._closed_loop is not None and cycle and cycle.get("id"):
+                                await self._closed_loop.record_gained_result(
+                                    int(cycle["id"]),
+                                    gained_result={"error": str(exc)[:140]},
+                                    drawback={
+                                        "reason_code": "nova_db_patch_failed",
+                                        "blocking_factor": type(exc).__name__,
+                                    },
+                                    immediate_failure=True,
+                                )
                     else:
                         try:
                             pr_res = await executor.execute(
@@ -1414,6 +1449,19 @@ class OrchestratorService:
                 await uow.commit()
             raise
         except Exception as exc:
+            if self._closed_loop is not None and active_cycle_id is not None:
+                try:
+                    await self._closed_loop.record_gained_result(
+                        active_cycle_id,
+                        gained_result={"error": str(exc)[:240]},
+                        drawback={
+                            "reason_code": "task_execution_error",
+                            "blocking_factor": type(exc).__name__,
+                        },
+                        immediate_failure=True,
+                    )
+                except Exception:
+                    pass
             async with self._uow_factory() as uow:
                 await uow.agents.update_task_status(
                     task_id, status="failed", error_message=str(exc)[:500]

@@ -137,3 +137,27 @@ async def reject_pending_pr_job(
         actor_scopes=principal.scopes,
         correlation_id=corr_id,
     )
+
+
+class ReconcileJobsRequest(BaseModel):
+    dry_run: bool = False
+    include_all_failed_jobs: bool = True
+    acknowledge_tasks: bool = True
+
+
+@router.post("/reconcile")
+async def reconcile_job_errors(
+    request: Request,
+    body: ReconcileJobsRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    req = body or ReconcileJobsRequest()
+    return await get_container(request).jobs.reconcile_errors(
+        dry_run=req.dry_run,
+        include_all_failed_jobs=req.include_all_failed_jobs,
+        acknowledge_tasks=req.acknowledge_tasks,
+        actor_id=principal.sub,
+        actor_scope="dashboard:write",
+        correlation_id=corr_id,
+    )

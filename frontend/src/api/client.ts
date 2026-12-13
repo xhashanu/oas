@@ -1261,6 +1261,24 @@ export const api = {
   getJobDetail: (id: number) => request<JobItem>(`/jobs/${id}`),
   retryJob: (id: number) => request<JobItem>(`/jobs/${id}/retry`, { method: "POST" }),
   cancelJob: (id: number) => request<JobItem>(`/jobs/${id}/cancel`, { method: "POST" }),
+  reconcileJobs: (body?: { dry_run?: boolean; include_all_failed_jobs?: boolean; acknowledge_tasks?: boolean }) =>
+    request<{
+      dry_run: boolean;
+      reconciled_jobs: Array<{ job_id: number; job_type: string; previous_status: string; reason: string }>;
+      cancelled_job_ids: number[];
+      reconciled_draft_ids: number[];
+      reconciled_backlink_ids: number[];
+      added_cooldown_funnels: string[];
+      acknowledged_task_ids: number[];
+      closed_cycle_ids: number[];
+      summary: {
+        jobs_cleared: number;
+        drafts_reconciled: number;
+        backlinks_reconciled: number;
+        tasks_acknowledged: number;
+        cycles_closed: number;
+      };
+    }>("/jobs/reconcile", { method: "POST", body: JSON.stringify(body ?? {}) }),
 
   listWorkspaces: () => request<{ workspaces: WorkspaceAccount[] }>("/workspaces"),
   createOAuthWorkspace: (body: {
@@ -2340,6 +2358,11 @@ export const api = {
     request<Record<string, unknown>>(`/agents/orchestrator/tick?force=${force}`, {
       method: "POST",
     }),
+  reconcileAgentTasks: (body?: { dry_run?: boolean; task_ids?: number[]; include_jobs?: boolean }) =>
+    request<Record<string, unknown>>("/agents/tasks/reconcile", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
 
   delegateAgentTask: (
     slug: string,
@@ -3167,6 +3190,10 @@ export interface OfficeBriefReportMetrics {
   queued_tasks_count: number;
   failed_tasks_count: number;
   failed_jobs_count: number;
+  pending_human_browser?: number;
+  pending_human_manual?: number;
+  offpage_keeps?: number;
+  alerts?: string[];
 }
 
 export interface OfficeBriefTaskErrorItem {

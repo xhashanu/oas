@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from oas.config import Settings
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
-from oas.domain.enums import ReplyClassification
+from oas.domain.enums import BacklinkActionType, ReplyClassification, WorkspaceBindingType
 from oas.infra.search_providers import current_pacific_date_str
 from oas.infra.site_adapters.base import SiteCatalogAdapter
 from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
@@ -62,7 +62,16 @@ class ReportingService:
         async with self._uow_factory() as uow:
             drafts_curr = await uow.drafts.count_created_since(since_curr)
             outreach_curr = await uow.outreach.funnel_counts_since(since_curr)
-            replies_curr = await uow.replies.count_since(since_curr)
+            non_reply_classes = (
+                ReplyClassification.HARD_BOUNCE.value,
+                ReplyClassification.SOFT_BOUNCE.value,
+                ReplyClassification.OOO.value,
+            )
+            replies_curr = await uow.replies.count_since(
+                since_curr,
+                exclude_classifications=non_reply_classes,
+                exclude_uncorrelated_other=True,
+            )
             won_curr = await uow.replies.count_since(
                 since_curr, classification=ReplyClassification.POSITIVE.value
             )
@@ -70,7 +79,11 @@ class ReportingService:
 
             drafts_28d = await uow.drafts.count_created_since(since_prev)
             outreach_28d = await uow.outreach.funnel_counts_since(since_prev)
-            replies_28d = await uow.replies.count_since(since_prev)
+            replies_28d = await uow.replies.count_since(
+                since_prev,
+                exclude_classifications=non_reply_classes,
+                exclude_uncorrelated_other=True,
+            )
             won_28d = await uow.replies.count_since(
                 since_prev, classification=ReplyClassification.POSITIVE.value
             )
@@ -367,6 +380,16 @@ class ReportingService:
                 categories=["office_brief_report"], limit=max(1, log_limit)
             )
             backlink_scoreboard = await uow.backlinks.get_scoreboard_metrics(now=generated_at)
+            human_actions, _ = await uow.backlinks.list_filtered(
+                status="needs_human_action", limit=200
+            )
+            outbound_paused = bool(await uow.config.get_json("outbound_paused"))
+            pause_reason = await uow.config.get_json("pause_reason")
+            cooldown_entries = await uow.agents.list_context_entries(
+                categories=["funnel_cooldown"], limit=10
+            )
+            ga4_bindings = await uow.sync_bindings.list_by_type(WorkspaceBindingType.GA4_PROPERTY.value)
+            gsc_bindings = await uow.sync_bindings.list_by_type(WorkspaceBindingType.GSC_SITE.value)
 
         mau_28d = int(pace.get("current_mau") or 0)
         target_mau = int(pace.get("target_mau") or 100_000)
@@ -380,6 +403,12 @@ class ReportingService:
         onpage_stats = cycle_scorecard.get("by_channel", {}).get("onpage_seo", {})
         onpage_keeps = int(onpage_stats.get("keep") or 0)
         onpage_rollbacks = int(onpage_stats.get("rollback") or 0)
+        onpage_pending = int(onpage_stats.get("pending") or 0)
+        offpage_stats = cycle_scorecard.get("by_channel", {}).get("offpage_seo", {})
+        offpage_keeps = int(offpage_stats.get("keep") or 0)
+        offpage_iterate = int(offpage_stats.get("iterate") or 0)
+        offpage_discard = int(offpage_stats.get("discard_target") or 0)
+        offpage_pending = int(offpage_stats.get("pending") or 0)
         total_cycles = int(cycle_scorecard.get("total_cycles") or 0)
         live_backlinks = int(digest.get("verified_live_backlinks") or 0)
         usd_spent = float(usage_today.get("est_cost_usd") or 0.0)
@@ -389,6 +418,35 @@ class ReportingService:
             pace.get("recommended_priority_shift")
             or "Scale high-velocity direct funnels + striking-distance SEO"
         )
+
+        browser_types = {
+            BacklinkActionType.BROWSER_FORM.value,
+            BacklinkActionType.DIRECTORY_SUBMIT.value,
+            BacklinkActionType.PROFILE_CREATE.value,
+        }
+        pending_human_browser = sum(
+            1 for r in human_actions if r.get("action_type") in browser_types
+        )
+        pending_human_manual = max(0, pending_human - pending_human_browser)
+
+        alerts: list[str] = []
+        if outbound_paused:
+            alerts.append(f"Outbound sending paused: {pause_reason or 'circuit breaker active'}")
+        for ce in cooldown_entries:
+            try:
+                cp = json.loads(ce.get("payload_json") or "{}")
+            except ValueError:
+                cp = {}
+            if isinstance(cp, dict) and cp.get("funnel"):
+                alerts.append(
+                    f"Funnel '{cp['funnel']}' on cooldown ({cp.get('reason') or ce.get('summary_text')})"
+                )
+        has_ga4 = bool(ga4_bindings or (self._settings and self._settings.ga4_property_id))
+        has_gsc = bool(gsc_bindings or (self._settings and self._settings.gsc_site_url))
+        if not has_ga4:
+            alerts.append("GA4 property is not bound in Workspace Sync / Settings (MAU/sessions reporting 0)")
+        if not has_gsc:
+            alerts.append("GSC site is not bound in Workspace Sync / Settings")
 
         failed_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "failed")
         running_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "running")
@@ -408,7 +466,7 @@ class ReportingService:
                 "created_at": t.get("created_at"),
             }
             for t in recent_tasks
-            if t.get("status") == "failed" or t.get("error_message")
+            if t.get("status") == "failed"
         ][:5]
 
         recent_job_errors = [
@@ -428,9 +486,14 @@ class ReportingService:
                 f"Resolve {failed_tasks_count} failed agent task(s) and {failed_jobs_count} failed background job(s)."
             )
         if pending_human > 0:
-            priorities.append(
-                f"Complete {pending_human} live browser verification(s) waiting in Human Gate."
-            )
+            if pending_human_manual > 0:
+                priorities.append(
+                    f"Complete {pending_human_browser} browser verification(s) and {pending_human_manual} manual/GitHub handoff(s) in Human Gate."
+                )
+            else:
+                priorities.append(
+                    f"Complete {pending_human} live browser verification(s) waiting in Human Gate."
+                )
         if pending_approvals > 0:
             priorities.append(f"Review {pending_approvals} pending draft/backlink approval(s).")
         if priority_shift not in priorities:
@@ -454,12 +517,12 @@ class ReportingService:
             f"MAU (28d): {mau_28d:,} / {target_mau:,} ({delta_str} vs 7d ago)",
             f"Sprint Pace: {days_rem}d left | Need +{daily_gap:,.1f} users/day",
             f"7d Traffic: {gsc_clicks_7d:,} GSC clicks | {ga4_sessions_7d:,} GA4 sessions",
-            f"Authority: {live_backlinks} verified live links | On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback",
+            f"Authority: {live_backlinks} verified live links | On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback / {onpage_pending} pending | Off-Page: {offpage_keeps} keep / {offpage_iterate} iterate / {offpage_discard} discard / {offpage_pending} pending",
             f"24/7 Backlink Scoreboard: 24h ({w24_bl.get('submitted', 0)} sub / {w24_bl.get('verified_live', 0)} live) | 7d ({w7_bl.get('submitted', 0)} sub / {w7_bl.get('verified_live', 0)} live, {w7_bl.get('unique_referring_domains', 0)} ref domains, {w7_bl.get('link_lost', 0)} lost)",
             f"Outreach (7d): {emails_sent_7d} sent | {replies_7d} replies | {links_won_7d} won | {bounce_rate_7d:.1%} bounce",
             f"Office Ops: {len(profiles)} agents ({active_agents_count} active) | Tasks: {completed_tasks_count} done, {running_tasks_count} running, {queued_tasks_count} queued, {failed_tasks_count} failed | Cycles: {total_cycles}",
             f"Budget: ${usd_spent:.3f} / ${usd_cap:.2f} today ({tokens_today:,} tokens)",
-            f"Human Gate Queue: {pending_human} Live Browser verification(s) | Pending Approvals: {pending_approvals}",
+            f"Human Gate Queue: {pending_human_browser} Browser + {pending_human_manual} Manual/GitHub handoff(s) | Pending Approvals: {pending_approvals}",
             f"Priority #1: {priority_shift}",
         ]
         summary_text = "\n".join(lines)
@@ -476,6 +539,11 @@ class ReportingService:
             if error_lines
             else "\n## Task & Job Errors\n- None (all recent agent tasks & jobs healthy)\n"
         )
+        alerts_section = (
+            "\n## Operational Alerts\n" + "\n".join(f"- {a}" for a in alerts) + "\n"
+            if alerts
+            else ""
+        )
 
         markdown = (
             f"# Office Room Brief Report ({generated_at.strftime('%Y-%m-%d %H:%M UTC')})\n\n"
@@ -486,13 +554,14 @@ class ReportingService:
             f"- **7d Traffic:** {gsc_clicks_7d:,} GSC clicks · {ga4_sessions_7d:,} GA4 sessions\n\n"
             f"## Authority & Outreach\n"
             f"- **Verified Live Backlinks:** {live_backlinks}\n"
-            f"- **Closed-Loop Cycles:** {total_cycles} total ({onpage_keeps} on-page keep / {onpage_rollbacks} rollback)\n"
+            f"- **Closed-Loop Cycles:** {total_cycles} total (On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback / {onpage_pending} pending · Off-Page: {offpage_keeps} keep / {offpage_iterate} iterate / {offpage_discard} discard / {offpage_pending} pending)\n"
             f"- **7d Email Outreach:** {emails_sent_7d} sent · {replies_7d} replies · {links_won_7d} wins · {bounce_rate_7d:.1%} bounce\n"
-            f"- **Queues:** {pending_human} human browser handoff(s) · {pending_approvals} pending approval(s)\n\n"
+            f"- **Queues:** {pending_human_browser} browser handoff(s) · {pending_human_manual} manual/GitHub handoff(s) · {pending_approvals} pending approval(s)\n\n"
             f"## Agent Operations & Budget\n"
             f"- **Agents:** {len(profiles)} total ({active_agents_count} active)\n"
             f"- **Tasks:** {completed_tasks_count} completed · {running_tasks_count} running · {queued_tasks_count} queued · {failed_tasks_count} failed\n"
             f"- **LLM Usage Today:** {tokens_today:,} tokens (${usd_spent:.3f} / ${usd_cap:.2f})\n"
+            f"{alerts_section}"
             f"{error_section}\n"
             f"## Top Priorities\n"
             + "\n".join(f"{idx}. {p}" for idx, p in enumerate(priorities, start=1))
@@ -540,6 +609,10 @@ class ReportingService:
             "usd_daily_cap": usd_cap,
             "tokens_used_today": tokens_today,
             "pending_human_verifications": pending_human,
+            "pending_human_browser": pending_human_browser,
+            "pending_human_manual": pending_human_manual,
+            "offpage_keeps": offpage_keeps,
+            "alerts": alerts,
             "pending_approvals": pending_approvals,
             "active_agents_count": active_agents_count,
             "total_agents_count": len(profiles),

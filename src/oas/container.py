@@ -344,6 +344,7 @@ def build_container(
         politeness=discovery_politeness,
         shared_context=shared_context_svc,
         memory_rag=memory_rag_svc,
+        github_sync=github_client,
     )
     backlinks_svc = BacklinkFunnelService(
         settings=cfg,

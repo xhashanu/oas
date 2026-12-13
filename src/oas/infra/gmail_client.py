@@ -280,6 +280,8 @@ def parse_gmail_raw_message(raw_b64url: str, *, gmail_id: str, thread_id: str | 
         "body_text": body_text,
         "auto_submitted": str(msg.get("Auto-Submitted") or "").lower(),
         "x_autoreply": str(msg.get("X-Autoreply") or msg.get("X-Auto-Response-Suppress") or "").lower(),
+        "list_unsubscribe": bool(msg.get("List-Unsubscribe")),
+        "precedence": str(msg.get("Precedence") or "").lower(),
         "received_at": received_at,
         "dsn": dsn,
     }

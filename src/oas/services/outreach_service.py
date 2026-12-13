@@ -391,6 +391,9 @@ class OutreachService:
                 selected_acct = selected_entry["acct"]
                 selected_id = int(selected_acct.id)
 
+                if await uow.jobs.has_active_send_job_for_draft(int(draft["id"])):
+                    continue
+
                 transitioned = await uow.drafts.transition_status(
                     int(draft["id"]),
                     expected_status=DraftStatus.APPROVED.value,
@@ -516,6 +519,19 @@ class OutreachService:
             draft = await uow.drafts.get_by_id(draft_id)
             if draft is None:
                 raise NotFoundError(f"Draft #{draft_id} not found")
+            existing_sent = await uow.outreach.get_by_draft_id(draft_id)
+            if existing_sent is not None and existing_sent["status"] != "failed":
+                reconciled = await self._reconcile_existing_email_row(
+                    uow,
+                    draft=draft,
+                    existing_sent=existing_sent,
+                    actor_id=actor_id,
+                    correlation_id=correlation_id,
+                    now=now,
+                )
+                if reconciled is not None:
+                    return reconciled
+
             prospect = await uow.prospects.get_by_id(int(draft["prospect_id"]))
             if prospect is None or not prospect.get("contact_email"):
                 raise ConflictError(f"Draft #{draft_id} prospect missing contact_email")
@@ -743,6 +759,19 @@ class OutreachService:
                     )
                 EMAILS_SENT_TOTAL.labels(sender_domain=acct.domain, status="failed").inc()
             raise
+        except Exception as exc:
+            async with self._uow_factory() as uow:
+                await uow.outreach.mark_failed(email_id, f"{type(exc).__name__}: {exc}")
+                fallback_state = (
+                    DraftStatus.APPROVED.value if direct_send else DraftStatus.QUEUED_SEND.value
+                )
+                await uow.drafts.transition_status(
+                    draft_id,
+                    expected_status=DraftStatus.SENDING.value,
+                    new_status=fallback_state,
+                )
+                EMAILS_SENT_TOTAL.labels(sender_domain=acct.domain, status="failed").inc()
+            raise
 
         # --- Phase 3: Finalization Transaction ---
         async with self._uow_factory() as uow:
@@ -780,6 +809,110 @@ class OutreachService:
             await uow.api_cache.delete_by_prefix(f"gmail_list:{acct_id_val}:")
             EMAILS_SENT_TOTAL.labels(sender_domain=acct.domain, status="sent").inc()
         return dict(final_email or {})
+
+    async def _reconcile_existing_email_row(
+        self,
+        uow: Any,
+        *,
+        draft: dict[str, Any],
+        existing_sent: dict[str, Any],
+        actor_id: str,
+        correlation_id: str,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        """Reconcile a pre-existing non-failed emails_sent row with draft/prospect state."""
+        draft_id = int(draft["id"])
+        email_id = int(existing_sent["id"])
+        sent_status = str(existing_sent["status"])
+
+        if sent_status == "sent":
+            if draft["status"] != DraftStatus.SENT.value:
+                await uow.drafts.transition_status(
+                    draft_id,
+                    expected_status=str(draft["status"]),
+                    new_status=DraftStatus.SENT.value,
+                )
+            prospect = await uow.prospects.get_by_id(int(draft["prospect_id"]))
+            if prospect is not None and prospect.get("status") in {
+                ProspectStatus.DISCOVERED.value,
+                ProspectStatus.QUALIFIED.value,
+                ProspectStatus.NEEDS_REVIEW.value,
+            }:
+                await uow.prospects.update_fields(
+                    int(prospect["id"]), status=ProspectStatus.CONTACTED.value
+                )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope="outreach:send",
+                action="outreach.reconciled_already_sent",
+                entity_type="emails_sent",
+                entity_id=email_id,
+                after={"draft_id": draft_id, "previous_draft_status": draft["status"]},
+            )
+            await uow.commit()
+            return {**existing_sent, "reconciled": True}
+
+        if sent_status in {"bounced_hard", "bounced_soft"}:
+            if draft["status"] != DraftStatus.FAILED.value:
+                await uow.drafts.transition_status(
+                    draft_id,
+                    expected_status=str(draft["status"]),
+                    new_status=DraftStatus.FAILED.value,
+                )
+            if sent_status == "bounced_hard":
+                to_addr = str(existing_sent.get("to_email") or "").strip().lower()
+                if to_addr:
+                    await uow.suppression.upsert_entry(
+                        entry_type=SuppressionEntryType.EMAIL.value,
+                        value=to_addr,
+                        reason=SuppressionReason.HARD_BOUNCE.value,
+                        source_ref=f"email:{email_id}",
+                    )
+                await uow.prospects.update_fields(
+                    int(draft["prospect_id"]), status=ProspectStatus.SUPPRESSED.value
+                )
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope="outreach:send",
+                action="outreach.reconciled_bounced",
+                entity_type="emails_sent",
+                entity_id=email_id,
+                after={"draft_id": draft_id, "sent_status": sent_status},
+            )
+            await uow.commit()
+            return {**existing_sent, "reconciled": True}
+
+        if sent_status == "sending":
+            created_at = existing_sent.get("created_at")
+            is_stale = isinstance(created_at, datetime) and (
+                now.replace(tzinfo=None) - created_at.replace(tzinfo=None)
+            ) > timedelta(minutes=5)
+            if draft["status"] == DraftStatus.QUEUED_SEND.value or is_stale:
+                msg = (
+                    "Orphaned in-flight send interrupted before completion; "
+                    "verify Gmail Sent folder before re-approving"
+                )
+                await uow.outreach.mark_failed(email_id, msg)
+                if draft["status"] != DraftStatus.FAILED.value:
+                    await uow.drafts.transition_status(
+                        draft_id,
+                        expected_status=str(draft["status"]),
+                        new_status=DraftStatus.FAILED.value,
+                    )
+                await uow.audit.record(
+                    correlation_id=correlation_id,
+                    actor_id=actor_id,
+                    actor_scope="outreach:send",
+                    action="outreach.reconciled_orphaned_sending",
+                    entity_type="emails_sent",
+                    entity_id=email_id,
+                    after={"draft_id": draft_id, "previous_draft_status": draft["status"]},
+                )
+                await uow.commit()
+                raise ConflictError(f"Draft #{draft_id} had an orphaned in-flight emails_sent row (marked failed)")
+        return None
 
     async def evaluate_warmup_graduation(self, account_id: int) -> dict[str, Any]:
         """Evaluate phase-scoped active days, delivered volume, and 7d bounce (< 2.0%) for advancement."""
@@ -980,7 +1113,7 @@ class OutreachService:
             return {"skipped": True, "reason": "outbound_paused", "queued": 0}
 
         if cfg.quiet_hours_enabled:
-            hour = utcnow().hour
+            hour = datetime.now(UTC).astimezone(ZoneInfo(self._settings.goal_timezone)).hour
             start_h = cfg.quiet_hours_start_hour
             end_h = cfg.quiet_hours_end_hour
             in_quiet = (

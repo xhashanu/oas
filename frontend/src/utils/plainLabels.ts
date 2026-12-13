@@ -40,6 +40,7 @@ export const STATUS_LABELS: Record<string, string> = {
   bounced: "Bounced",
   suppressed: "Do not contact",
   failed: "Failed",
+  resolved_failed: "Resolved error",
   dead_letter: "Stopped after retries",
   wontfix: "Not fixing",
   paused: "Paused",

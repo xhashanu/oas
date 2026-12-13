@@ -425,6 +425,40 @@ async def update_agent_soul(
     return {"agent": updated}
 
 
+class ReconcileTasksRequest(BaseModel):
+    dry_run: bool = False
+    task_ids: list[int] | None = None
+    include_jobs: bool = False
+
+
+@router.post("/tasks/reconcile")
+async def reconcile_failed_agent_tasks(
+    request: Request,
+    body: ReconcileTasksRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    _ensure_not_mcp_agent(principal)
+    req = body or ReconcileTasksRequest()
+    c = get_container(request)
+    corr_id = str(getattr(request.state, "correlation_id", "api-agents-reconcile"))
+    if req.include_jobs:
+        return await c.jobs.reconcile_errors(
+            dry_run=req.dry_run,
+            include_all_failed_jobs=True,
+            acknowledge_tasks=True,
+            actor_id=principal.sub,
+            actor_scope="dashboard:write",
+            correlation_id=corr_id,
+        )
+    return await c.jobs.reconcile_failed_tasks(
+        dry_run=req.dry_run,
+        task_ids=req.task_ids,
+        actor_id=principal.sub,
+        actor_scope="dashboard:write",
+        correlation_id=corr_id,
+    )
+
+
 @router.post("/{slug}/tasks")
 async def delegate_manual_task(
     slug: str,

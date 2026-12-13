@@ -704,9 +704,56 @@ class ClosedLoopService:
                     if can_iter:
                         await self._enqueue_iteration(cycle, drawback=drawback)
                     return res or cycle
+            elif act and act.get("status") == "needs_human_action":
+                drawback.setdefault("reason_code", str(act.get("needs_human_reason") or "human_verification"))
+                drawback.setdefault("blocking_factor", "human_gate")
+                async with self._uow_factory() as uow:
+                    res = await uow.agents.finalize_cycle_verdict(
+                        int(cycle["id"]),
+                        verdict="escalate_human_browser",
+                        phase="paused_human",
+                        drawback_json=json.dumps(drawback, default=str),
+                        gained_result_json=json.dumps(gained, default=str),
+                    )
+                    await uow.commit()
+                return res or cycle
+            elif act and act.get("status") == "rejected":
+                drawback.setdefault("reason_code", "action_rejected")
+                drawback.setdefault("blocking_factor", str(act.get("needs_human_reason") or "rejected"))
+                async with self._uow_factory() as uow:
+                    res = await uow.agents.finalize_cycle_verdict(
+                        int(cycle["id"]),
+                        verdict="discard_target",
+                        phase="closed",
+                        drawback_json=json.dumps(drawback, default=str),
+                        gained_result_json=json.dumps(gained, default=str),
+                    )
+                    await uow.commit()
+                return res or cycle
+            elif act and act.get("status") == "failed":
+                drawback.setdefault("reason_code", "action_failed")
+                drawback.setdefault("blocking_factor", str(act.get("needs_human_reason") or "failed"))
+
+        # Check linked task status so crashed/incomplete tasks never default to 'keep'
+        linked_task_failed = False
+        if cycle.get("task_id") is not None:
+            async with self._uow_factory() as uow:
+                linked_task = await uow.agents.get_task(int(cycle["task_id"]))
+            if linked_task is not None and linked_task.get("status") == "failed":
+                linked_task_failed = True
+                drawback.setdefault("reason_code", "task_failed")
+                drawback.setdefault("blocking_factor", "agent_task_failed")
 
         # Generic offpage outcome evaluation (Scout, Quill, Pulse, Forge)
-        had_error = bool(drawback.get("reason_code") and drawback.get("blocking_factor"))
+        had_error = bool(
+            linked_task_failed
+            or not gained
+            or gained.get("error")
+            or (drawback.get("reason_code") and drawback.get("blocking_factor"))
+        )
+        if not gained and not linked_task_failed and not drawback.get("reason_code"):
+            drawback["reason_code"] = "missing_gained_result"
+            drawback["blocking_factor"] = "incomplete_cycle"
         if not had_error:
             async with self._uow_factory() as uow:
                 res = await uow.agents.finalize_cycle_verdict(
@@ -719,7 +766,13 @@ class ClosedLoopService:
                 await uow.commit()
             return res or cycle
 
-        if int(cycle["iteration"]) < int(cycle["max_iterations"]):
+        non_retryable_failure = bool(
+            linked_task_failed
+            or not gained
+            or drawback.get("blocking_factor")
+            in {"GitHubPermissionError", "HTTPStatusError", "PolicyDeniedError", "agent_task_failed", "incomplete_cycle"}
+        )
+        if not non_retryable_failure and int(cycle["iteration"]) < int(cycle["max_iterations"]):
             async with self._uow_factory() as uow:
                 res = await uow.agents.finalize_cycle_verdict(
                     int(cycle["id"]),

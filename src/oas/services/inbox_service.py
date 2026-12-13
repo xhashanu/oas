@@ -55,6 +55,36 @@ _OOO_RE = re.compile(
     re.IGNORECASE,
 )
 _MSGID_TOKEN_RE = re.compile(r"<[^>]+>")
+_AUTOMATED_SENDER_LOCAL_PREFIXES = (
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "postmaster",
+    "notifications",
+    "notify",
+    "bounce",
+)
+_AUTOMATED_SENDER_DOMAINS = (
+    "accounts.google.com",
+    "googlemail.com",
+)
+
+
+def _is_automated_non_outreach_mail(parsed: dict[str, Any]) -> bool:
+    """Return True for uncorrelated automated/notification emails (OTPs, newsletters, alerts)."""
+    from_addr = str(parsed.get("from_email") or "").strip().lower()
+    if "@" in from_addr:
+        local, dom = from_addr.split("@", 1)
+        if local in _AUTOMATED_SENDER_LOCAL_PREFIXES or dom in _AUTOMATED_SENDER_DOMAINS:
+            return True
+    if bool(parsed.get("list_unsubscribe")):
+        return True
+    if str(parsed.get("precedence") or "").lower() in {"bulk", "list", "junk"}:
+        return True
+    auto_sub = str(parsed.get("auto_submitted") or "").strip().lower()
+    return bool(auto_sub and auto_sub != "no")
 
 
 def classify_message_deterministic(parsed: dict[str, Any]) -> tuple[ReplyClassification, float]:
@@ -178,10 +208,6 @@ class InboxService:
 
             for msg in sync_data["messages"]:
                 classification, confidence = classify_message_deterministic(msg)
-                if classification == ReplyClassification.UNCLASSIFIED:
-                    classification, confidence = await self._classify_with_optional_llm(
-                        msg["subject"], msg["body_text"]
-                    )
 
                 candidate_ids: list[str] = []
                 for hdr in (msg.get("in_reply_to"), msg.get("references_header")):
@@ -198,18 +224,41 @@ class InboxService:
                         msg["gmail_message_id"], msg["message_id"]
                     ):
                         continue
-
                     matched_sent = await uow.outreach.find_for_reply_correlation(
                         gmail_thread_id=msg.get("gmail_thread_id"),
                         candidate_message_ids=candidate_ids,
                         from_email=corr_email,
                     )
-                    email_sent_id = int(matched_sent["id"]) if matched_sent else None
-                    prospect_id = int(matched_sent["prospect_id"]) if matched_sent else None
+
+                email_sent_id = int(matched_sent["id"]) if matched_sent else None
+                prospect_id = int(matched_sent["prospect_id"]) if matched_sent and matched_sent.get("prospect_id") is not None else None
+
+                is_auto_non_outreach = (
+                    classification == ReplyClassification.UNCLASSIFIED
+                    and email_sent_id is None
+                    and prospect_id is None
+                    and _is_automated_non_outreach_mail(msg)
+                )
+                if is_auto_non_outreach:
+                    classification = ReplyClassification.OTHER
+                    confidence = 0.95
+                elif classification == ReplyClassification.UNCLASSIFIED:
+                    classification, confidence = await self._classify_with_optional_llm(
+                        msg["subject"], msg["body_text"]
+                    )
+
+                async with self._uow_factory() as uow:
+                    if await uow.replies.exists_by_gmail_or_message_id(
+                        msg["gmail_message_id"], msg["message_id"]
+                    ):
+                        continue
 
                     reply_status = "new"
                     action_taken: str | None = None
-                    if classification in {
+                    if is_auto_non_outreach:
+                        reply_status = "handled"
+                        action_taken = "auto_ignored_non_outreach"
+                    elif classification in {
                         ReplyClassification.OPT_OUT,
                         ReplyClassification.HARD_BOUNCE,
                         ReplyClassification.SOFT_BOUNCE,
@@ -328,12 +377,15 @@ class InboxService:
                             diagnostic=str((msg.get("dsn") or {}).get("diagnostic") or "4.x.x soft bounce"),
                         )
 
-                    elif classification in {
-                        ReplyClassification.POSITIVE,
-                        ReplyClassification.QUESTION,
-                        ReplyClassification.FEATURE_REQUEST,
-                        ReplyClassification.UNCLASSIFIED,
-                    }:
+                    elif (
+                        not is_auto_non_outreach
+                        and classification in {
+                            ReplyClassification.POSITIVE,
+                            ReplyClassification.QUESTION,
+                            ReplyClassification.FEATURE_REQUEST,
+                            ReplyClassification.UNCLASSIFIED,
+                        }
+                    ):
                         if prospect_id is not None:
                             cancelled_ids = await uow.drafts.cancel_for_prospect(prospect_id)
                             await uow.jobs.cancel_queued_send_jobs_for_drafts(cancelled_ids)

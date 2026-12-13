@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
@@ -325,6 +326,28 @@ class AgentRepository:
             values["error_message"] = error_message
         await self._s.execute(update(AgentTask).where(AgentTask.id == task_id).values(**values))
         return await self.get_task(task_id)
+
+    async def acknowledge_failed_tasks(
+        self,
+        *,
+        task_ids: list[int] | None = None,
+        new_status: str = "resolved_failed",
+    ) -> list[int]:
+        """Mark historical failed AgentTask rows as resolved_failed so active error counts clear."""
+        stmt = select(AgentTask.id).where(AgentTask.status == "failed")
+        if task_ids is not None:
+            if not task_ids:
+                return []
+            stmt = stmt.where(AgentTask.id.in_(task_ids))
+        matched_ids = [int(r) for r in (await self._s.execute(stmt)).scalars().all()]
+        if not matched_ids:
+            return []
+        await self._s.execute(
+            update(AgentTask)
+            .where(AgentTask.id.in_(matched_ids), AgentTask.status == "failed")
+            .values(status=new_status, completed_at=utcnow())
+        )
+        return matched_ids
 
     # --- Shared Context ---
 
@@ -857,6 +880,42 @@ class AgentRepository:
             update(AgentTaskCycle).where(AgentTaskCycle.id == cycle_id).values(**values)
         )
         return await self.get_cycle(cycle_id)
+
+    async def finalize_orphaned_cycles_for_failed_tasks(self) -> list[int]:
+        """Close pending cycles linked to failed/resolved_failed tasks that lack gained output."""
+        stmt = (
+            select(AgentTaskCycle.id)
+            .join(AgentTask, AgentTaskCycle.task_id == AgentTask.id)
+            .where(
+                AgentTaskCycle.reevaluation_verdict == "pending",
+                AgentTaskCycle.reevaluation_phase != "closed",
+                AgentTask.status.in_(["failed", "resolved_failed"]),
+                (
+                    AgentTaskCycle.gained_result_json.is_(None)
+                    | AgentTaskCycle.gained_result_json.in_(["{}", ""])
+                ),
+            )
+        )
+        cycle_ids = [int(r) for r in (await self._s.execute(stmt)).scalars().all()]
+        if not cycle_ids:
+            return []
+        now = utcnow()
+        drawback = json.dumps(
+            {"reason_code": "reconciled_failed_task", "blocking_factor": "agent_task_failed"}
+        )
+        await self._s.execute(
+            update(AgentTaskCycle)
+            .where(AgentTaskCycle.id.in_(cycle_ids))
+            .values(
+                reevaluation_verdict="discard_target",
+                reevaluation_phase="closed",
+                drawback_json=drawback,
+                reevaluation_due_at=None,
+                evaluated_at=now,
+                updated_at=now,
+            )
+        )
+        return cycle_ids
 
     async def get_cycle_scorecard_summary(self) -> dict[str, Any]:
         rows = (await self._s.execute(select(AgentTaskCycle).order_by(AgentTaskCycle.id.desc()).limit(500))).scalars().all()
