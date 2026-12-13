@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Compass, Play, RefreshCw, Search, Zap } from "lucide-react";
+import { ArrowRight, Compass, Play, RefreshCw, Search, Zap } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -167,7 +167,10 @@ function DiscoveryRunnerPanel({
                 <Heading level={3}>10-Funnel Opportunity Discovery</Heading>
               </HStack>
               <Link onClick={() => onNavigate("settings?tile=brand-kit")}>
-                Edit Brand Kit →
+                <HStack gap={1} align="center">
+                  <Text type="label">Edit Brand Kit</Text>
+                  <Icon icon={ArrowRight} size="xsm" />
+                </HStack>
               </Link>
             </HStack>
             <Divider />
@@ -236,7 +239,12 @@ function DiscoveryRunnerPanel({
                 <Icon icon={Search} size="sm" />
                 <Heading level={3}>Broken-Link &amp; Mention Discovery</Heading>
               </HStack>
-              <Link onClick={() => onNavigate("domains")}>View Domains →</Link>
+              <Link onClick={() => onNavigate("domains")}>
+                <HStack gap={1} align="center">
+                  <Text type="label">View Domains</Text>
+                  <Icon icon={ArrowRight} size="xsm" />
+                </HStack>
+              </Link>
             </HStack>
             <Divider />
             <FormLayout>
@@ -297,7 +305,8 @@ function DiscoveryRunnerPanel({
               <Button
                 variant="secondary"
                 size="sm"
-                label="Edit Queries in Settings →"
+                endContent={<Icon icon={ArrowRight} size="xsm" />}
+                label="Edit Queries in Settings"
                 onClick={() => onNavigate("settings?tile=discovery")}
               />
             </HStack>
@@ -306,7 +315,7 @@ function DiscoveryRunnerPanel({
           {queries.length === 0 ? (
             <EmptyState
               title="No Saved Discovery Queries"
-              description="Add recurring queries inside Settings → Discovery & Queries."
+              description="Add recurring queries in Settings under Discovery & Queries."
               isCompact
               actions={
                 <Button
@@ -327,8 +336,8 @@ function DiscoveryRunnerPanel({
                         <Badge variant="info" label={q.category} />
                         <Text type="code">{q.query_text}</Text>
                       </HStack>
-                      <Text type="supporting" color="secondary">
-                        Runs: {q.total_runs} · Prospects found: {q.prospects_found} · Last:{" "}
+                      <Text type="supporting" color="secondary" hasTabularNumbers>
+                        {q.total_runs} runs, {q.prospects_found} sites found, last run{" "}
                         {formatTime(q.last_run_at)}
                       </Text>
                     </VStack>
@@ -402,17 +411,18 @@ export function BacklinkStudioView({
         <LayoutHeader hasDivider>
           <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
             <VStack gap={0.5}>
-              <Heading level={1}>Backlink Studio</Heading>
+              <Heading level={1}>Link Building</Heading>
               <Text type="supporting" color="secondary">
-                Multi-funnel execution hub: 10-channel pipeline, interactive browser handoffs, email drafts, and discovery
+                Find directories and websites, review submissions, complete tasks needing your help,
+                and send outreach emails
               </Text>
             </VStack>
             <HStack gap={3} align="center">
               <Link onClick={() => onNavigate("settings?tile=browser")}>
-                Agent &amp; Proxy Settings →
+                Browser &amp; Proxy Settings
               </Link>
               <Link onClick={() => onNavigate("settings?tile=brand-kit")}>
-                Brand Kit →
+                Brand Kit
               </Link>
             </HStack>
           </HStack>
@@ -428,24 +438,24 @@ export function BacklinkStudioView({
             >
               <Tab
                 value="pipeline"
-                label="10-Funnel Pipeline & Handoffs"
+                label="Submissions & Channels"
                 endContent={
                   pendingQueueCount > 0 ? (
                     <Badge variant="warning" label={String(pendingQueueCount)} />
                   ) : undefined
                 }
               />
-              <Tab value="live_browser" label="Live Browser" />
+              <Tab value="live_browser" label="Guided Live Browser" />
               <Tab
                 value="drafts"
-                label="Email Drafts & Sequences"
+                label="Outreach Emails"
                 endContent={
                   draftsPendingCount > 0 ? (
                     <Badge variant="warning" label={String(draftsPendingCount)} />
                   ) : undefined
                 }
               />
-              <Tab value="discovery" label="Discovery Runner" />
+              <Tab value="discovery" label="Find New Sites" />
             </TabList>
 
             {subtab === "pipeline" && (

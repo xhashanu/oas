@@ -26,6 +26,7 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Link } from "@astryxdesign/core/Link";
+import { List, ListItem } from "@astryxdesign/core/List";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Section } from "@astryxdesign/core/Section";
@@ -43,6 +44,7 @@ import {
 } from "../api/client";
 import { Sheet } from "./Sheet";
 import { formatTime, LoadingState, StatusBadge } from "./ui";
+import { formatFunnelLabel } from "../utils/plainLabels";
 
 const SITE_TYPE_OPTIONS = [
   { value: "website", label: "Website" },
@@ -357,10 +359,10 @@ export function Domain360Sheet({
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title={domain ? `${domain.domain} — Domain 360° Hub` : "Domain 360° Hub"}
+      title={domain ? domain.domain : "Website Overview"}
       subtitle={
         domain
-          ? `${domain.display_name || domain.domain} · ${domain.links_live_count} live link(s) · ${
+          ? `${domain.display_name || domain.domain}: ${domain.links_live_count} live link(s), ${
               domain.saved_profiles_count ?? data?.credentials.length ?? 0
             } profile(s)`
           : undefined
@@ -537,57 +539,62 @@ export function Domain360Sheet({
                       No verified wins yet on this domain. Launch one of the Next Best Plays below.
                     </Text>
                   ) : (
-                    <VStack gap={2}>
+                    <List hasDividers density="balanced" edge="flush">
                       {data.achieved.live_links.map((lk) => (
-                        <Section key={`${lk.source_type}-${lk.source_id}`} variant="muted" padding={3}>
-                          <HStack justify="between" align="center" gap={2} wrap="wrap">
-                            <VStack gap={0.5}>
+                        <ListItem
+                          key={`${lk.source_type}-${lk.source_id}`}
+                          align="first-line"
+                          label={lk.anchor_text || lk.result_url}
+                          description={
+                            <VStack gap={1}>
                               <HStack gap={1.5} align="center" wrap="wrap">
                                 <Badge variant="success" label={lk.rel_attribute} />
-                                <Badge variant="info" label={lk.funnel} />
-                                {lk.anchor_text && <Text type="label">{lk.anchor_text}</Text>}
+                                <Badge variant="info" label={formatFunnelLabel(lk.funnel)} />
                               </HStack>
                               <Link href={lk.result_url} target="_blank" rel="noopener noreferrer">
                                 {lk.result_url}
                               </Link>
                             </VStack>
+                          }
+                          endContent={
                             <Text type="supporting" color="secondary">
                               Verified {formatTime(lk.verified_at)}
                             </Text>
-                          </HStack>
-                        </Section>
+                          }
+                        />
                       ))}
                       {data.achieved.verified_profiles.map((prof) => (
-                        <Section key={`prof-${prof.id}`} variant="muted" padding={3}>
-                          <HStack justify="between" align="center" gap={2} wrap="wrap">
-                            <VStack gap={0.5}>
-                              <HStack gap={1.5} align="center">
-                                <Badge variant="success" label={prof.verification_status} />
-                                <Text type="label">{prof.platform_name}</Text>
-                              </HStack>
+                        <ListItem
+                          key={`prof-${prof.id}`}
+                          align="first-line"
+                          label={prof.platform_name}
+                          description={
+                            <VStack gap={1}>
+                              <StatusBadge status={prof.verification_status} />
                               {prof.profile_url && (
                                 <Link href={prof.profile_url} target="_blank" rel="noopener noreferrer">
                                   {prof.profile_url}
                                 </Link>
                               )}
                             </VStack>
+                          }
+                          endContent={
                             <Text type="supporting" color="secondary">
                               {prof.login_email}
                             </Text>
-                          </HStack>
-                        </Section>
+                          }
+                        />
                       ))}
                       {data.achieved.positive_replies.map((rep) => (
-                        <Section key={`rep-${rep.id}`} variant="muted" padding={3}>
-                          <HStack justify="between" align="center" gap={2}>
+                        <ListItem
+                          key={`rep-${rep.id}`}
+                          label={rep.subject || rep.from_email}
+                          endContent={
                             <Badge variant="success" label={`Reply: ${rep.classification}`} />
-                            <Text type="supporting" color="secondary">
-                              {rep.subject || rep.from_email}
-                            </Text>
-                          </HStack>
-                        </Section>
+                          }
+                        />
                       ))}
-                    </VStack>
+                    </List>
                   )}
                 </VStack>
               </Card>
@@ -610,29 +617,31 @@ export function Domain360Sheet({
                       isCompact
                     />
                   ) : (
-                    <VStack gap={2}>
+                    <List hasDividers density="balanced" edge="flush">
                       {data.next_plays.map((play) => (
-                        <Section key={play.id} variant="muted" padding={3}>
-                          <HStack justify="between" align="center" gap={3} wrap="wrap">
-                            <VStack gap={0.5}>
-                              <HStack gap={1.5} align="center" wrap="wrap">
-                                <Badge variant="info" label={play.funnel} />
-                                <Text type="label">{play.title}</Text>
-                              </HStack>
-                              <Text type="supporting" color="secondary">
+                        <ListItem
+                          key={play.id}
+                          align="first-line"
+                          label={play.title}
+                          description={
+                            <VStack gap={1}>
+                              <Badge variant="info" label={formatFunnelLabel(play.funnel)} />
+                              <Text type="supporting" color="secondary" textWrap="pretty">
                                 {play.reason}
                               </Text>
                             </VStack>
+                          }
+                          endContent={
                             <Button
                               variant="primary"
                               size="sm"
-                              label="Run Play"
+                              label="Run Step"
                               onClick={() => void handlePlayAction(play)}
                             />
-                          </HStack>
-                        </Section>
+                          }
+                        />
                       ))}
-                    </VStack>
+                    </List>
                   )}
                 </VStack>
               </Card>
@@ -934,13 +943,13 @@ export function Domain360Sheet({
                 <Card padding={4} elevation="low">
                   <VStack gap={2}>
                     <Heading level={4}>
-                      Email History ({data.drafts.length} drafts · {data.emails_sent.length} sent)
+                      Email History ({data.drafts.length} drafts, {data.emails_sent.length} sent)
                     </Heading>
                     <Divider />
                     {data.emails_sent.map((em) => (
                       <HStack key={em.id} justify="between" align="center" wrap="wrap" gap={2}>
                         <Text type="supporting">
-                          Step {em.step_number} → {em.to_email}: {em.subject}
+                          Step {em.step_number} to {em.to_email}: {em.subject}
                         </Text>
                         <StatusBadge status={em.status} />
                       </HStack>
@@ -1232,26 +1241,27 @@ export function Domain360Sheet({
                       No timeline events logged yet.
                     </Text>
                   ) : (
-                    data.timeline.map((ev, idx) => (
-                      <Section key={`${ev.type}-${idx}`} variant="muted" padding={3}>
-                        <HStack justify="between" align="center" gap={2} wrap="wrap">
-                          <VStack gap={0.5}>
-                            <HStack gap={1.5} align="center">
-                              <Badge variant="neutral" label={ev.type} />
-                              <Text type="label">{ev.title}</Text>
-                            </HStack>
-                            {ev.detail && (
-                              <Text type="supporting" color="secondary">
+                    <List hasDividers density="balanced" edge="flush">
+                      {data.timeline.map((ev, idx) => (
+                        <ListItem
+                          key={`${ev.type}-${idx}`}
+                          align="first-line"
+                          label={ev.title}
+                          description={
+                            ev.detail ? (
+                              <Text type="supporting" color="secondary" textWrap="pretty">
                                 {ev.detail}
                               </Text>
-                            )}
-                          </VStack>
-                          <Text type="supporting" color="secondary">
-                            {formatTime(ev.ts)}
-                          </Text>
-                        </HStack>
-                      </Section>
-                    ))
+                            ) : undefined
+                          }
+                          endContent={
+                            <Text type="supporting" color="secondary">
+                              {formatTime(ev.ts)}
+                            </Text>
+                          }
+                        />
+                      ))}
+                    </List>
                   )}
                 </VStack>
               </Card>

@@ -6,10 +6,12 @@ import { Card } from "@astryxdesign/core/Card";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
-import { Section } from "@astryxdesign/core/Section";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import {
   Table,
@@ -22,6 +24,7 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { api, JobItem } from "../api/client";
 import { formatTime, StatusBadge } from "../components/ui";
+import { formatStatusLabel } from "../utils/plainLabels";
 
 const JOB_STATUS_TABS = [
   "all",
@@ -92,7 +95,7 @@ export function JobsView({
   const formattedLogs =
     selectedJob?.logs && selectedJob.logs.length > 0
       ? selectedJob.logs
-          .map((log) => `[${formatTime(log.created_at)}] ${log.level.toUpperCase()} ${log.message}`)
+          .map((log) => `[${formatTime(log.created_at)}] ${log.level} · ${log.message}`)
           .join("\n")
       : "";
 
@@ -143,124 +146,120 @@ export function JobsView({
               ))}
             </TabList>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              <div className="lg:col-span-7">
-                <Card padding={4} elevation="low">
-                  <div style={{ overflowX: "auto" }}>
-                    <Table density="compact" dividers="rows" hasHover>
-                      <TableHeader>
-                        <TableRow isHeaderRow>
-                          <TableHeaderCell>ID</TableHeaderCell>
-                          <TableHeaderCell>Type</TableHeaderCell>
-                          <TableHeaderCell>Status</TableHeaderCell>
-                          <TableHeaderCell>Attempts</TableHeaderCell>
-                          <TableHeaderCell>Scheduled</TableHeaderCell>
-                          <TableHeaderCell>Actions</TableHeaderCell>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {jobs.map((j) => (
-                          <TableRow
-                            key={j.id}
-                            onClick={() => void inspectJob(j.id)}
-                            style={{ cursor: "pointer" }}
-                          >
-                            <TableCell>
-                              <Text type="code" hasTabularNumbers>
-                                #{j.id}
-                              </Text>
-                            </TableCell>
-                            <TableCell>
-                              <Text type="label">{j.job_type}</Text>
-                            </TableCell>
-                            <TableCell>
-                              <StatusBadge value={j.status} />
-                            </TableCell>
-                            <TableCell>
-                              <Text type="code" hasTabularNumbers>
-                                {j.attempts}/{j.max_attempts}
-                              </Text>
-                            </TableCell>
-                            <TableCell>
-                              <Text type="supporting" color="secondary" hasTabularNumbers>
-                                {formatTime(j.scheduled_at)}
-                              </Text>
-                            </TableCell>
-                            <TableCell>
-                              <div onClick={(e) => e.stopPropagation()}>
-                                <HStack gap={1.5} wrap="nowrap">
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
+              <Card padding={4} elevation="low">
+                <ScrollableArea axis="inline" label="Background tasks table">
+                  <Table density="compact" dividers="rows" hasHover>
+                    <TableHeader>
+                      <TableRow isHeaderRow>
+                        <TableHeaderCell>ID</TableHeaderCell>
+                        <TableHeaderCell>Type</TableHeaderCell>
+                        <TableHeaderCell>Status</TableHeaderCell>
+                        <TableHeaderCell>Attempts</TableHeaderCell>
+                        <TableHeaderCell>Scheduled</TableHeaderCell>
+                        <TableHeaderCell>Actions</TableHeaderCell>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {jobs.map((j) => (
+                        <TableRow
+                          key={j.id}
+                          onClick={() => void inspectJob(j.id)}
+                          className="cursor-pointer"
+                        >
+                          <TableCell>
+                            <Text type="code" hasTabularNumbers>
+                              #{j.id}
+                            </Text>
+                          </TableCell>
+                          <TableCell>
+                            <Text type="label">{formatStatusLabel(j.job_type)}</Text>
+                          </TableCell>
+                          <TableCell>
+                            <StatusBadge value={j.status} />
+                          </TableCell>
+                          <TableCell>
+                            <Text type="code" hasTabularNumbers>
+                              {j.attempts}/{j.max_attempts}
+                            </Text>
+                          </TableCell>
+                          <TableCell>
+                            <Text type="supporting" color="secondary" hasTabularNumbers>
+                              {formatTime(j.scheduled_at)}
+                            </Text>
+                          </TableCell>
+                          <TableCell>
+                            <StackItem onClick={(e) => e.stopPropagation()}>
+                              <HStack gap={1.5} wrap="nowrap">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  label="Inspect"
+                                  onClick={() => void inspectJob(j.id)}
+                                />
+                                {j.status === "queued" && (
                                   <Button
-                                    variant="secondary"
+                                    variant="destructive"
                                     size="sm"
-                                    label="Inspect"
-                                    onClick={() => void inspectJob(j.id)}
+                                    label="Cancel"
+                                    onClick={() => void cancel(j.id)}
                                   />
-                                  {j.status === "queued" && (
-                                    <Button
-                                      variant="destructive"
-                                      size="sm"
-                                      label="Cancel"
-                                      onClick={() => void cancel(j.id)}
-                                    />
-                                  )}
-                                  {["failed", "dead_letter", "cancelled"].includes(j.status) && (
-                                    <Button
-                                      variant="primary"
-                                      size="sm"
-                                      label="Retry"
-                                      onClick={() => void retry(j.id)}
-                                    />
-                                  )}
-                                </HStack>
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                        {jobs.length === 0 && (
-                          <TableRow>
-                            <TableCell colSpan={6}>
-                              <EmptyState title="No jobs found" isCompact />
-                            </TableCell>
-                          </TableRow>
-                        )}
-                      </TableBody>
-                    </Table>
-                  </div>
-                </Card>
-              </div>
+                                )}
+                                {["failed", "dead_letter", "cancelled"].includes(j.status) && (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    label="Retry"
+                                    onClick={() => void retry(j.id)}
+                                  />
+                                )}
+                              </HStack>
+                            </StackItem>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {jobs.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={6}>
+                            <EmptyState title="No tasks found" isCompact />
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </ScrollableArea>
+              </Card>
 
-              <div className="lg:col-span-5">
+              <VStack gap={0}>
                 <Card padding={5} elevation="low">
                   <VStack gap={3}>
                     <Heading level={3}>
-                      {selectedJob ? `Job #${selectedJob.id} Logs` : "Job Inspector"}
+                      {selectedJob ? `Task #${selectedJob.id} Details` : "Task Inspector"}
                     </Heading>
                     <Divider />
                     {selectedJob ? (
                       <VStack gap={3}>
-                        <Section variant="muted" padding={3}>
-                          <VStack gap={1}>
-                            <Text type="supporting">
-                              <strong>Type:</strong> {selectedJob.job_type}
-                            </Text>
-                            <Text type="supporting">
-                              <strong>Claimed by:</strong> {selectedJob.claimed_by ?? "-"}
-                            </Text>
-                          </VStack>
-                        </Section>
+                        <MetadataList columns={2} orientation="horizontal">
+                          <MetadataListItem label="Task Type">
+                            {formatStatusLabel(selectedJob.job_type)}
+                          </MetadataListItem>
+                          <MetadataListItem label="Worker">
+                            {selectedJob.claimed_by ?? "None"}
+                          </MetadataListItem>
+                        </MetadataList>
 
                         {selectedJob.error_message && (
                           <Banner
                             status="error"
                             container="card"
-                            title="Execution Error"
+                            title="Task Failed"
                             description={selectedJob.error_message}
                           />
                         )}
 
                         {selectedJob.result_json && (
                           <CodeBlock
-                            title="Result JSON"
+                            title="Result Details"
                             language="json"
                             code={selectedJob.result_json}
                             hasCopyButton
@@ -271,7 +270,7 @@ export function JobsView({
 
                         {formattedLogs ? (
                           <CodeBlock
-                            title="Execution Logs"
+                            title="Activity Log"
                             code={formattedLogs}
                             hasCopyButton
                             width="100%"
@@ -279,22 +278,22 @@ export function JobsView({
                           />
                         ) : (
                           <EmptyState
-                            title="No logs recorded for this job"
+                            title="No activity recorded for this task"
                             isCompact
                           />
                         )}
                       </VStack>
                     ) : (
                       <EmptyState
-                        title="No Job Selected"
-                        description="Click any job row or Inspect button to view logs and payload."
+                        title="No Task Selected"
+                        description="Click any row to inspect details and activity logs."
                         isCompact
                       />
                     )}
                   </VStack>
                 </Card>
-              </div>
-            </div>
+              </VStack>
+            </Grid>
           </VStack>
         </LayoutContent>
       }

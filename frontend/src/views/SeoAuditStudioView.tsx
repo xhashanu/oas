@@ -28,12 +28,14 @@ import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Section } from "@astryxdesign/core/Section";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import {
   Table,
@@ -58,7 +60,7 @@ import { formatTime, LoadingState, StatusBadge, StatusIndicator } from "../compo
 function ScoreBar({ score, label }: { score: number; label: string }) {
   const variant = score >= 80 ? "success" : score >= 60 ? "warning" : "error";
   return (
-    <div style={{ minWidth: 105 }}>
+    <StackItem className="min-w-28">
       <ProgressBar
         label={label}
         isLabelHidden
@@ -67,7 +69,7 @@ function ScoreBar({ score, label }: { score: number; label: string }) {
         hasValueLabel
         variant={variant}
       />
-    </div>
+    </StackItem>
   );
 }
 
@@ -365,7 +367,7 @@ export function SeoAuditStudioView({
       id: "action",
       header: "Action",
       cell: ({ row }) => (
-        <div onClick={(e) => e.stopPropagation()}>
+        <StackItem onClick={(e) => e.stopPropagation()}>
           <HStack justify="end" align="center" gap={1.5} wrap="nowrap">
             {row.original.linked_pr_id && (
               <Badge variant="info" label={`PR #${row.original.linked_pr_id}`} />
@@ -377,7 +379,7 @@ export function SeoAuditStudioView({
               onClick={() => void openDetail(row.original.id)}
             />
           </HStack>
-        </div>
+        </StackItem>
       ),
     },
   ];
@@ -465,8 +467,8 @@ export function SeoAuditStudioView({
         <LayoutContent padding={0}>
           <VStack gap={5}>
             {embedded && <HStack justify="end">{studioActions}</HStack>}
-            {/* Bento KPI Header */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {/* Summary Metrics */}
+            <Grid columns={{ minWidth: 190, max: 4 }} gap={3}>
               <Card padding={4} elevation="low">
                 <VStack gap={1}>
                   <Text type="supporting" color="secondary">
@@ -525,19 +527,19 @@ export function SeoAuditStudioView({
                     {summary.total_high}
                   </Text>
                   <Text type="supporting" color="secondary">
-                    Meta, Schema &amp; AI Crawler blocks
+                    Meta, Schema &amp; AI Crawler checks
                   </Text>
                 </VStack>
               </Card>
-            </div>
+            </Grid>
 
             {/* Live Audit Runner */}
             <Card padding={5} elevation="low">
               <VStack gap={3}>
-                <Heading level={3}>Run Live Audit</Heading>
+                <Heading level={3}>Audit a Webpage</Heading>
                 <form onSubmit={(e) => void handleRunSingle(e)}>
                   <HStack gap={3} align="center" wrap="wrap">
-                    <div style={{ flex: "1 1 300px" }}>
+                    <StackItem size="fill" className="min-w-72">
                       <TextInput
                         type="url"
                         label="Target Page URL"
@@ -547,7 +549,7 @@ export function SeoAuditStudioView({
                         onChange={(val) => setUrlInput(val)}
                         placeholder="https://toolbox24.org/torque-converter"
                       />
-                    </div>
+                    </StackItem>
                     <CheckboxInput
                       label="Lychee Internal Links"
                       value={checkLinks}
@@ -652,32 +654,20 @@ export function SeoAuditStudioView({
                           label={`Parity Tech Score: ${selectedAudit.technical_score}`}
                         />
                       </HStack>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                        <Section variant="muted" padding={3}>
-                          <Text type="supporting" color="secondary">Catalog Indexable</Text>
-                          <Text type="large" weight="bold" hasTabularNumbers>
-                            {selectedAudit.geo_breakdown.catalog_indexable_total ?? 0}
-                          </Text>
-                        </Section>
-                        <Section variant="muted" padding={3}>
-                          <Text type="supporting" color="secondary">Sitemap URLs</Text>
-                          <Text type="large" weight="bold" hasTabularNumbers>
-                            {selectedAudit.geo_breakdown.sitemap_urls_total ?? 0}
-                          </Text>
-                        </Section>
-                        <Section variant="muted" padding={3}>
-                          <Text type="supporting" color="secondary">Missing Indexables</Text>
-                          <Text type="large" weight="bold" hasTabularNumbers>
-                            {selectedAudit.geo_breakdown.missing_from_sitemap_count ?? 0}
-                          </Text>
-                        </Section>
-                        <Section variant="muted" padding={3}>
-                          <Text type="supporting" color="secondary">Non-Indexable Leaks</Text>
-                          <Text type="large" weight="bold" hasTabularNumbers>
-                            {selectedAudit.geo_breakdown.confirmed_non_indexable_leaks_count ?? 0}
-                          </Text>
-                        </Section>
-                      </div>
+                      <MetadataList columns="multi" orientation="horizontal">
+                        <MetadataListItem label="Catalog Indexable">
+                          {selectedAudit.geo_breakdown.catalog_indexable_total ?? 0}
+                        </MetadataListItem>
+                        <MetadataListItem label="Sitemap URLs">
+                          {selectedAudit.geo_breakdown.sitemap_urls_total ?? 0}
+                        </MetadataListItem>
+                        <MetadataListItem label="Missing from Sitemap">
+                          {selectedAudit.geo_breakdown.missing_from_sitemap_count ?? 0}
+                        </MetadataListItem>
+                        <MetadataListItem label="Non-Indexable Leaks">
+                          {selectedAudit.geo_breakdown.confirmed_non_indexable_leaks_count ?? 0}
+                        </MetadataListItem>
+                      </MetadataList>
                       <HStack gap={2} wrap="wrap">
                         <Badge
                           variant={(selectedAudit.geo_breakdown.redirect_urls?.length ?? 0) > 0 ? "warning" : "success"}
@@ -850,18 +840,16 @@ export function SeoAuditStudioView({
                     {geoChartData.length > 0 && (
                       <Section variant="muted" padding={4}>
                         <VStack gap={2}>
-                          <Heading level={4}>5-Pillar GEO Breakdown</Heading>
-                          <div className="h-60 min-h-60 w-full">
-                            <ResponsiveContainer width="100%" height={232}>
-                              <BarChart data={geoChartData} margin={{ top: 8, right: 12, left: -18, bottom: 4 }}>
-                                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                                <XAxis dataKey="pillar" tick={{ fontSize: 11 }} />
-                                <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} />
-                                <Tooltip />
-                                <Bar dataKey="score" fill="var(--color-accent, #18181b)" radius={[6, 6, 0, 0]} />
-                              </BarChart>
-                            </ResponsiveContainer>
-                          </div>
+                          <Heading level={4}>AI Search Optimization Breakdown</Heading>
+                          <ResponsiveContainer width="100%" height={232}>
+                            <BarChart data={geoChartData} margin={{ top: 8, right: 12, left: -18, bottom: 4 }}>
+                              <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
+                              <XAxis dataKey="pillar" tick={{ fontSize: 11 }} />
+                              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} />
+                              <Tooltip />
+                              <Bar dataKey="score" fill="var(--color-accent)" radius={[6, 6, 0, 0]} />
+                            </BarChart>
+                          </ResponsiveContainer>
                         </VStack>
                       </Section>
                     )}
@@ -887,7 +875,7 @@ export function SeoAuditStudioView({
                         />
                       </HStack>
 
-                      <div className="grid sm:grid-cols-2 gap-3">
+                      <Grid columns={{ minWidth: 240, max: 2 }} gap={3}>
                         <VStack gap={1.5}>
                           <Text type="supporting" color="secondary">
                             AI Search-Citability Bots (Evaluated for GEO)
@@ -921,7 +909,7 @@ export function SeoAuditStudioView({
                             )}
                           </HStack>
                         </VStack>
-                      </div>
+                      </Grid>
                     </VStack>
                   </Card>
                 )}

@@ -17,14 +17,14 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import {
@@ -37,6 +37,7 @@ import {
 } from "../api/client";
 import { SyncFreshnessBar } from "../components/SyncFreshnessBar";
 import { formatTime, StatusBadge } from "../components/ui";
+import { formatStatusLabel } from "../utils/plainLabels";
 
 const METRIC_KEYS = [
   "gsc.clicks_daily",
@@ -54,17 +55,17 @@ const METRIC_KEYS = [
 ].map((mk) => ({ value: mk, label: mk }));
 
 const CADENCE_OPTIONS = [
-  { value: "daily", label: "daily" },
-  { value: "weekly", label: "weekly" },
-  { value: "milestone", label: "milestone" },
+  { value: "daily", label: "Daily" },
+  { value: "weekly", label: "Weekly" },
+  { value: "milestone", label: "Milestone" },
 ];
 
 const GOAL_TYPE_OPTIONS = [
-  { value: "automated_metric", label: "automated_metric" },
-  { value: "codebase_pr", label: "codebase_pr" },
-  { value: "bug_fix", label: "bug_fix" },
-  { value: "outreach", label: "outreach" },
-  { value: "manual", label: "manual" },
+  { value: "automated_metric", label: "Automatic tracking metric" },
+  { value: "codebase_pr", label: "Site fix pull request" },
+  { value: "bug_fix", label: "Bug fix" },
+  { value: "outreach", label: "Outreach" },
+  { value: "manual", label: "Manual check-in" },
 ];
 
 function GoalCardRow({
@@ -83,16 +84,17 @@ function GoalCardRow({
     goal.status === "achieved" ? "success" : goal.status === "missed" ? "error" : "accent";
 
   return (
-    <Card padding={4} elevation="none">
-      <VStack gap={3}>
-        <HStack justify="between" align="start" gap={2} wrap="wrap">
-          <VStack gap={1} style={{ flex: "1 1 220px" }}>
+    <VStack gap={3}>
+      <Divider />
+      <HStack justify="between" align="start" gap={2} wrap="wrap">
+        <StackItem size="fill" className="min-w-52">
+          <VStack gap={1}>
             <HStack gap={1.5} align="center" wrap="wrap">
               <Text type="label">{goal.title}</Text>
               <StatusBadge value={goal.status} />
               <Badge
                 variant={isAuto ? "info" : "neutral"}
-                label={isAuto ? `Auto: ${goal.metric_key}` : goal.goal_type}
+                label={isAuto ? `Auto: ${goal.metric_key}` : formatStatusLabel(goal.goal_type)}
               />
               {goal.is_recurring && <Badge variant="cyan" label="Recurring" />}
             </HStack>
@@ -102,57 +104,57 @@ function GoalCardRow({
               </Text>
             )}
             <Text type="code" color="secondary" hasTabularNumbers>
-              {goal.period_start} &rarr; {goal.period_end}
+              {goal.period_start} to {goal.period_end}
               {goal.linked_entity_type && goal.linked_entity_id
                 ? ` · ${goal.linked_entity_type}#${goal.linked_entity_id}`
                 : ""}
             </Text>
           </VStack>
+        </StackItem>
 
-          <HStack gap={1.5} align="center">
-            {!isAuto && goal.status === "active" && (
-              <Button
-                variant="secondary"
-                size="sm"
-                label="+1"
-                onClick={() => onIncrement(goal, 1)}
-              />
-            )}
+        <HStack gap={1.5} align="center">
+          {!isAuto && goal.status === "active" && (
             <Button
               variant="secondary"
               size="sm"
-              label={
-                goal.status === "paused"
-                  ? "Resume"
-                  : goal.status === "active"
-                    ? "Complete"
-                    : "Reopen"
-              }
-              onClick={() => onToggleStatus(goal)}
+              label="+1"
+              onClick={() => onIncrement(goal, 1)}
             />
-            <Button
-              variant="destructive"
-              size="sm"
-              isIconOnly
-              icon={<Trash2 className="w-3.5 h-3.5" />}
-              label="Delete goal"
-              onClick={() => onRequestDelete(goal.id)}
-            />
-          </HStack>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            label={
+              goal.status === "paused"
+                ? "Resume"
+                : goal.status === "active"
+                  ? "Complete"
+                  : "Reopen"
+            }
+            onClick={() => onToggleStatus(goal)}
+          />
+          <Button
+            variant="destructive"
+            size="sm"
+            isIconOnly
+            icon={<Trash2 className="w-3.5 h-3.5" />}
+            label="Delete goal"
+            onClick={() => onRequestDelete(goal.id)}
+          />
         </HStack>
+      </HStack>
 
-        <ProgressBar
-          label="Progress"
-          value={goal.current_value}
-          max={Math.max(0.1, goal.target_value)}
-          hasValueLabel
-          formatValueLabel={(v, m) =>
-            `${v} / ${m} ${goal.unit} (${m > 0 ? Math.min(100, Math.round((v / m) * 100)) : 0}%)`
-          }
-          variant={progressVariant}
-        />
-      </VStack>
-    </Card>
+      <ProgressBar
+        label="Progress"
+        value={goal.current_value}
+        max={Math.max(0.1, goal.target_value)}
+        hasValueLabel
+        formatValueLabel={(v, m) =>
+          `${v} / ${m} ${goal.unit} (${m > 0 ? Math.min(100, Math.round((v / m) * 100)) : 0}%)`
+        }
+        variant={progressVariant}
+      />
+    </VStack>
   );
 }
 
@@ -435,7 +437,7 @@ export function GoalsOpsView({
                       <Button
                         variant="ghost"
                         size="sm"
-                        label="Configure Bindings in Settings →"
+                        label="Open Sync Settings"
                         onClick={() => onNavigate("settings?tile=sync")}
                       />
                     )}
@@ -477,65 +479,63 @@ export function GoalsOpsView({
                   </HStack>
                 </HStack>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Calendar Card (Read-only status) */}
-                  <Section variant="muted" padding={4}>
-                    <VStack gap={2}>
-                      <SyncFreshnessBar state={calSyncState} dirtyHashMode />
-                      <HStack justify="between" align="start" gap={2} wrap="wrap">
-                        <VStack gap={0.5} style={{ flex: 1, minWidth: 180 }}>
+                <Grid columns={{ minWidth: 260, max: 2 }} gap={4}>
+                  <VStack gap={2}>
+                    <SyncFreshnessBar state={calSyncState} dirtyHashMode />
+                    <HStack justify="between" align="start" gap={2} wrap="wrap">
+                      <StackItem size="fill" className="min-w-44">
+                        <VStack gap={0.5}>
                           <Heading level={4}>Google Calendar (Goals)</Heading>
                           <Text type="code" color="secondary" maxLines={1}>
-                            {calId ?? "Unconfigured — bind in Settings → Analytics, Calendar & Sheets"}
+                            {calId ?? "Not connected — set up in Settings"}
                           </Text>
                           <Text type="supporting" color="secondary">
                             Last sync: {formatTime(calBinding?.last_synced_at)}
                             {calBinding?.last_error ? ` · Error: ${calBinding.last_error}` : ""}
                           </Text>
                         </VStack>
-                        {calId && (
-                          <Link
-                            href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
-                              calId
-                            )}`}
-                            isExternalLink
-                          >
-                            Open
-                          </Link>
-                        )}
-                      </HStack>
-                    </VStack>
-                  </Section>
+                      </StackItem>
+                      {calId && (
+                        <Link
+                          href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
+                            calId
+                          )}`}
+                          isExternalLink
+                        >
+                          Open
+                        </Link>
+                      )}
+                    </HStack>
+                  </VStack>
 
-                  {/* Master Sheet Card (Read-only status) */}
-                  <Section variant="muted" padding={4}>
-                    <VStack gap={2}>
-                      <SyncFreshnessBar state={sheetSyncState} dirtyHashMode />
-                      <HStack justify="between" align="start" gap={2} wrap="wrap">
-                        <VStack gap={0.5} style={{ flex: 1, minWidth: 180 }}>
-                          <Heading level={4}>Master Google Sheet (4 Tabs)</Heading>
+                  <VStack gap={2}>
+                    <SyncFreshnessBar state={sheetSyncState} dirtyHashMode />
+                    <HStack justify="between" align="start" gap={2} wrap="wrap">
+                      <StackItem size="fill" className="min-w-44">
+                        <VStack gap={0.5}>
+                          <Heading level={4}>Master Google Sheet</Heading>
                           <Text type="code" color="secondary" maxLines={1}>
-                            {sheetId ?? "Unconfigured — bind in Settings → Analytics, Calendar & Sheets"}
+                            {sheetId ?? "Not connected — set up in Settings"}
                           </Text>
                           <Text type="supporting" color="secondary">
                             Last sync: {formatTime(sheetBinding?.last_synced_at)}
                             {sheetBinding?.last_error ? ` · Error: ${sheetBinding.last_error}` : ""}
                           </Text>
                         </VStack>
-                        {sheetId && (
-                          <Link
-                            href={`https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-                              sheetId
-                            )}`}
-                            isExternalLink
-                          >
-                            Open
-                          </Link>
-                        )}
-                      </HStack>
-                    </VStack>
-                  </Section>
-                </div>
+                      </StackItem>
+                      {sheetId && (
+                        <Link
+                          href={`https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+                            sheetId
+                          )}`}
+                          isExternalLink
+                        >
+                          Open
+                        </Link>
+                      )}
+                    </HStack>
+                  </VStack>
+                </Grid>
 
                 {reconcileInfo && reconcileInfo.conflicts.length > 0 && (
                   <Banner
@@ -551,7 +551,7 @@ export function GoalsOpsView({
             </Card>
 
             {/* Goals Columns */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <Grid columns={{ minWidth: 320, max: 2 }} gap={5}>
               <Card padding={5} elevation="low">
                 <VStack gap={4}>
                   <VStack gap={0.5}>
@@ -603,7 +603,7 @@ export function GoalsOpsView({
                   </VStack>
                 </VStack>
               </Card>
-            </div>
+            </Grid>
           </VStack>
 
           {/* Create Goal Dialog */}
@@ -636,22 +636,22 @@ export function GoalsOpsView({
                         onChange={(val) => setForm({ ...form, title: val })}
                       />
                       <HStack gap={3}>
-                        <div style={{ flex: 1 }}>
+                        <StackItem size="fill">
                           <Selector
                             label="Cadence"
                             options={CADENCE_OPTIONS}
                             value={form.cadence}
                             onChange={(val) => setForm({ ...form, cadence: val as GoalCadence })}
                           />
-                        </div>
-                        <div style={{ flex: 1 }}>
+                        </StackItem>
+                        <StackItem size="fill">
                           <Selector
                             label="Goal Type"
                             options={GOAL_TYPE_OPTIONS}
                             value={form.goal_type}
                             onChange={(val) => setForm({ ...form, goal_type: val as GoalType })}
                           />
-                        </div>
+                        </StackItem>
                       </HStack>
 
                       {form.goal_type === "automated_metric" ? (
@@ -671,7 +671,7 @@ export function GoalsOpsView({
                       )}
 
                       <HStack gap={3}>
-                        <div style={{ flex: 1 }}>
+                        <StackItem size="fill">
                           <NumberInput
                             label="Target Value"
                             isRequired
@@ -680,15 +680,15 @@ export function GoalsOpsView({
                             value={form.target_value}
                             onChange={(val) => setForm({ ...form, target_value: val })}
                           />
-                        </div>
-                        <div style={{ flex: 1 }}>
+                        </StackItem>
+                        <StackItem size="fill">
                           <TextInput
                             label="Unit"
                             placeholder="clicks, prs, links"
                             value={form.unit}
                             onChange={(val) => setForm({ ...form, unit: val })}
                           />
-                        </div>
+                        </StackItem>
                       </HStack>
 
                       <CheckboxInput

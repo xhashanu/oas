@@ -12,7 +12,7 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Link } from "@astryxdesign/core/Link";
-import { Section } from "@astryxdesign/core/Section";
+import { List, ListItem } from "@astryxdesign/core/List";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
@@ -318,22 +318,25 @@ export function SyncBindingsTile({
             />
           </HStack>
           {(syncStateRes?.states ?? []).length > 0 && (
-            <VStack gap={1.5}>
+            <List hasDividers density="compact" edge="flush">
               {syncStateRes!.states.map((st) => (
-                <Section key={st.resource_key} variant="muted" padding={2}>
-                  <HStack justify="between" align="center" gap={2} wrap="wrap">
+                <ListItem
+                  key={st.resource_key}
+                  label={st.resource_key}
+                  description={
                     <HStack gap={2} align="center">
-                      <Text type="code">{st.resource_key}</Text>
                       <Badge variant={st.last_status === "ok" ? "success" : "neutral"} label={st.last_status || "idle"} />
                       <Badge variant="info" label={`${st.calls_saved_count} saved`} />
                     </HStack>
+                  }
+                  endContent={
                     <Text type="supporting" color="secondary">
                       Last synced {formatTime(st.last_synced_at)}
                     </Text>
-                  </HStack>
-                </Section>
+                  }
+                />
               ))}
-            </VStack>
+            </List>
           )}
         </VStack>
       </Card>
@@ -450,27 +453,32 @@ export function SyncBindingsTile({
           {((sources?.ga4_bindings?.length ?? 0) > 0 || (sources?.gsc_bindings?.length ?? 0) > 0) && (
             <VStack gap={2}>
               <Divider />
-              <Text type="label">Saved Analytics Bindings</Text>
-              {[...(sources?.ga4_bindings ?? []), ...(sources?.gsc_bindings ?? [])].map((b) => (
-                <Section key={b.id} variant="muted" padding={2}>
-                  <HStack justify="between" align="center" gap={2} wrap="wrap">
-                    <HStack gap={1.5} align="center" wrap="wrap">
-                      <Badge variant="neutral" label={b.binding_type} />
-                      <Badge variant="info" label={b.property_key || "default"} />
-                      {b.is_primary && <Badge variant="success" label="Primary" />}
-                      <Text type="code">{b.external_id}</Text>
-                    </HStack>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      isIconOnly
-                      label={`Delete binding ${b.id}`}
-                      icon={<Icon icon={Trash2} size="xsm" />}
-                      onClick={() => void handleDeleteBinding(b.id)}
-                    />
-                  </HStack>
-                </Section>
-              ))}
+              <Text type="label">Saved Analytics Connections</Text>
+              <List hasDividers density="compact" edge="flush">
+                {[...(sources?.ga4_bindings ?? []), ...(sources?.gsc_bindings ?? [])].map((b) => (
+                  <ListItem
+                    key={b.id}
+                    label={b.external_id}
+                    description={
+                      <HStack gap={1.5} align="center" wrap="wrap">
+                        <Badge variant="neutral" label={b.binding_type} />
+                        <Badge variant="info" label={b.property_key || "default"} />
+                        {b.is_primary && <Badge variant="success" label="Primary" />}
+                      </HStack>
+                    }
+                    endContent={
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        isIconOnly
+                        label={`Delete binding ${b.id}`}
+                        icon={<Icon icon={Trash2} size="xsm" />}
+                        onClick={() => void handleDeleteBinding(b.id)}
+                      />
+                    }
+                  />
+                ))}
+              </List>
             </VStack>
           )}
         </VStack>
@@ -499,35 +507,31 @@ export function SyncBindingsTile({
           <Divider />
 
           <Grid columns={{ minWidth: 260, max: 2 }} gap={4}>
-            <Section variant="muted" padding={4}>
-              <VStack gap={2}>
-                <Heading level={4}>Provision New Goals Calendar</Heading>
-                <TextInput label="Calendar Name" value={newCalName} onChange={setNewCalName} />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  isLoading={busy === "create_cal"}
-                  icon={<Icon icon={Calendar} size="xsm" />}
-                  label="Create & Bind Calendar"
-                  onClick={() => void handleCreateCal()}
-                />
-              </VStack>
-            </Section>
+            <VStack gap={2}>
+              <Heading level={4}>Create New Goals Calendar</Heading>
+              <TextInput label="Calendar Name" value={newCalName} onChange={setNewCalName} />
+              <Button
+                variant="secondary"
+                size="sm"
+                isLoading={busy === "create_cal"}
+                icon={<Icon icon={Calendar} size="xsm" />}
+                label="Create & Connect Calendar"
+                onClick={() => void handleCreateCal()}
+              />
+            </VStack>
 
-            <Section variant="muted" padding={4}>
-              <VStack gap={2}>
-                <Heading level={4}>Provision New 4-Tab Master Sheet</Heading>
-                <TextInput label="Spreadsheet Title" value={newSheetName} onChange={setNewSheetName} />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  isLoading={busy === "create_sheet"}
-                  icon={<Icon icon={Plus} size="xsm" />}
-                  label="Create & Bind Master Sheet"
-                  onClick={() => void handleCreateSheet()}
-                />
-              </VStack>
-            </Section>
+            <VStack gap={2}>
+              <Heading level={4}>Create New Tracking Sheet</Heading>
+              <TextInput label="Spreadsheet Title" value={newSheetName} onChange={setNewSheetName} />
+              <Button
+                variant="secondary"
+                size="sm"
+                isLoading={busy === "create_sheet"}
+                icon={<Icon icon={Plus} size="xsm" />}
+                label="Create & Connect Sheet"
+                onClick={() => void handleCreateSheet()}
+              />
+            </VStack>
           </Grid>
 
           <FormLayout>
@@ -601,43 +605,48 @@ export function SyncBindingsTile({
           </FormLayout>
 
           {(opsStatus?.bindings.length ?? 0) === 0 ? (
-            <EmptyState title="No Calendar or Sheet Bindings Saved" isCompact />
+            <EmptyState title="No Calendar or Sheet Connections Saved" isCompact />
           ) : (
             <VStack gap={1.5}>
               <Divider />
-              <Text type="label">Saved Calendar &amp; Sheet Bindings</Text>
-              {opsStatus!.bindings.map((b) => (
-                <Section key={b.id} variant="muted" padding={2}>
-                  <HStack justify="between" align="center" gap={2} wrap="wrap">
-                    <HStack gap={2} align="center" wrap="wrap">
-                      <Badge variant="neutral" label={b.binding_type} />
-                      <Badge variant="info" label={b.property_key || "default"} />
-                      {b.is_primary && <Badge variant="success" label="Primary" />}
-                      <Text type="code">{b.external_id}</Text>
-                      {b.last_synced_at && (
-                        <Link
-                          href={
-                            b.binding_type === "calendar_goals"
-                              ? `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(b.external_id)}`
-                              : `https://docs.google.com/spreadsheets/d/${encodeURIComponent(b.external_id)}`
-                          }
-                          isExternalLink
-                        >
-                          Open
-                        </Link>
-                      )}
-                    </HStack>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      isIconOnly
-                      label={`Delete binding ${b.id}`}
-                      icon={<Icon icon={Trash2} size="xsm" />}
-                      onClick={() => void handleDeleteBinding(b.id)}
-                    />
-                  </HStack>
-                </Section>
-              ))}
+              <Text type="label">Saved Calendar &amp; Sheet Connections</Text>
+              <List hasDividers density="compact" edge="flush">
+                {opsStatus!.bindings.map((b) => (
+                  <ListItem
+                    key={b.id}
+                    label={b.external_id}
+                    description={
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <Badge variant="neutral" label={b.binding_type} />
+                        <Badge variant="info" label={b.property_key || "default"} />
+                        {b.is_primary && <Badge variant="success" label="Primary" />}
+                        {b.last_synced_at && (
+                          <Link
+                            href={
+                              b.binding_type === "calendar_goals"
+                                ? `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(b.external_id)}`
+                                : `https://docs.google.com/spreadsheets/d/${encodeURIComponent(b.external_id)}`
+                            }
+                            isExternalLink
+                          >
+                            Open
+                          </Link>
+                        )}
+                      </HStack>
+                    }
+                    endContent={
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        isIconOnly
+                        label={`Delete binding ${b.id}`}
+                        icon={<Icon icon={Trash2} size="xsm" />}
+                        onClick={() => void handleDeleteBinding(b.id)}
+                      />
+                    }
+                  />
+                ))}
+              </List>
             </VStack>
           )}
         </VStack>

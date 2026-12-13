@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Download, GitBranch, GitCommit, History, RefreshCw } from "lucide-react";
+import { Download, GitCommit, History, RefreshCw } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -7,11 +7,11 @@ import { Card } from "@astryxdesign/core/Card";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
-import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
@@ -93,7 +93,7 @@ export function UpdatesTimelineTile({
         onNotify("Already up to date with origin/main");
       } else {
         onNotify(
-          `Pulled ${res.commits_pulled} commit${res.commits_pulled === 1 ? "" : "s"} (${res.previous_sha.slice(0, 7)} → ${res.new_sha.slice(0, 7)})`
+          `Pulled ${res.commits_pulled} update${res.commits_pulled === 1 ? "" : "s"} (${res.previous_sha.slice(0, 7)} to ${res.new_sha.slice(0, 7)})`
         );
       }
     } catch (err) {
@@ -183,74 +183,22 @@ export function UpdatesTimelineTile({
 
           <Divider />
 
-          <Grid columns={{ minWidth: 200, max: 4 }} gap={3}>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Running Commit (HEAD)
-                </Text>
-                <Text type="code" weight="bold">
-                  {status.head_short_sha ?? "N/A"}
-                </Text>
-                <Text type="supporting" color="secondary">
-                  {status.head_message || "No git metadata"}
-                </Text>
-              </VStack>
-            </Section>
-
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Checkout State
-                </Text>
-                <HStack gap={1.5} align="center">
-                  <Icon icon={GitBranch} size="xsm" />
-                  <Text type="code">
-                    {status.detached
-                      ? "detached HEAD"
-                      : status.branch ?? "unknown"}
-                  </Text>
-                </HStack>
-                <Text type="supporting" color="secondary">
-                  {status.dirty
-                    ? `${status.dirty_files.length} modified tracked file(s)`
-                    : "Clean working tree"}
-                </Text>
-              </VStack>
-            </Section>
-
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Last Production Release
-                </Text>
-                <Text type="code" weight="bold">
-                  {release?.tag ?? "Local / Unrecorded"}
-                </Text>
-                <Text type="supporting" color="secondary">
-                  {release?.deployed_at_utc
-                    ? formatTime(release.deployed_at_utc)
-                    : "No server-deploy.sh run yet"}
-                </Text>
-              </VStack>
-            </Section>
-
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Alembic DB Revision
-                </Text>
-                <Text type="code" weight="bold">
-                  {status.alembic_revision ?? "uninitialized"}
-                </Text>
-                <Text type="supporting" color="secondary">
-                  {status.head_timestamp
-                    ? `HEAD: ${formatTime(status.head_timestamp)}`
-                    : "Schema head"}
-                </Text>
-              </VStack>
-            </Section>
-          </Grid>
+          <MetadataList columns="multi" orientation="horizontal">
+            <MetadataListItem label="Current Version">
+              {status.head_short_sha ?? "N/A"} {status.head_message ? `· ${status.head_message}` : ""}
+            </MetadataListItem>
+            <MetadataListItem label="Branch">
+              {status.detached ? "detached" : status.branch ?? "unknown"} (
+              {status.dirty ? `${status.dirty_files.length} local edits` : "Clean"})
+            </MetadataListItem>
+            <MetadataListItem label="Last Production Release">
+              {release?.tag ?? "Local"} ·{" "}
+              {release?.deployed_at_utc ? formatTime(release.deployed_at_utc) : "Not deployed via script"}
+            </MetadataListItem>
+            <MetadataListItem label="Database Schema">
+              {status.alembic_revision ?? "uninitialized"}
+            </MetadataListItem>
+          </MetadataList>
 
           <HStack justify="between" align="center" wrap="wrap" gap={3}>
             <Switch
@@ -277,7 +225,7 @@ export function UpdatesTimelineTile({
                 title={
                   pullResult.already_up_to_date
                     ? "Already up to date with origin/main"
-                    : `Pulled ${pullResult.commits_pulled} commit(s) (${pullResult.previous_sha.slice(0, 7)} → ${pullResult.new_sha.slice(0, 7)})`
+                    : `Pulled ${pullResult.commits_pulled} update(s) (${pullResult.previous_sha.slice(0, 7)} to ${pullResult.new_sha.slice(0, 7)})`
                 }
                 description={[
                   pullResult.frontend_changed ? "Frontend files changed (rebuild/release needed)." : null,
@@ -339,25 +287,23 @@ export function UpdatesTimelineTile({
             {filteredTimeline.length === 0 ? (
               <EmptyState title="No timeline events match this filter" isCompact />
             ) : (
-              <VStack gap={2}>
+              <List hasDividers density="balanced" edge="flush">
                 {filteredTimeline.map((item) => {
                   const badge = badgeForTimelineItem(item);
                   return (
-                    <Section key={item.id} variant="muted" padding={3}>
-                      <HStack justify="between" align="start" gap={3} wrap="wrap">
-                        <VStack gap={1}>
-                          <HStack gap={2} align="center" wrap="wrap">
-                            <Icon icon={GitCommit} size="xsm" />
-                            <Badge variant={badge.variant} label={badge.label} />
-                            {item.short_sha ? (
-                              <Text type="code">{item.short_sha}</Text>
-                            ) : null}
-                            {item.tag ? (
-                              <Badge variant="neutral" label={item.tag} />
-                            ) : null}
-                          </HStack>
-                          <Text type="label">{item.title}</Text>
-                        </VStack>
+                    <ListItem
+                      key={item.id}
+                      align="first-line"
+                      startContent={<Icon icon={GitCommit} size="xsm" color="secondary" />}
+                      label={item.title}
+                      description={
+                        <HStack gap={2} align="center" wrap="wrap">
+                          <Badge variant={badge.variant} label={badge.label} />
+                          {item.short_sha ? <Text type="code">{item.short_sha}</Text> : null}
+                          {item.tag ? <Badge variant="neutral" label={item.tag} /> : null}
+                        </HStack>
+                      }
+                      endContent={
                         <VStack gap={0.5} align="end">
                           <Text type="supporting" color="secondary">
                             {item.author}
@@ -366,11 +312,11 @@ export function UpdatesTimelineTile({
                             {item.timestamp ? formatTime(item.timestamp) : "—"}
                           </Text>
                         </VStack>
-                      </HStack>
-                    </Section>
+                      }
+                    />
                   );
                 })}
-              </VStack>
+              </List>
             )}
           </ScrollableArea>
         </VStack>

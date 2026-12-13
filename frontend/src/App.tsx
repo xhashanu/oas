@@ -17,6 +17,7 @@ import { BacklinkStudioView, type BacklinkStudioSubtab } from "./views/BacklinkS
 import { DomainsView } from "./views/DomainsView";
 import type { OpenDomainTab } from "./views/DomainWorkspaceView";
 import { GoalsCodeView, type GoalsCodeSubtab } from "./views/GoalsCodeView";
+import { HumanTasksView } from "./views/HumanTasksView";
 import { InboxView, type InboxSubtab } from "./views/InboxView";
 import { type LiveBrowserIntent } from "./views/LiveBrowserView";
 import { LoginView } from "./views/LoginView";
@@ -28,6 +29,7 @@ import { SettingsView, type SettingsTileId } from "./views/SettingsView";
 
 const TABS = [
   "dashboard",
+  "human-tasks",
   "office",
   "domains",
   "inbox",
@@ -125,6 +127,10 @@ function parseRouteString(rawInput: string): ParsedRoute {
     case "overview":
     case "dashboard":
       return { tab: "dashboard" };
+    case "human-tasks":
+    case "human_tasks":
+    case "handoffs":
+      return { tab: "human-tasks" };
     case "prospects":
       return resolveProspectId
         ? { tab: "domains", resolveProspectId }
@@ -456,8 +462,7 @@ function DashboardApp() {
       return;
     }
     if (action === "open_needs_human") {
-      setBacklinkIntent({ preset: "needs_human" });
-      navigate("backlinks");
+      navigate("human-tasks");
       return;
     }
     if (action === "edit_brand_kit") {
@@ -531,15 +536,17 @@ function DashboardApp() {
   const outboundPaused = Boolean(overview?.controls?.outbound_paused);
   const activeWorkers = Number(overview?.components?.active_workers ?? 0);
   const unhandledReplies = overview?.pending_actions.unhandled_replies ?? 0;
+  const humanTasksCount = overview?.pending_actions.backlink_needs_human ?? 0;
   const pendingBacklinkQueue =
     (overview?.pending_actions.backlink_pending_approval ?? 0) +
-    (overview?.pending_actions.backlink_needs_human ?? 0);
+    humanTasksCount;
   const pendingDrafts = overview?.pending_actions.drafts_awaiting_approval ?? 0;
   const unverifiedVault =
     (overview?.pending_actions.unverified_profiles ?? overview?.vault_summary?.unverified ?? 0) +
     (overview?.vault_summary?.needs_attention ?? 0);
 
   const badges: Record<string, number | undefined> = {
+    "human-tasks": humanTasksCount,
     inbox: unhandledReplies,
     backlinks: pendingBacklinkQueue + pendingDrafts,
     vault: unverifiedVault,
@@ -592,6 +599,24 @@ function DashboardApp() {
             onNavigate={navigate}
             onRefresh={() => void loadOverview()}
             onNotify={notify}
+          />
+        )}
+
+        {tab === "human-tasks" && (
+          <HumanTasksView
+            onNotify={notify}
+            onNavigate={navigate}
+            onOpenLiveBrowser={(url, actionId, opts) => {
+              setLiveBrowserIntent({
+                url,
+                actionId,
+                autoTakeControl: true,
+                mode: opts?.mode,
+                includeFailed: opts?.includeFailed,
+              });
+              navigate("backlinks?subtab=live_browser");
+            }}
+            onRefreshOverview={() => void loadOverview()}
           />
         )}
 

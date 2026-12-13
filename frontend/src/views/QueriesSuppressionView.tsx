@@ -11,10 +11,12 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { Grid } from "@astryxdesign/core/Grid";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { Section } from "@astryxdesign/core/Section";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import {
@@ -178,8 +180,8 @@ export function QueriesSuppressionView({
       const res = await api.checkSuppression(supValue.trim());
       setCheckResult(
         res.suppressed
-          ? `SUPPRESSED (matches: ${res.matches.join(", ")})`
-          : `CLEAR (checked chain: ${res.chain.join(" → ")})`
+          ? `Blocked (${res.matches.join(", ")})`
+          : `Clear (checked: ${res.chain.join(" / ")})`
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Check failed", "error");
@@ -253,7 +255,7 @@ export function QueriesSuppressionView({
                     </Text>
                   </VStack>
                   {searchStatus && (
-                    <div style={{ minWidth: 260 }}>
+                    <StackItem className="min-w-64">
                       <ProgressBar
                         label={`Google CSE (${searchStatus.google_cse.date_pt} PT)`}
                         value={searchStatus.google_cse.used}
@@ -268,7 +270,7 @@ export function QueriesSuppressionView({
                             : "neutral"
                         }
                       />
-                    </div>
+                    </StackItem>
                   )}
                 </HStack>
 
@@ -276,7 +278,7 @@ export function QueriesSuppressionView({
 
                 <form onSubmit={(e) => void handleTestSearch(e)}>
                   <HStack gap={2} align="center" wrap="wrap">
-                    <div style={{ flex: "1 1 260px" }}>
+                    <StackItem size="fill" className="min-w-64">
                       <TextInput
                         label="Live search test query"
                         isLabelHidden
@@ -284,7 +286,7 @@ export function QueriesSuppressionView({
                         value={testQuery}
                         onChange={(val) => setTestQuery(val)}
                       />
-                    </div>
+                    </StackItem>
                     <Selector
                       label="Search provider"
                       isLabelHidden
@@ -321,25 +323,33 @@ export function QueriesSuppressionView({
                         label={testCached ? "Cached (0 quota)" : "Live API"}
                       />
                     </HStack>
-                    <VStack gap={2} style={{ maxHeight: 280, overflowY: "auto" }}>
-                      {testResults.map((r) => (
-                        <Section key={r.url} variant="muted" padding={3}>
-                          <VStack gap={0.5}>
-                            <Link href={r.url} isExternalLink>
-                              {r.rank}. {r.title || r.url}
-                            </Link>
-                            <Text type="code" color="secondary" maxLines={1}>
-                              {r.url}
-                            </Text>
-                            {r.snippet && (
-                              <Text type="supporting" color="secondary">
-                                {r.snippet}
-                              </Text>
-                            )}
-                          </VStack>
-                        </Section>
-                      ))}
-                    </VStack>
+                    <ScrollableArea axis="block" height={280} label="Search test results">
+                      <List hasDividers density="compact" edge="flush">
+                        {testResults.map((r) => (
+                          <ListItem
+                            key={r.url}
+                            align="first-line"
+                            label={
+                              <Link href={r.url} isExternalLink>
+                                {r.rank}. {r.title || r.url}
+                              </Link>
+                            }
+                            description={
+                              <VStack gap={0.5}>
+                                <Text type="code" color="secondary" maxLines={1}>
+                                  {r.url}
+                                </Text>
+                                {r.snippet && (
+                                  <Text type="supporting" color="secondary" textWrap="pretty">
+                                    {r.snippet}
+                                  </Text>
+                                )}
+                              </VStack>
+                            }
+                          />
+                        ))}
+                      </List>
+                    </ScrollableArea>
                   </VStack>
                 )}
               </VStack>
@@ -347,7 +357,7 @@ export function QueriesSuppressionView({
             )}
 
             {/* Discovery Query Queue + Suppression List */}
-            <div className={mode === "all" ? "grid grid-cols-1 lg:grid-cols-2 gap-5" : "grid grid-cols-1 gap-5"}>
+            <Grid columns={mode === "all" ? { minWidth: 340, max: 2 } : 1} gap={5}>
               {(mode === "all" || mode === "discovery") && (
               <Card padding={5} elevation="low">
                 <VStack gap={4}>
@@ -381,7 +391,7 @@ export function QueriesSuppressionView({
                           value={queryCategory}
                           onChange={(val) => setQueryCategory(val)}
                         />
-                        <div style={{ flex: "1 1 200px" }}>
+                        <StackItem size="fill" className="min-w-48">
                           <TextInput
                             label="Discovery query"
                             isLabelHidden
@@ -389,7 +399,7 @@ export function QueriesSuppressionView({
                             value={queryText}
                             onChange={(val) => setQueryText(val)}
                           />
-                        </div>
+                        </StackItem>
                         <Button type="submit" variant="primary" label="Add Query" />
                         <Button
                           variant="secondary"
@@ -407,32 +417,25 @@ export function QueriesSuppressionView({
 
                   <Divider />
 
-                  <VStack gap={2}>
+                  <List hasDividers density="compact" edge="flush">
                     {queries
                       .filter((q) => categoryFilter === "all" || q.category === categoryFilter)
                       .map((q) => (
-                      <Section key={q.id} variant="muted" padding={3}>
-                        <HStack justify="between" align="center" gap={3}>
-                          <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
-                            <HStack gap={1.5} align="center">
-                              <Badge variant="info" label={q.category} />
-                              <Text type="code" maxLines={1}>
-                                {q.query_text}
-                              </Text>
-                            </HStack>
-                            <Text type="supporting" color="secondary" hasTabularNumbers>
-                              Runs: {q.total_runs} · Prospects: {q.prospects_found} · Last:{" "}
-                              {formatTime(q.last_run_at)}
-                            </Text>
-                          </VStack>
+                      <ListItem
+                        key={q.id}
+                        align="first-line"
+                        label={q.query_text}
+                        description={`Runs: ${q.total_runs} · Found: ${q.prospects_found} · Last: ${formatTime(q.last_run_at)}`}
+                        endContent={
                           <HStack gap={1.5} align="center">
+                            <Badge variant="info" label={q.category} />
                             <Button
                               variant="secondary"
                               size="sm"
                               isIconOnly
                               icon={<Play className="w-3.5 h-3.5" />}
-                              label="Run Discovery Now"
-                              tooltip="Run Discovery Now"
+                              label="Run Search Now"
+                              tooltip="Run Search Now"
                               onClick={() => void runQuery(q.id)}
                             />
                             <Button
@@ -451,13 +454,13 @@ export function QueriesSuppressionView({
                               }
                             />
                           </HStack>
-                        </HStack>
-                      </Section>
+                        }
+                      />
                     ))}
-                    {queries.length === 0 && (
-                      <EmptyState title="No queries configured" isCompact />
-                    )}
-                  </VStack>
+                  </List>
+                  {queries.length === 0 && (
+                    <EmptyState title="No saved search queries yet" isCompact />
+                  )}
                 </VStack>
               </Card>
               )}
@@ -466,40 +469,40 @@ export function QueriesSuppressionView({
               <Card padding={5} elevation="low">
                 <VStack gap={4}>
                   <VStack gap={0.5}>
-                    <Heading level={3}>Suppression List</Heading>
+                    <Heading level={3}>Do-Not-Contact / Blocked List</Heading>
                     <Text type="supporting" color="secondary">
-                      Email &amp; parent-domain opt-out / bounce protection
+                      Emails and domains skipped automatically across outreach and submissions
                     </Text>
                   </VStack>
 
                   <form onSubmit={(e) => void addSup(e)}>
                     <HStack gap={2} align="center" wrap="wrap">
-                      <div style={{ flex: "1 1 180px" }}>
+                      <StackItem size="fill" className="min-w-44">
                         <TextInput
-                          label="Email or domain to suppress"
+                          label="Email or domain to block"
                           isLabelHidden
-                          placeholder="email@domain.edu or domain.edu"
+                          placeholder="email@domain.com or domain.com"
                           value={supValue}
                           onChange={(val) => setSupValue(val)}
                         />
-                      </div>
+                      </StackItem>
                       <Button
                         variant="secondary"
-                        label="Check Chain"
+                        label="Check"
                         onClick={() => void checkSup()}
                       />
                       <Button
                         type="submit"
                         variant="destructive"
                         icon={<ShieldBan className="w-3.5 h-3.5" />}
-                        label="Suppress"
+                        label="Add Block"
                       />
                     </HStack>
                   </form>
 
                   {checkResult && (
                     <Banner
-                      status={checkResult.startsWith("SUPPRESSED") ? "warning" : "info"}
+                      status={checkResult.startsWith("Blocked") ? "warning" : "info"}
                       container="card"
                       title={checkResult}
                     />
@@ -507,37 +510,39 @@ export function QueriesSuppressionView({
 
                   <Divider />
 
-                  <VStack gap={2} style={{ maxHeight: 380, overflowY: "auto" }}>
-                    {suppressions.map((s) => (
-                      <Section key={s.id} variant="muted" padding={3}>
-                        <HStack justify="between" align="center" gap={2}>
-                          <HStack gap={2} align="center" wrap="wrap">
-                            <Text type="code">{s.value}</Text>
-                            <Badge variant="neutral" label={`${s.entry_type} · ${s.reason}`} />
-                          </HStack>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            label="Remove"
-                            onClick={() =>
-                              setPendingDelete({
-                                kind: "suppression",
-                                id: s.id,
-                                label: s.value,
-                              })
+                  <ScrollableArea axis="block" height={380} label="Blocked list">
+                    {suppressions.length === 0 ? (
+                      <EmptyState title="Blocked list is empty" isCompact />
+                    ) : (
+                      <List hasDividers density="compact" edge="flush">
+                        {suppressions.map((s) => (
+                          <ListItem
+                            key={s.id}
+                            label={s.value}
+                            description={`${s.entry_type} · ${s.reason}`}
+                            endContent={
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                label="Remove"
+                                onClick={() =>
+                                  setPendingDelete({
+                                    kind: "suppression",
+                                    id: s.id,
+                                    label: s.value,
+                                  })
+                                }
+                              />
                             }
                           />
-                        </HStack>
-                      </Section>
-                    ))}
-                    {suppressions.length === 0 && (
-                      <EmptyState title="Suppression list is empty" isCompact />
+                        ))}
+                      </List>
                     )}
-                  </VStack>
+                  </ScrollableArea>
                 </VStack>
               </Card>
               )}
-            </div>
+            </Grid>
           </VStack>
 
           <AlertDialog

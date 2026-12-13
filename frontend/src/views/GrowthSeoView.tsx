@@ -14,11 +14,14 @@ import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import {
   Table,
@@ -41,6 +44,7 @@ import {
 } from "../api/client";
 import { SyncFreshnessBar } from "../components/SyncFreshnessBar";
 import { formatTime, StatusBadge } from "../components/ui";
+import { formatStatusLabel } from "../utils/plainLabels";
 
 type PageFilter = "all" | "striking_distance" | "low_ctr" | "index_issues";
 
@@ -88,34 +92,8 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
     <VStack gap={2}>
       <HStack justify="between" align="center" wrap="wrap" gap={2}>
         <HStack gap={4} align="center">
-          <HStack gap={1.5} align="center">
-            <span
-              style={{
-                width: 12,
-                height: 3,
-                borderRadius: 2,
-                backgroundColor: "var(--color-accent, #18181b)",
-                display: "inline-block",
-              }}
-            />
-            <Text type="supporting" color="secondary">
-              GSC Clicks
-            </Text>
-          </HStack>
-          <HStack gap={1.5} align="center">
-            <span
-              style={{
-                width: 12,
-                height: 3,
-                borderRadius: 2,
-                backgroundColor: "#059669",
-                display: "inline-block",
-              }}
-            />
-            <Text type="supporting" color="secondary">
-              GA4 Sessions
-            </Text>
-          </HStack>
+          <StatusDot variant="accent" label="Search Clicks" />
+          <StatusDot variant="success" label="Website Sessions" />
         </HStack>
         {activePoint && (
           <Badge
@@ -128,6 +106,7 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="w-full h-56 overflow-visible select-none"
+        aria-label="Organic traffic trend chart"
         onMouseLeave={() => setHoverIdx(null)}
       >
         {[0, 0.25, 0.5, 0.75, 1].map((t) => {
@@ -140,7 +119,7 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
                 y1={y}
                 x2={width - padR}
                 y2={y}
-                stroke="var(--color-border-subtle, #d4d4d8)"
+                stroke="var(--color-border-subtle)"
                 strokeDasharray="3 3"
               />
               <text
@@ -148,7 +127,7 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
                 y={y + 3}
                 textAnchor="end"
                 fontSize="10"
-                fill="var(--color-text-secondary, #71717a)"
+                fill="var(--color-text-secondary)"
               >
                 {label}
               </text>
@@ -156,11 +135,11 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
           );
         })}
 
-        <path d={sessionsPath} fill="none" stroke="#059669" strokeWidth="2.2" />
+        <path d={sessionsPath} fill="none" stroke="var(--color-data-categorical-green)" strokeWidth="2.2" />
         <path
           d={clicksPath}
           fill="none"
-          stroke="var(--color-accent, #18181b)"
+          stroke="var(--color-accent)"
           strokeWidth="2.2"
         />
 
@@ -177,13 +156,13 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
                 cx={cx}
                 cy={yOf(d.sessions || 0)}
                 r={hoverIdx === i ? 4.5 : 2.5}
-                fill="#059669"
+                fill="var(--color-data-categorical-green)"
               />
               <circle
                 cx={cx}
                 cy={yOf(d.clicks || 0)}
                 r={hoverIdx === i ? 4.5 : 2.5}
-                fill="var(--color-accent, #18181b)"
+                fill="var(--color-accent)"
               />
               {showLabel && (
                 <text
@@ -191,7 +170,7 @@ function TrendChart({ series }: { series: DailyMetricPoint[] }) {
                   y={height - 6}
                   textAnchor="middle"
                   fontSize="10"
-                  fill="var(--color-text-secondary, #71717a)"
+                  fill="var(--color-text-secondary)"
                 >
                   {d.date.slice(5)}
                 </text>
@@ -646,7 +625,7 @@ export function GrowthSeoView({
       <Button
         variant="ghost"
         size="sm"
-        label="Configure Bindings in Settings →"
+        label="Manage Analytics Connections"
         onClick={() => onNavigate("settings?tile=sync")}
       />
     </HStack>
@@ -794,14 +773,14 @@ export function GrowthSeoView({
                       container="card"
                       title="Discovery API Warnings"
                       description={Object.entries(sources.discovery_errors)
-                        .map(([k, v]) => `${k.toUpperCase()}: ${v}`)
+                        .map(([k, v]) => `${formatStatusLabel(k)}: ${v}`)
                         .join(" · ")}
                     />
                   )}
 
                   <form onSubmit={handleApplyManualDisplay}>
                     <VStack gap={3}>
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <Grid columns={{ minWidth: 220, max: 3 }} gap={3}>
                         <Selector
                           label="Google Account (Display & Sync)"
                           options={acctSelectorOptions}
@@ -848,7 +827,7 @@ export function GrowthSeoView({
                             onChange={(val) => setGscInput(val)}
                           />
                         </VStack>
-                      </div>
+                      </Grid>
 
                       <HStack justify="between" align="center" wrap="wrap" gap={2}>
                         <Text type="supporting" color="secondary">
@@ -864,7 +843,7 @@ export function GrowthSeoView({
                           <Button
                             variant="ghost"
                             size="sm"
-                            label="Edit Bindings in Settings →"
+                            label="Open Connections in Settings"
                             onClick={() => onNavigate("settings?tile=sync")}
                           />
                         </HStack>
@@ -876,7 +855,7 @@ export function GrowthSeoView({
             )}
 
             {/* KPI Strip */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            <Grid columns={{ minWidth: 165, max: 6 }} gap={3}>
               <Card padding={4} elevation="low">
                 <VStack gap={1}>
                   <Text type="supporting" color="secondary">
@@ -931,12 +910,12 @@ export function GrowthSeoView({
               <Card padding={4} elevation="low">
                 <VStack gap={1}>
                   <Text type="supporting" color="secondary">
-                    GSC Lag Anchor
+                    Search Console Anchor Date
                   </Text>
                   <Text type="code">{w7?.gsc_max_date ?? "Not synced"}</Text>
                 </VStack>
               </Card>
-            </div>
+            </Grid>
 
             <Card padding={5} elevation="low">
               <VStack gap={3}>
@@ -975,7 +954,7 @@ export function GrowthSeoView({
                   </TabList>
                 </HStack>
 
-                <div style={{ overflowX: "auto" }}>
+                <ScrollableArea axis="inline" label="Page opportunities table">
                   <Table density="compact" dividers="rows" hasHover>
                     <TableHeader>
                       <TableRow isHeaderRow>
@@ -1077,7 +1056,7 @@ export function GrowthSeoView({
                       )}
                     </TableBody>
                   </Table>
-                </div>
+                </ScrollableArea>
               </VStack>
             </Card>
             <Card padding={5} elevation="low">
@@ -1113,7 +1092,7 @@ export function GrowthSeoView({
                   </HStack>
                 </HStack>
 
-                <div style={{ overflowX: "auto" }}>
+                <ScrollableArea axis="inline" label="Post-merge SEO lift table">
                   <Table density="compact" dividers="rows" hasHover>
                     <TableHeader>
                       <TableRow isHeaderRow>
@@ -1215,7 +1194,7 @@ export function GrowthSeoView({
                       )}
                     </TableBody>
                   </Table>
-                </div>
+                </ScrollableArea>
               </VStack>
             </Card>
           </VStack>

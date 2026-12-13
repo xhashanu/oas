@@ -3,6 +3,7 @@ import {
   Bot,
   Compass,
   Globe,
+  Hand,
   Inbox,
   KeyRound,
   LayoutDashboard,
@@ -45,18 +46,19 @@ export const SIDEBAR_DOMAINS: NavDomain[] = [
     title: "Workspace",
     items: [
       { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-      { id: "office", label: "Office Room", icon: Bot },
-      { id: "domains", label: "Domains", icon: Globe },
+      { id: "human-tasks", label: "Human Tasks", icon: Hand },
+      { id: "domains", label: "Websites", icon: Globe },
       { id: "inbox", label: "Inbox", icon: Inbox },
+      { id: "office", label: "AI Team", icon: Bot },
     ],
   },
   {
     title: "Growth",
     items: [
-      { id: "backlinks", label: "Backlink Studio", icon: Compass },
-      { id: "vault", label: "Profiles & Vault", icon: KeyRound },
+      { id: "backlinks", label: "Link Building", icon: Compass },
+      { id: "vault", label: "Saved Logins", icon: KeyRound },
       { id: "seo", label: "SEO & Analytics", icon: LineChart },
-      { id: "goals", label: "Goals & Code", icon: Target },
+      { id: "goals", label: "Goals & Site Fixes", icon: Target },
     ],
   },
   {
@@ -96,9 +98,9 @@ export function AppShell({
       collapsible
       header={
         <SideNavHeading
-          heading="OAS v2.0"
-          subheading="Domain Growth OS"
-          icon={<Badge variant="info" label="O2" />}
+          heading="OAS"
+          subheading="Site Growth Hub"
+          icon={<Icon icon={Compass} size="sm" color="accent" />}
         />
       }
       footer={
@@ -107,7 +109,7 @@ export function AppShell({
           size="sm"
           width="100%"
           icon={<Icon icon={LogOut} size="sm" />}
-          label="Lock Console"
+          label="Sign out"
           onClick={onLogout}
         />
       }
@@ -125,7 +127,13 @@ export function AppShell({
                 endContent={
                   badgeVal !== undefined && badgeVal > 0 ? (
                     <Badge
-                      variant={item.id === "backlinks" || item.id === "vault" ? "warning" : "info"}
+                      variant={
+                        item.id === "human-tasks" ||
+                        item.id === "backlinks" ||
+                        item.id === "vault"
+                          ? "warning"
+                          : "info"
+                      }
                       label={String(badgeVal)}
                     />
                   ) : undefined
@@ -141,43 +149,42 @@ export function AppShell({
 
   const topNav = (
     <TopNav
-      label="Operations command bar"
+      label="Workspace command bar"
       centerContent={
         <Button
           variant="secondary"
           size="sm"
           icon={<Icon icon={Search} size="xsm" />}
-          label="Jump to view, domain, or command..."
+          label="Search or jump anywhere..."
           endContent={<Kbd keys="mod+k" />}
           onClick={onOpenCommandPalette}
         />
       }
       endContent={
         <HStack gap={2} align="center" wrap="wrap">
-          <Tooltip content="Open System, Jobs & Audit tile in Settings">
+          <Tooltip content="View active background tasks and system status">
             <Button
               variant="secondary"
               size="sm"
               icon={<Icon icon={Bot} size="sm" color={activeWorkers > 0 ? "success" : "secondary"} />}
-              label={activeWorkers === 1 ? "1 Worker" : `${activeWorkers} Workers`}
+              label={activeWorkers === 1 ? "1 Task Active" : `${activeWorkers} Tasks Active`}
               onClick={() => onSelectTab("settings?tile=system")}
             />
           </Tooltip>
 
-          <Tooltip content="Configure Outbound & Autonomy controls in Settings">
+          <Tooltip content="Email safety and automation controls">
             <Button
               variant={outboundPaused ? "destructive" : "secondary"}
               size="sm"
               icon={<Icon icon={outboundPaused ? ShieldAlert : ShieldCheck} size="sm" />}
-              label={outboundPaused ? "Outbound Paused" : "Outbound Active"}
+              label={outboundPaused ? "Sending Paused" : "Sending Active"}
               onClick={() => onSelectTab("settings?tile=autonomy")}
             />
           </Tooltip>
 
           <StatusIndicator
             variant={wsConnected ? "success" : "warning"}
-            text={wsConnected ? "Live WS" : "Reconnecting"}
-            isPulsing={wsConnected}
+            text={wsConnected ? "Connected" : "Reconnecting"}
           />
 
           <Button

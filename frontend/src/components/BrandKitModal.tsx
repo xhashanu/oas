@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { ImagePlus, Upload } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
@@ -10,7 +9,6 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { Section } from "@astryxdesign/core/Section";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
-import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { api, BrandKit } from "../api/client";
@@ -307,9 +305,7 @@ export function BrandKitModal({
                       {kit.screenshot_assets && kit.screenshot_assets.length > 0 && (
                         <HStack gap={1.5} wrap="wrap">
                           {kit.screenshot_assets.map((name) => (
-                            <Card key={name} padding={2} elevation="none">
-                              <Text type="code">{name}</Text>
-                            </Card>
+                            <Badge key={name} variant="neutral" label={name} />
                           ))}
                         </HStack>
                       )}

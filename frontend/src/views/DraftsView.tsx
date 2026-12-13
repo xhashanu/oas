@@ -12,8 +12,9 @@ import { FormLayout } from "@astryxdesign/core/FormLayout";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
-import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
@@ -24,6 +25,7 @@ import { api, Draft, WorkspaceAccount } from "../api/client";
 import { DataTableViewOptions } from "../components/DataTableViewOptions";
 import { formatTime, StatusBadge } from "../components/ui";
 import { useViewOptions } from "../hooks/useViewOptions";
+import { formatStatusLabel } from "../utils/plainLabels";
 
 const DRAFT_TABS = ["pending", "approved", "queued_send", "sent", "rejected", "failed", "all"] as const;
 const VARIANT_OPTIONS = [
@@ -375,46 +377,31 @@ export function DraftsView({
                 </Grid>
               )
             ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              <div className="lg:col-span-4">
-                <VStack gap={2}>
-                  {displayedDrafts.length === 0 ? (
-                    <Card padding={5} elevation="low">
-                      <EmptyState
-                        title={`No drafts in '${statusFilter}' state`}
-                        description="Generate drafts from verified prospects or adjust the filter tab."
-                        isCompact
-                      />
-                    </Card>
-                  ) : (
-                    displayedDrafts.map((d) => {
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
+              <Card padding={3} elevation="low">
+                {displayedDrafts.length === 0 ? (
+                  <EmptyState
+                    title={`No drafts in '${formatStatusLabel(statusFilter)}' state`}
+                    description="Create drafts from verified websites or switch filter tabs."
+                    isCompact
+                  />
+                ) : (
+                  <List hasDividers density="balanced" edge="flush">
+                    {displayedDrafts.map((d) => {
                       const active = d.id === selectedId;
                       return (
-                        <ClickableCard
+                        <ListItem
                           key={d.id}
-                          label={`Select draft ${d.id}: ${d.subject}`}
-                          padding={viewOpts.options.density === "relaxed" ? 4 : 3}
-                          variant={active ? "muted" : "default"}
-                          elevation={active ? "med" : "low"}
-                          onClick={() => selectDraft(d)}
-                        >
-                          <VStack gap={1}>
-                            <HStack justify="between" align="center" gap={2}>
-                              <Text type="supporting" color="secondary" hasTabularNumbers>
-                                #{d.id} · v{d.version} · Step {d.step_number}
+                          align="first-line"
+                          isSelected={active}
+                          label={d.subject}
+                          description={
+                            <VStack gap={0.5}>
+                              <Text type="supporting" color="secondary" maxLines={1}>
+                                {d.contact_email ?? d.prospect_domain} · Step {d.step_number} (v{d.version})
                               </Text>
-                              <HStack gap={1} align="center">
-                                <Badge variant="neutral" label={d.template_variant || "default"} />
-                                {d.approved_by?.startsWith("auto:") && (
-                                  <Badge
-                                    variant="info"
-                                    label={
-                                      d.approved_by.includes("tier3")
-                                        ? "Auto-Approved (Tier 3)"
-                                        : "Auto-Approved (Tier 2)"
-                                    }
-                                  />
-                                )}
+                              <HStack gap={1} align="center" wrap="wrap">
+                                <StatusBadge value={d.status} />
                                 {d.quality_warnings && d.quality_warnings.length > 0 && (
                                   <Badge
                                     variant={
@@ -422,34 +409,28 @@ export function DraftsView({
                                         ? "error"
                                         : "warning"
                                     }
-                                    label={`${d.quality_warnings.length} lint`}
+                                    label={`${d.quality_warnings.length} check(s)`}
                                   />
                                 )}
-                                <StatusBadge value={d.status} />
                               </HStack>
-                            </HStack>
-                            <Text type="label" maxLines={1}>
-                              {d.subject}
-                            </Text>
-                            <Text type="supporting" color="secondary" maxLines={1}>
-                              {d.contact_email ?? d.prospect_domain}
-                            </Text>
-                          </VStack>
-                        </ClickableCard>
+                            </VStack>
+                          }
+                          onClick={() => selectDraft(d)}
+                        />
                       );
-                    })
-                  )}
-                </VStack>
-              </div>
+                    })}
+                  </List>
+                )}
+              </Card>
 
-              <div className="lg:col-span-8">
+              <VStack gap={0}>
                 {selected ? (
                   <Card padding={5} elevation="low">
                     <VStack gap={4}>
                       <HStack justify="between" align="center" gap={3} wrap="wrap">
                         <VStack gap={0.5}>
                           <Heading level={3}>
-                            Draft #{selected.id} (v{selected.version})
+                            Email Draft (v{selected.version})
                           </Heading>
                           <Text type="supporting" color="secondary">
                             Created {formatTime(selected.created_at)} by {selected.created_by}
@@ -471,40 +452,27 @@ export function DraftsView({
                         </HStack>
                       </HStack>
 
-                      <Section variant="muted" padding={3}>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <VStack gap={0}>
-                            <Text type="supporting" color="secondary">
-                              Recipient
-                            </Text>
-                            <Text type="label">{selected.contact_email || "—"}</Text>
-                          </VStack>
-                          <VStack gap={0}>
-                            <Text type="supporting" color="secondary">
-                              Sender Domain
-                            </Text>
-                            <Text type="label">{selected.sender_domain}</Text>
-                          </VStack>
-                          <VStack gap={0} className="sm:col-span-2">
-                            <Text type="supporting" color="secondary">
-                              Target Page
-                            </Text>
+                      <Divider />
+                      <MetadataList columns="multi" orientation="horizontal">
+                        <MetadataListItem label="Recipient">
+                          {selected.contact_email || "Not set"}
+                        </MetadataListItem>
+                        <MetadataListItem label="Sender Domain">
+                          {selected.sender_domain}
+                        </MetadataListItem>
+                        <MetadataListItem label="Target Page">
+                          <Text type="code" maxLines={1}>
+                            {selected.target_url}
+                          </Text>
+                        </MetadataListItem>
+                        {selected.broken_url && (
+                          <MetadataListItem label="Broken Link">
                             <Text type="code" maxLines={1}>
-                              {selected.target_url}
+                              {selected.broken_url}
                             </Text>
-                          </VStack>
-                          {selected.broken_url && (
-                            <VStack gap={0} className="sm:col-span-2">
-                              <Text type="supporting" color="secondary">
-                                Broken Link
-                              </Text>
-                              <Text type="code" maxLines={1}>
-                                {selected.broken_url}
-                              </Text>
-                            </VStack>
-                          )}
-                        </div>
-                      </Section>
+                          </MetadataListItem>
+                        )}
+                      </MetadataList>
 
                       <TextInput
                         label="Subject"
@@ -514,7 +482,7 @@ export function DraftsView({
                       />
 
                       <TextArea
-                        label="Body (RFC 8058 footer token preserved automatically)"
+                        label="Message Body (unsubscribe footer added automatically)"
                         rows={10}
                         value={editBody}
                         onChange={(val) => setEditBody(val)}
@@ -529,9 +497,9 @@ export function DraftsView({
                               : "warning"
                           }
                           container="card"
-                          title={`Pre-Flight Quality Checks (${selected.quality_warnings.length})`}
+                          title={`Pre-Send Quality Checks (${selected.quality_warnings.length})`}
                           description={selected.quality_warnings
-                            .map((w) => `[${w.severity.toUpperCase()}] ${w.code}: ${w.message}`)
+                            .map((w) => `${formatStatusLabel(w.severity)}: ${w.message}`)
                             .join(" · ")}
                         />
                       )}
@@ -540,7 +508,7 @@ export function DraftsView({
                         <Banner
                           status="error"
                           container="card"
-                          title="Draft Rejected"
+                          title="Draft Skipped"
                           description={selected.rejection_reason}
                         />
                       )}
@@ -583,7 +551,7 @@ export function DraftsView({
                           <Button
                             variant="primary"
                             icon={<Send className="w-3.5 h-3.5" />}
-                            label="Send Now (Direct)"
+                            label="Send Now"
                             onClick={() => void handleSendNow()}
                           />
                         )}
@@ -594,13 +562,13 @@ export function DraftsView({
                   <Card padding={6} elevation="low">
                     <EmptyState
                       title="No Draft Selected"
-                      description="Select a draft on the left to inspect, edit, approve, or send."
+                      description="Choose a draft on the left to review, edit, approve, or send."
                       isCompact
                     />
                   </Card>
                 )}
-              </div>
-            </div>
+              </VStack>
+            </Grid>
             )}
           </VStack>
 

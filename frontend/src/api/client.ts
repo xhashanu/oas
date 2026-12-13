@@ -2712,6 +2712,7 @@ export interface SharedBrowserStatus {
 
 export interface SharedBrowserContext {
   domain: string | null;
+  target_domain?: TargetDomainItem | null;
   brand_kit: Partial<BrandKit>;
   session: (BacklinkBrowserSessionInfo & {
     platform_name?: string | null;
@@ -2719,6 +2720,7 @@ export interface SharedBrowserContext {
     logged_in_confirmed?: boolean;
     profile_synced_at?: string | null;
   }) | null;
+  credentials?: PortalCredentialItem[];
   bound_action?: BacklinkActionItem | null;
   actions: BacklinkActionItem[];
 }

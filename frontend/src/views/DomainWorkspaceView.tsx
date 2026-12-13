@@ -60,6 +60,11 @@ import {
   normalizeExternalHttpUrl,
   StatusBadge,
 } from "../components/ui";
+import {
+  formatActionTypeLabel,
+  formatFunnelLabel,
+  formatHumanReasonLabel,
+} from "../utils/plainLabels";
 
 export interface OpenDomainTab {
   id: number;
@@ -68,17 +73,17 @@ export interface OpenDomainTab {
 }
 
 const AUTH_CLASSIFICATION_OPTIONS = [
-  { value: "logged_in", label: "Logged-In (Auto-Run Ready)" },
-  { value: "public_supported", label: "Public No-Login Form (Auto)" },
-  { value: "login_required", label: "Login Required (Human Queue)" },
-  { value: "unclassified", label: "Unclassified (Human Queue)" },
+  { value: "logged_in", label: "Signed in (run automatically)" },
+  { value: "public_supported", label: "Open form — no login needed" },
+  { value: "login_required", label: "Needs sign-in (ask me first)" },
+  { value: "unclassified", label: "Not checked yet (ask me first)" },
 ];
 
 const OMIT_REASON_OPTIONS = [
-  { value: "ip_blocked", label: "IP Blocked / Cloudflare Ban" },
-  { value: "discarded", label: "Funny / Spam / Low Quality (Discard)" },
-  { value: "broken_site", label: "Dead / Broken Website" },
-  { value: "manual", label: "Manual Omit" },
+  { value: "ip_blocked", label: "Site blocked automated visits" },
+  { value: "discarded", label: "Low quality or off-topic site" },
+  { value: "broken_site", label: "Website is dead or broken" },
+  { value: "manual", label: "Skipped manually" },
 ];
 
 const SITE_TYPE_OPTIONS = [
@@ -732,7 +737,7 @@ export function DomainWorkspaceView({
                         variant="secondary"
                         size="sm"
                         icon={<Icon icon={Monitor} size="xsm" />}
-                        label="Open in Live Browser"
+                        label="Open Guided Browser"
                         onClick={() => onOpenLiveBrowser(`https://${domain.domain}`)}
                       />
                       <Button
@@ -740,7 +745,7 @@ export function DomainWorkspaceView({
                         size="sm"
                         isLoading={verifyingLinks}
                         icon={<Icon icon={RefreshCw} size="xsm" />}
-                        label="Verify Live Links"
+                        label="Check Live Links"
                         onClick={() => void handleVerifyDomainLinks()}
                       />
                       {!isBlocked && (
@@ -748,7 +753,7 @@ export function DomainWorkspaceView({
                           variant="destructive"
                           size="sm"
                           icon={<Icon icon={Ban} size="xsm" />}
-                          label="Omit / IP Blocked"
+                          label="Block / Skip Website"
                           onClick={() => setShowOmitDialog(true)}
                         />
                       )}
@@ -759,7 +764,7 @@ export function DomainWorkspaceView({
                   <Divider />
                   <Grid columns={{ minWidth: 220, max: 3 }} gap={3} align="center">
                     <Selector
-                      label="Site Login Classification (Queue vs Auto)"
+                      label="How should the assistant treat this website?"
                       size="sm"
                       isDisabled={savingAuth || isBlocked}
                       options={AUTH_CLASSIFICATION_OPTIONS}
@@ -773,7 +778,7 @@ export function DomainWorkspaceView({
                       }}
                     />
                     <Switch
-                      label="Auto-Run Supported (Agent executes automatically without waiting in queue)"
+                      label="Allow automatic runs (skip manual approval queue)"
                       value={Boolean(domain.auto_run_supported) && !isBlocked}
                       isDisabled={savingAuth || isBlocked}
                       onChange={(checked) => void handleClassifyUpdate(undefined, checked)}
@@ -834,8 +839,8 @@ export function DomainWorkspaceView({
                                 <VStack gap={2}>
                                   <HStack justify="between" align="center">
                                     <HStack gap={1.5} align="center">
-                                      <Badge variant="info" label={`P${play.priority}`} />
-                                      <Badge variant="neutral" label={play.funnel} />
+                                      <Badge variant="info" label={`Priority ${play.priority}`} />
+                                      <Badge variant="neutral" label={formatFunnelLabel(play.funnel)} />
                                     </HStack>
                                   </HStack>
                                   <Text type="label">{play.title}</Text>
@@ -1024,9 +1029,9 @@ export function DomainWorkspaceView({
                                   <VStack gap={2}>
                                     <HStack justify="between" align="center" wrap="wrap" gap={2}>
                                       <HStack gap={1.5} align="center" wrap="wrap">
-                                        <Badge variant="info" label={`#${act.id} ${act.funnel}`} />
+                                        <Badge variant="info" label={formatFunnelLabel(act.funnel)} />
                                         {act.action_type && (
-                                          <Badge variant="neutral" label={act.action_type} />
+                                          <Badge variant="neutral" label={formatActionTypeLabel(act.action_type)} />
                                         )}
                                         <StatusBadge status={act.status} />
                                         {act.rel_attribute && <StatusBadge status={act.rel_attribute} />}
@@ -1034,8 +1039,8 @@ export function DomainWorkspaceView({
                                           variant={autoEligible ? "success" : "warning"}
                                           label={
                                             autoEligible
-                                              ? "Auto-Ready"
-                                              : "Waiting Human Approval Queue"
+                                              ? "Ready automatically"
+                                              : "Waiting for your review"
                                           }
                                         />
                                       </HStack>
@@ -1060,8 +1065,21 @@ export function DomainWorkspaceView({
                                     {act.needs_human_reason && (
                                       <Banner
                                         status="warning"
-                                        title="Human Attention Needed"
-                                        description={act.needs_human_reason}
+                                        title={`Needs Your Help: ${formatHumanReasonLabel(act.needs_human_reason)}`}
+                                        description="Open the guided live browser to finish signing in or complete the check, then let OAS resume."
+                                        endContent={
+                                          <Button
+                                            variant="primary"
+                                            size="sm"
+                                            label="Open Guided Help"
+                                            onClick={() =>
+                                              onOpenLiveBrowser(
+                                                act.last_paused_url || act.target_url,
+                                                act.id
+                                              )
+                                            }
+                                          />
+                                        }
                                       />
                                     )}
 
@@ -1705,7 +1723,7 @@ export function DomainWorkspaceView({
           <VStack gap={4}>
             <HStack justify="between" gap={2} align="center" wrap="wrap">
               <HStack gap={1.5} align="center" wrap="wrap">
-                <Badge variant="info" label={inspectedAction.funnel} />
+                <Badge variant="info" label={formatFunnelLabel(inspectedAction.funnel)} />
                 <StatusBadge status={inspectedAction.status} />
                 {inspectedAction.rel_attribute && (
                   <StatusBadge status={inspectedAction.rel_attribute} />

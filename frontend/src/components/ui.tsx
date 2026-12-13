@@ -15,6 +15,7 @@ import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot, type StatusDotVariant } from "@astryxdesign/core/StatusDot";
 import { Switch as AstryxSwitch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
+import { formatStatusLabel } from "../utils/plainLabels";
 
 const BADGE_VARIANT_MAP: Record<string, BadgeVariant> = {
   // Verification statuses
@@ -111,16 +112,19 @@ export function StatusIndicator({
 export function StatusBadge({
   status,
   value,
+  raw = false,
   className,
 }: {
   status?: string;
   value?: string;
+  raw?: boolean;
   className?: string;
 }) {
   const display = status ?? value ?? "unknown";
   const key = display.toLowerCase();
   const variant = BADGE_VARIANT_MAP[key] ?? "neutral";
-  return <Badge variant={variant} label={display} className={className} />;
+  const label = raw ? display : formatStatusLabel(display);
+  return <Badge variant={variant} label={label} className={className} />;
 }
 
 export interface ButtonProps {
@@ -236,7 +240,7 @@ export function Card({
             <Divider />
           </>
         )}
-        <div>{children}</div>
+        {children}
       </VStack>
     </AstryxCard>
   );
@@ -344,14 +348,14 @@ export function normalizeExternalHttpUrl(raw: string | null | undefined): string
 export function formatAuthStateLabel(authState: string | null | undefined): string {
   switch ((authState || "unclassified").toLowerCase()) {
     case "logged_in":
-      return "Logged-In (Auto)";
+      return "Signed in (auto)";
     case "public_supported":
-      return "Public Form (Auto)";
+      return "Open form (auto)";
     case "login_required":
-      return "Login Required";
+      return "Needs login";
     case "blocked":
-      return "Blocked / Omitted";
+      return "Blocked";
     default:
-      return "Unclassified (Queue)";
+      return "Not checked yet";
   }
 }

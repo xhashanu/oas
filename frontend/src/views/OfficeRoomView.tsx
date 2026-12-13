@@ -13,6 +13,7 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
+import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -918,14 +919,20 @@ export function OfficeRoomView({
                           <Heading level={4}>{activeMeeting.topic}</Heading>
                           <Badge label={activeMeeting.status} variant="info" />
                         </HStack>
-                        {(activeMeeting.messages ?? []).map((m) => (
-                          <Card key={m.id}>
-                            <VStack gap={1}>
-                              <Badge label={m.speaker_slug.toUpperCase()} variant="neutral" />
-                              <Text size="sm">{m.message_md}</Text>
-                            </VStack>
-                          </Card>
-                        ))}
+                        <List hasDividers density="balanced" edge="flush">
+                          {(activeMeeting.messages ?? []).map((m) => (
+                            <ListItem
+                              key={m.id}
+                              align="first-line"
+                              label={m.speaker_slug.replace(/[_-]+/g, " ")}
+                              description={
+                                <Text type="supporting" color="secondary" textWrap="pretty">
+                                  {m.message_md}
+                                </Text>
+                              }
+                            />
+                          ))}
+                        </List>
                       </VStack>
                     ) : (
                       <EmptyState

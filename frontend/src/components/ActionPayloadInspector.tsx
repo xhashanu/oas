@@ -2,28 +2,32 @@ import { useMemo, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
 import { Heading } from "@astryxdesign/core/Heading";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
-import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import type { BacklinkActionItem, BacklinkActionPayloadV2 } from "../api/client";
+import {
+  formatAuthMethodLabel,
+  formatMilestoneLabel,
+  formatSiteTypeLabel,
+} from "../utils/plainLabels";
 
 const SITE_TYPE_OPTIONS = [
-  { value: "profile_creation", label: "profile_creation · User/Company Profile" },
-  { value: "profile_backlink", label: "profile_backlink · Profile with Website/Bio Link" },
-  { value: "directory_listing", label: "directory_listing · Tool Directory Submission" },
-  { value: "contact_form", label: "contact_form · Resource Suggestion / Contact Form" },
-  { value: "social_post", label: "social_post · Social Feed Post (LinkedIn / X / Reddit)" },
-  { value: "guest_post", label: "guest_post · Article / Guest Post (Dev.to / Hashnode)" },
-  { value: "comment_tip", label: "comment_tip · Article Comment / Tool Tip" },
-  { value: "package_registry", label: "package_registry · Package Registry Publisher" },
+  { value: "profile_creation", label: "User or company profile" },
+  { value: "profile_backlink", label: "Profile with website link" },
+  { value: "directory_listing", label: "Tool directory submission" },
+  { value: "contact_form", label: "Resource suggestion or contact form" },
+  { value: "social_post", label: "Social feed post (LinkedIn, X, Reddit)" },
+  { value: "guest_post", label: "Article or guest post (Dev.to, Hashnode)" },
+  { value: "comment_tip", label: "Article comment or tool tip" },
+  { value: "package_registry", label: "Package registry listing" },
 ];
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -50,10 +54,10 @@ function summarizeAuthPlan(payload: BacklinkActionPayloadV2): string {
   const parts: string[] = [];
 
   if (methods.includes("google_sso") || googleEmail) {
-    parts.push(googleEmail ? `Google SSO: ${googleEmail}` : "Google SSO");
+    parts.push(googleEmail ? `Google Sign-In (${googleEmail})` : "Google Sign-In");
   }
   if (methods.includes("email_otp_or_magic_link") || otpBroker.enabled === true) {
-    parts.push("OTP");
+    parts.push("Email code");
   }
   if (
     methods.includes("email_password_login") ||
@@ -62,22 +66,9 @@ function summarizeAuthPlan(payload: BacklinkActionPayloadV2): string {
     parts.push("Password");
   }
   if (parts.length === 0) {
-    return "Existing Session";
+    return "Existing login";
   }
   return parts.join(" / ");
-}
-
-function stageBadgeVariant(stage: string): "success" | "info" | "warning" | "neutral" {
-  if (stage === "completed" || stage === "profile_saved" || stage === "submitted") {
-    return "success";
-  }
-  if (stage === "logged_in" || stage === "account_registered" || stage === "otp_verified") {
-    return "info";
-  }
-  if (stage.startsWith("needs_")) {
-    return "warning";
-  }
-  return "neutral";
 }
 
 export function ActionPayloadInspector({
@@ -97,7 +88,7 @@ export function ActionPayloadInspector({
   isSaving?: boolean;
   isRegenerating?: boolean;
 }) {
-  const [viewMode, setViewMode] = useState<"structured" | "json">("structured");
+  const [showRawJson, setShowRawJson] = useState(false);
 
   const { parsedPayload, parseError } = useMemo(() => {
     try {
@@ -125,8 +116,8 @@ export function ActionPayloadInspector({
   const schemaVersion = typeof parsedPayload.schema_version === "number" ? parsedPayload.schema_version : 1;
 
   const targetAsset = asRecord(parsedPayload.target_asset);
-  const sanitizedTargetUrl = asString(targetAsset.target_url, "https://toolbox24.org");
-  const brandName = asString(targetAsset.brand_name, "Toolbox24");
+  const sanitizedTargetUrl = asString(targetAsset.target_url, "");
+  const brandName = asString(targetAsset.brand_name, "");
   const anchorText = asString(targetAsset.anchor_text, brandName);
   const toolSlug = asString(targetAsset.tool_slug);
 
@@ -201,91 +192,56 @@ export function ActionPayloadInspector({
   };
 
   return (
-    <VStack gap={3}>
-      <HStack gap={1.5} wrap="wrap" align="center">
-        <Badge
-          variant={parsedPayload.requires_reciprocal_link ? "error" : "success"}
-          label={
-            parsedPayload.requires_reciprocal_link
-              ? "Reciprocal Link Required (Blocked)"
-              : "No Reciprocal Trap"
-          }
-        />
-        <Badge variant="neutral" label={`Action: ${action.action_type}`} />
-        <Badge variant="purple" label={`site_type: ${siteType}`} />
-        <Badge variant="info" label={`Auth: ${authSummary}`} />
-        <Badge variant="teal" label={`Target: ${sanitizedTargetUrl}`} />
-        {toolSlug && <Badge variant="neutral" label={`Slug: ${toolSlug}`} />}
-        <Badge variant="neutral" label={`Schema v${schemaVersion}`} />
-        {rescuedFromTimeout && (
-          <Badge variant="warning" label="rescued_from_timeout" />
-        )}
-        {milestoneStages.map((stage) => (
-          <Badge
-            key={`milestone-${stage}`}
-            variant={stageBadgeVariant(stage)}
-            label={stage}
-          />
-        ))}
-      </HStack>
+    <VStack gap={4}>
+      <Section variant="muted" padding={3}>
+        <VStack gap={2}>
+          <HStack justify="between" align="center" wrap="wrap" gap={2}>
+            <Text type="label">Submission Summary</Text>
+            {parsedPayload.requires_reciprocal_link && (
+              <Badge variant="error" label="Requires backlink swap (blocked)" />
+            )}
+          </HStack>
+          <MetadataList columns={2}>
+            <MetadataListItem label="Submission type">
+              {formatSiteTypeLabel(siteType)}
+            </MetadataListItem>
+            <MetadataListItem label="Sign-in plan">{authSummary}</MetadataListItem>
+            <MetadataListItem label="Link to promote">
+              {sanitizedTargetUrl || "From Brand Kit"}
+            </MetadataListItem>
+            {toolSlug && <MetadataListItem label="Tool page">{toolSlug}</MetadataListItem>}
+          </MetadataList>
+        </VStack>
+      </Section>
 
       {(milestoneStages.length > 0 || authMethodUsed || profileUrl || rescuedFromTimeout) && (
         <Section padding={3} variant="muted">
           <VStack gap={2}>
-            <Heading level={4}>Milestones Captured</Heading>
-            <Text type="supporting" color="secondary">
-              Deterministic progress checkpoints persisted from the browser runner.
-            </Text>
-            <Card padding={3} elevation="none">
-              <MetadataList columns={2}>
-                {authMethodUsed && (
-                  <MetadataListItem label="Auth Method Used">{authMethodUsed}</MetadataListItem>
-                )}
-                {usernameUsed && (
-                  <MetadataListItem label="Username Used">{usernameUsed}</MetadataListItem>
-                )}
-                {profileUrl && (
-                  <MetadataListItem label="Captured Profile URL">{profileUrl}</MetadataListItem>
-                )}
-                {asString(parsedPayload.last_stage) && (
-                  <MetadataListItem label="Last Stage">
-                    {asString(parsedPayload.last_stage)}
-                  </MetadataListItem>
-                )}
-                <MetadataListItem label="Entry Start URL">{startUrl}</MetadataListItem>
-                {targetActionUrl && (
-                  <MetadataListItem label="Target Action URL">{targetActionUrl}</MetadataListItem>
-                )}
-              </MetadataList>
-              {milestones.length > 0 && (
-                <VStack gap={1}>
-                  <Text type="supporting" color="secondary">
-                    {milestones
-                      .slice(-4)
-                      .map((m) => {
-                        const stage = asString(m.stage, "event");
-                        const url = asString(m.result_url || m.profile_url);
-                        return url ? `${stage} (${url})` : stage;
-                      })
-                      .join(" → ")}
-                  </Text>
-                </VStack>
+            <Heading level={4}>Progress Saved So Far</Heading>
+            <MetadataList columns={2}>
+              {authMethodUsed && (
+                <MetadataListItem label="Signed in with">
+                  {formatAuthMethodLabel(authMethodUsed)}
+                </MetadataListItem>
               )}
-            </Card>
+              {usernameUsed && (
+                <MetadataListItem label="Username">{usernameUsed}</MetadataListItem>
+              )}
+              {profileUrl && (
+                <MetadataListItem label="Profile link">{profileUrl}</MetadataListItem>
+              )}
+              {milestoneStages.length > 0 && (
+                <MetadataListItem label="Completed steps">
+                  {milestoneStages.map((s) => formatMilestoneLabel(s)).join(", ")}
+                </MetadataListItem>
+              )}
+            </MetadataList>
           </VStack>
         </Section>
       )}
 
       <HStack justify="between" align="center" wrap="wrap" gap={2}>
-        <TabList
-          value={viewMode}
-          onChange={(val) => setViewMode(val as "structured" | "json")}
-          hasDivider
-        >
-          <Tab value="structured" label="Structured V2 Editor" />
-          <Tab value="json" label="Raw Payload JSON" />
-        </TabList>
-
+        <Heading level={4}>Details the Assistant Will Fill Out</Heading>
         <HStack gap={2} wrap="wrap">
           {onRegeneratePayload && (
             <Button
@@ -293,7 +249,7 @@ export function ActionPayloadInspector({
               size="sm"
               isLoading={isRegenerating}
               isDisabled={isSaving}
-              label="Generate Fresh v2 Payload"
+              label="Refresh from Brand Kit"
               onClick={() => void onRegeneratePayload(siteType)}
             />
           )}
@@ -303,7 +259,7 @@ export function ActionPayloadInspector({
               size="sm"
               isLoading={isSaving}
               isDisabled={Boolean(parseError) || isRegenerating}
-              label="Save Payload"
+              label="Save Changes"
               onClick={() => void onSavePayload(parsedPayload)}
             />
           )}
@@ -313,183 +269,200 @@ export function ActionPayloadInspector({
       {parseError && (
         <Banner
           status="error"
-          title="Invalid Payload JSON"
+          title="Invalid JSON format"
           description={parseError}
         />
       )}
 
-      {viewMode === "structured" && (
-        <FormLayout direction="vertical">
-          <Selector
-            label="Playbook site_type"
-            options={SITE_TYPE_OPTIONS}
-            value={siteType}
-            onChange={(val) => {
-              if (!val) return;
-              updateDraft((prev) => ({ ...prev, schema_version: 2, site_type: val }));
-            }}
-          />
-
-          <TextInput
-            label="Sanitized Target URL (placed as backlink)"
-            type="url"
-            value={sanitizedTargetUrl}
-            onChange={(val) =>
-              updateDraft((prev) => ({
-                ...prev,
-                schema_version: 2,
-                target_asset: {
-                  ...asRecord(prev.target_asset),
-                  target_url: val,
-                },
-              }))
-            }
-          />
-
-          <TextInput
-            label="Anchor / Brand Name"
-            value={anchorText}
-            onChange={(val) =>
-              updateDraft((prev) => ({
-                ...prev,
-                schema_version: 2,
-                target_asset: {
-                  ...asRecord(prev.target_asset),
-                  anchor_text: val,
-                },
-              }))
-            }
-          />
-
-          <TextInput
-            label="Google SSO / Account Email"
-            type="email"
-            value={googleSsoEmail}
-            onChange={(val) =>
-              updateDraft((prev) => {
-                const prevAuth = asRecord(prev.auth_plan);
-                const prevIdent = asRecord(prevAuth.account_identity);
-                const prevOtp = asRecord(prevAuth.otp_broker);
-                return {
-                  ...prev,
-                  schema_version: 2,
-                  auth_plan: {
-                    ...prevAuth,
-                    google_sso_email: val || null,
-                    account_identity: {
-                      ...prevIdent,
-                      email: val || asString(prevIdent.email),
-                    },
-                    otp_broker: {
-                      ...prevOtp,
-                      mailbox: val || asString(prevOtp.mailbox),
-                    },
-                  },
-                };
-              })
-            }
-          />
-
-          <TextArea
-            label="Browser Objective"
-            rows={2}
-            value={asString(parsedPayload.objective)}
-            onChange={(val) =>
-              updateDraft((prev) => ({ ...prev, schema_version: 2, objective: val }))
-            }
-          />
-
-          <TextInput
-            label="Tagline"
-            value={asString(content.tagline)}
-            onChange={(val) => updateContentField("tagline", val)}
-          />
-
-          <TextArea
-            label="Short Bio / Summary Copy"
-            rows={3}
-            value={asString(content.short_bio)}
-            onChange={(val) => updateContentField("short_bio", val)}
-          />
-
-          <TextArea
-            label="Long Description"
-            rows={4}
-            value={asString(content.long_description)}
-            onChange={(val) => updateContentField("long_description", val)}
-          />
-
-          <TextArea
-            label="Outreach / Resource Pitch (optional)"
-            rows={3}
-            value={asString(content.short_pitch)}
-            onChange={(val) => updateContentField("short_pitch", val)}
-          />
-
-          {hasPostContent && (
-            <Section padding={3} variant="muted">
-              <VStack gap={3}>
-                <VStack gap={1}>
-                  <Heading level={4}>Social / Guest Post Copy</Heading>
-                  <Text type="supporting" color="secondary">
-                    Explicitly injected into the composer so the browser agent never fabricates copy.
-                  </Text>
-                </VStack>
-                <TextInput
-                  label="Post Platform"
-                  value={asString(postContent.platform, "linkedin")}
-                  onChange={(val) => updatePostContentField("platform", val)}
-                />
-                <TextInput
-                  label="Post / Article Title"
-                  value={asString(postContent.title)}
-                  onChange={(val) => updatePostContentField("title", val || null)}
-                />
-                <TextArea
-                  label="Body Markdown"
-                  rows={5}
-                  value={asString(postContent.body_markdown)}
-                  onChange={(val) => updatePostContentField("body_markdown", val)}
-                />
-                <TextInput
-                  label="CTA URL"
-                  type="url"
-                  value={asString(postContent.cta_url, sanitizedTargetUrl)}
-                  onChange={(val) => updatePostContentField("cta_url", val || null)}
-                />
-                <TextInput
-                  label="Canonical URL (optional)"
-                  type="url"
-                  value={asString(postContent.canonical_url)}
-                  onChange={(val) => updatePostContentField("canonical_url", val || null)}
-                />
-                <TextInput
-                  label="Hashtags (space or comma separated)"
-                  value={asStringList(postContent.hashtags).join(" ")}
-                  onChange={(val) =>
-                    updatePostContentField(
-                      "hashtags",
-                      val
-                        .split(/[\s,]+/)
-                        .map((item) => item.trim())
-                        .filter(Boolean)
-                    )
-                  }
-                />
-              </VStack>
-            </Section>
-          )}
-        </FormLayout>
-      )}
-
-      {viewMode === "json" && (
-        <TextArea
-          label="Editable Action Payload (JSON)"
-          rows={16}
-          value={payloadDraft}
-          onChange={(val) => onPayloadDraftChange(val)}
+      <FormLayout direction="vertical">
+        <Selector
+          label="Submission Type"
+          options={SITE_TYPE_OPTIONS}
+          value={siteType}
+          onChange={(val) => {
+            if (!val) return;
+            updateDraft((prev) => ({ ...prev, schema_version: 2, site_type: val }));
+          }}
         />
-      )}
+
+        <TextInput
+          label="Your Website Page to Link"
+          type="url"
+          value={sanitizedTargetUrl}
+          onChange={(val) =>
+            updateDraft((prev) => ({
+              ...prev,
+              schema_version: 2,
+              target_asset: {
+                ...asRecord(prev.target_asset),
+                target_url: val,
+              },
+            }))
+          }
+        />
+
+        <TextInput
+          label="Brand or Link Name"
+          value={anchorText}
+          onChange={(val) =>
+            updateDraft((prev) => ({
+              ...prev,
+              schema_version: 2,
+              target_asset: {
+                ...asRecord(prev.target_asset),
+                anchor_text: val,
+              },
+            }))
+          }
+        />
+
+        <TextInput
+          label="Account Email for Login / Verification"
+          type="email"
+          value={googleSsoEmail}
+          onChange={(val) =>
+            updateDraft((prev) => {
+              const prevAuth = asRecord(prev.auth_plan);
+              const prevIdent = asRecord(prevAuth.account_identity);
+              const prevOtp = asRecord(prevAuth.otp_broker);
+              return {
+                ...prev,
+                schema_version: 2,
+                auth_plan: {
+                  ...prevAuth,
+                  google_sso_email: val || null,
+                  account_identity: {
+                    ...prevIdent,
+                    email: val || asString(prevIdent.email),
+                  },
+                  otp_broker: {
+                    ...prevOtp,
+                    mailbox: val || asString(prevOtp.mailbox),
+                  },
+                },
+              };
+            })
+          }
+        />
+
+        <TextInput
+          label="One-Line Tagline"
+          value={asString(content.tagline)}
+          onChange={(val) => updateContentField("tagline", val)}
+        />
+
+        <TextArea
+          label="Short Summary"
+          rows={3}
+          value={asString(content.short_bio)}
+          onChange={(val) => updateContentField("short_bio", val)}
+        />
+
+        <TextArea
+          label="Full Description"
+          rows={4}
+          value={asString(content.long_description)}
+          onChange={(val) => updateContentField("long_description", val)}
+        />
+
+        <TextArea
+          label="Message / Pitch (optional)"
+          rows={3}
+          value={asString(content.short_pitch)}
+          onChange={(val) => updateContentField("short_pitch", val)}
+        />
+
+        {hasPostContent && (
+          <Section padding={3} variant="muted">
+            <VStack gap={3}>
+              <VStack gap={1}>
+                <Heading level={4}>Post or Article Copy</Heading>
+                <Text type="supporting" color="secondary">
+                  Exact post text used when publishing to social or article sites.
+                </Text>
+              </VStack>
+              <TextInput
+                label="Platform"
+                value={asString(postContent.platform, "linkedin")}
+                onChange={(val) => updatePostContentField("platform", val)}
+              />
+              <TextInput
+                label="Title"
+                value={asString(postContent.title)}
+                onChange={(val) => updatePostContentField("title", val || null)}
+              />
+              <TextArea
+                label="Body"
+                rows={5}
+                value={asString(postContent.body_markdown)}
+                onChange={(val) => updatePostContentField("body_markdown", val)}
+              />
+              <TextInput
+                label="Link URL"
+                type="url"
+                value={asString(postContent.cta_url, sanitizedTargetUrl)}
+                onChange={(val) => updatePostContentField("cta_url", val || null)}
+              />
+              <TextInput
+                label="Canonical URL (optional)"
+                type="url"
+                value={asString(postContent.canonical_url)}
+                onChange={(val) => updatePostContentField("canonical_url", val || null)}
+              />
+              <TextInput
+                label="Hashtags"
+                value={asStringList(postContent.hashtags).join(" ")}
+                onChange={(val) =>
+                  updatePostContentField(
+                    "hashtags",
+                    val
+                      .split(/[\s,]+/)
+                      .map((item) => item.trim())
+                      .filter(Boolean)
+                  )
+                }
+              />
+            </VStack>
+          </Section>
+        )}
+      </FormLayout>
+
+      <Collapsible
+        trigger={<Text type="label">Technical details &amp; raw JSON (for developers)</Text>}
+        defaultIsOpen={false}
+        isOpen={showRawJson}
+        onOpenChange={setShowRawJson}
+      >
+        <Section variant="muted" padding={3}>
+          <VStack gap={3}>
+            <MetadataList columns={2}>
+              <MetadataListItem label="Action type">{action.action_type}</MetadataListItem>
+              <MetadataListItem label="Payload version">v{schemaVersion}</MetadataListItem>
+              <MetadataListItem label="Start URL">{startUrl}</MetadataListItem>
+              {targetActionUrl && (
+                <MetadataListItem label="Target form URL">{targetActionUrl}</MetadataListItem>
+              )}
+              {rescuedFromTimeout && (
+                <MetadataListItem label="Timeout recovery">Yes</MetadataListItem>
+              )}
+            </MetadataList>
+            <TextArea
+              label="Assistant Instructions"
+              rows={2}
+              value={asString(parsedPayload.objective)}
+              onChange={(val) =>
+                updateDraft((prev) => ({ ...prev, schema_version: 2, objective: val }))
+              }
+            />
+            <TextArea
+              label="Raw Payload JSON"
+              rows={12}
+              value={payloadDraft}
+              onChange={(val) => onPayloadDraftChange(val)}
+            />
+          </VStack>
+        </Section>
+      </Collapsible>
     </VStack>
   );
 }

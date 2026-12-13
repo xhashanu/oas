@@ -13,14 +13,17 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
+import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { Section } from "@astryxdesign/core/Section";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import {
@@ -37,12 +40,12 @@ import { AccountRole, api, AuditItem, WarmupPhase, WorkspaceAccount } from "../a
 import { formatTime, StatusBadge } from "../components/ui";
 
 const ROLE_OPTIONS = [
-  { value: "outreach", label: "outreach (Gmail Send/Sync only)" },
+  { value: "outreach", label: "Send outreach emails only" },
   {
     value: "workspace_ops",
-    label: "workspace_ops (GA4/GSC/Drive/Calendar/Sheets/Gmail Read — NO Outreach)",
+    label: "Analytics, Drive, Calendar & read-only Inbox (no sending)",
   },
-  { value: "both", label: "both (Full Workspace + Outreach)" },
+  { value: "both", label: "Full access (Analytics + send emails)" },
 ];
 
 const WARMUP_PHASE_OPTIONS = [
@@ -353,9 +356,9 @@ export function WorkspacesView({
 
                     <Divider />
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+                    <Grid columns={{ minWidth: 260, max: 2 }} gap={4} align="center">
                       <ProgressBar
-                        label="Rolling 24h Cold Outreach Cap"
+                        label="Daily Email Limit (24h)"
                         value={ws.sent_last_24h}
                         max={Math.max(1, ws.daily_cap)}
                         hasValueLabel
@@ -364,7 +367,7 @@ export function WorkspacesView({
                       />
 
                       <HStack justify="between" align="center" gap={3}>
-                        <Text type="label">Warmup Phase</Text>
+                        <Text type="label">Warmup Stage</Text>
                         <Selector
                           label={`Warmup phase for ${ws.label}`}
                           isLabelHidden
@@ -375,7 +378,7 @@ export function WorkspacesView({
                           onChange={(val) => void handlePhaseChange(ws.id, val as WarmupPhase)}
                         />
                       </HStack>
-                    </div>
+                    </Grid>
 
                     <HStack gap={1.5} wrap="wrap">
                       {ws.scopes.map((sc) => (
@@ -417,24 +420,24 @@ export function WorkspacesView({
               )}
             </VStack>
 
-            {/* Hermes MCP Stream & Setup Checklist */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Connected Assistant Activity & Developer Setup */}
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
               <Card padding={5} elevation="low">
                 <VStack gap={3}>
                   <VStack gap={0.5}>
-                    <Heading level={3}>Hermes Agent Activity (MCP Audit Stream)</Heading>
+                    <Heading level={3}>Assistant Tool Activity</Heading>
                     <Text type="supporting" color="secondary">
-                      Recent tool calls authenticated via OAS_AGENT_KEY
+                      Recent actions triggered by connected automation agents
                     </Text>
                   </VStack>
                   <Divider />
-                  <div style={{ overflowX: "auto", maxHeight: 300 }}>
+                  <ScrollableArea axis="both" height={300} label="Assistant tool activity table">
                     <Table density="compact" dividers="rows" hasHover>
                       <TableHeader>
                         <TableRow isHeaderRow>
                           <TableHeaderCell>Action</TableHeaderCell>
-                          <TableHeaderCell>Entity</TableHeaderCell>
-                          <TableHeaderCell>Timestamp</TableHeaderCell>
+                          <TableHeaderCell>Target</TableHeaderCell>
+                          <TableHeaderCell>When</TableHeaderCell>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -459,7 +462,7 @@ export function WorkspacesView({
                           <TableRow>
                             <TableCell colSpan={3}>
                               <EmptyState
-                                title="No Hermes agent activity logged yet"
+                                title="No connected agent activity logged yet"
                                 isCompact
                               />
                             </TableCell>
@@ -467,53 +470,45 @@ export function WorkspacesView({
                         )}
                       </TableBody>
                     </Table>
-                  </div>
+                  </ScrollableArea>
                 </VStack>
               </Card>
 
               <Card padding={5} elevation="low">
                 <VStack gap={3}>
                   <VStack gap={0.5}>
-                    <Heading level={3}>Google Cloud &amp; Workspace Setup Checklist</Heading>
+                    <Heading level={3}>Google Account Setup Checklist</Heading>
                     <Text type="supporting" color="secondary">
-                      Required OAuth APIs, redirect URL, and deliverability records
+                      Steps required once when connecting a new Google Workspace domain
                     </Text>
                   </VStack>
                   <Divider />
-                  <VStack gap={2}>
-                    <Section variant="muted" padding={3}>
-                      <Text type="supporting">
-                        1. In <strong>console.cloud.google.com</strong>, enable Gmail, Drive, Calendar,
-                        Sheets, <strong>Google Analytics Data API</strong>, and{" "}
-                        <strong>Google Search Console API</strong>.
-                      </Text>
-                    </Section>
-                    <Section variant="muted" padding={3}>
-                      <Text type="supporting">
-                        2. Set OAuth Consent Screen User Type to <strong>Internal</strong> (bypasses CASA
-                        verification).
-                      </Text>
-                    </Section>
-                    <Section variant="muted" padding={3}>
-                      <Text type="supporting">
-                        3. OAuth Redirect URI:{" "}
-                        <Text type="code">
-                          {window.location.origin}/api/v1/workspaces/oauth/callback
-                        </Text>
-                      </Text>
-                    </Section>
-                    <Section variant="muted" padding={3}>
-                      <Text type="supporting">
-                        4. Enable <strong>2048-bit DKIM</strong> + SPF/DMARC in{" "}
-                        <strong>admin.google.com</strong>; rotate{" "}
-                        <Text type="code">OAS_AGENT_KEY</Text> via{" "}
-                        <Text type="code">oas db keygen</Text>.
-                      </Text>
-                    </Section>
-                  </VStack>
+                  <Collapsible
+                    trigger={<Text type="label">Technical setup steps (for initial configuration)</Text>}
+                    defaultIsOpen={false}
+                  >
+                    <List hasDividers density="balanced" edge="flush">
+                      <ListItem
+                        label="1. Enable Google APIs"
+                        description="In Google Cloud Console, enable Gmail, Drive, Calendar, Sheets, Google Analytics Data API, and Search Console API."
+                      />
+                      <ListItem
+                        label="2. Internal consent screen"
+                        description="Set OAuth Consent Screen User Type to Internal if using your own Workspace domain."
+                      />
+                      <ListItem
+                        label="3. Redirect web address"
+                        description={`${window.location.origin}/api/v1/workspaces/oauth/callback`}
+                      />
+                      <ListItem
+                        label="4. Email deliverability records"
+                        description="Enable 2048-bit DKIM, SPF, and DMARC in your domain DNS before sending cold outreach."
+                      />
+                    </List>
+                  </Collapsible>
                 </VStack>
               </Card>
-            </div>
+            </Grid>
           </VStack>
 
           {/* Add Workspace Dialog */}

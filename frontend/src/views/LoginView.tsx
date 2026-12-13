@@ -5,6 +5,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Divider } from "@astryxdesign/core/Divider";
 import { Heading } from "@astryxdesign/core/Heading";
+import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
 import { Section } from "@astryxdesign/core/Section";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
@@ -39,12 +40,12 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
             <VStack gap={5}>
               <HStack gap={3} align="center">
                 <Section variant="muted" padding={2}>
-                  <ShieldCheck className="w-6 h-6" />
+                  <Icon icon={ShieldCheck} size="md" color="accent" />
                 </Section>
                 <VStack gap={0.5}>
-                  <Heading level={1}>OAS v2.0 Dashboard</Heading>
+                  <Heading level={1}>Sign in to OAS</Heading>
                   <Text type="supporting" color="secondary">
-                    Execution Plane &amp; Google Workspace Host
+                    Website growth, outreach, and guided tasks
                   </Text>
                 </VStack>
               </HStack>
@@ -55,11 +56,11 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
                 <VStack gap={4}>
                   <TextInput
                     type="password"
-                    label="Dashboard or Master API Key"
+                    label="Access Key"
                     isRequired
                     value={apiKey}
                     onChange={(val) => setApiKey(val)}
-                    placeholder="sk-oas-dash-..."
+                    placeholder="Paste your access key..."
                     autoComplete="off"
                     hasAutoFocus
                   />
@@ -68,7 +69,7 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
                     <Banner
                       status="error"
                       container="card"
-                      title="Sign-in Failed"
+                      title="Sign-in failed"
                       description={error}
                     />
                   )}
@@ -79,12 +80,11 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
                     width="100%"
                     isLoading={loading}
                     isDisabled={loading || !apiKey.trim()}
-                    label={loading ? "Signing in..." : "Exchange for Session JWT"}
+                    label={loading ? "Signing in..." : "Sign in"}
                   />
 
                   <Text type="supporting" color="secondary">
-                    Keys are exchanged via <Text type="code">/api/v1/auth/login</Text> for a
-                    short-lived session JWT and are never persisted in localStorage.
+                    Your access key starts a temporary session for this browser and is never saved permanently on your device.
                   </Text>
                 </VStack>
               </form>

@@ -477,7 +477,7 @@ export function SettingsView({
               <Text type="supporting" color="secondary">
                 {activeTileMeta
                   ? activeTileMeta.description
-                  : "Unified 9-Tile Control Center — every key, kill-switch, cap, brand asset, sync binding, and release lives here"}
+                  : "All 9 control areas for your company profile, safety limits, email accounts, browser assistant, and system updates"}
               </Text>
             </VStack>
             <HStack gap={2} align="center">
@@ -485,7 +485,7 @@ export function SettingsView({
                 <Button
                   variant="secondary"
                   size="sm"
-                  label="← All 9 Settings Tiles"
+                  label="All Settings"
                   onClick={() => selectTile(null)}
                 />
               )}
@@ -511,7 +511,7 @@ export function SettingsView({
                   isLabelHidden
                   value={tileSearch}
                   onChange={setTileSearch}
-                  placeholder="Search settings (e.g. proxy, sellbird, suppression, brand kit, gsc, audit, autonomy)..."
+                  placeholder="Search settings (e.g. brand kit, email, automation, browser, analytics, updates)..."
                   startIcon={<Icon icon={Search} size="xsm" />}
                   hasClear
                 />
@@ -519,8 +519,8 @@ export function SettingsView({
 
               {filteredTiles.length === 0 ? (
                 <EmptyState
-                  title="No matching settings tile"
-                  description="Try clearing your search filter to inspect all 8 tiles."
+                  title="No matching settings area"
+                  description="Clear the search box to see all 9 settings areas."
                   actions={
                     <Button variant="secondary" size="sm" label="Clear Search" onClick={() => setTileSearch("")} />
                   }
@@ -547,7 +547,7 @@ export function SettingsView({
                           </Text>
                         </VStack>
                         <Text type="label" color="accent">
-                          Open Controls →
+                          Open settings
                         </Text>
                       </VStack>
                     </ClickableCard>

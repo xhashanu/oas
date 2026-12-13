@@ -60,13 +60,13 @@ export function InboxView({
         <LayoutHeader hasDivider>
           <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
             <VStack gap={0.5}>
-              <Heading level={1}>Inbox</Heading>
+              <Heading level={1}>Inbox &amp; Replies</Heading>
               <Text type="supporting" color="secondary">
-                Unified Gmail mailbox viewer, 1-to-1 outreach compose, and inbound reply triage
+                Read incoming emails, reply directly, and send follow-up messages from your connected accounts
               </Text>
             </VStack>
             <Link onClick={() => onNavigate("settings?tile=workspaces")}>
-              Manage Workspace Accounts →
+              Manage Email Accounts
             </Link>
           </HStack>
         </LayoutHeader>

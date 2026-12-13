@@ -6,6 +6,7 @@ import {
   Database,
   FileSearch,
   Globe,
+  Hand,
   Inbox,
   KeyRound,
   LayoutDashboard,
@@ -53,28 +54,30 @@ interface PaletteAux {
 type PaletteItem = SearchableItem<PaletteAux>;
 
 const NAV_COMMANDS = [
-  { id: "dashboard", label: "Dashboard (Daily Briefing)", group: "Workspace", icon: LayoutDashboard },
-  { id: "domains", label: "Domains & 360° Hubs", group: "Workspace", icon: Globe },
-  { id: "inbox", label: "Inbox (Mailbox & Replies)", group: "Workspace", icon: Inbox },
-  { id: "backlinks", label: "Backlink Studio (10-Funnel Pipeline)", group: "Growth", icon: Compass },
-  { id: "backlinks?subtab=live_browser", label: "Backlink Studio → Live Browser", group: "Growth", icon: Monitor },
-  { id: "backlinks?subtab=drafts", label: "Backlink Studio → Drafts & Sequences", group: "Growth", icon: FileSearch },
-  { id: "backlinks?subtab=discovery", label: "Backlink Studio → Discovery Runner", group: "Growth", icon: Search },
-  { id: "vault", label: "Profiles & Credentials Vault", group: "Growth", icon: KeyRound },
-  { id: "seo", label: "SEO & Analytics (Trends & Lift)", group: "Growth", icon: LineChart },
-  { id: "seo?subtab=audit", label: "SEO & Analytics → SEO/GEO Audit Studio", group: "Growth", icon: Sparkles },
-  { id: "seo?subtab=parity", label: "SEO & Analytics → Sitemap Parity", group: "Growth", icon: Database },
-  { id: "seo?subtab=catalog", label: "SEO & Analytics → Site Catalog", group: "Growth", icon: Database },
-  { id: "goals", label: "Goals & Code (Goals, Bugs, PRs)", group: "Growth", icon: Target },
-  { id: "settings", label: "Settings Control Center (8 Tiles)", group: "Control", icon: Settings },
-  { id: "settings?tile=autonomy", label: "Settings → Autonomy & Kill-Switch", group: "Settings Tiles", icon: ShieldCheck },
-  { id: "settings?tile=workspaces", label: "Settings → Workspaces & OAuth", group: "Settings Tiles", icon: Globe },
-  { id: "settings?tile=deliverability", label: "Settings → Deliverability & Suppression", group: "Settings Tiles", icon: ShieldCheck },
-  { id: "settings?tile=browser", label: "Settings → Browser Agent, Funnels & Proxy", group: "Settings Tiles", icon: Monitor },
-  { id: "settings?tile=discovery", label: "Settings → Discovery & Queries", group: "Settings Tiles", icon: Search },
-  { id: "settings?tile=brand-kit", label: "Settings → Brand Kit & Site Profile", group: "Settings Tiles", icon: Palette },
-  { id: "settings?tile=sync", label: "Settings → Analytics, Calendar & Sheets", group: "Settings Tiles", icon: RefreshCw },
-  { id: "settings?tile=system", label: "Settings → System, Jobs & Audit", group: "Settings Tiles", icon: Bot },
+  { id: "dashboard", label: "Dashboard — Daily Summary", group: "Workspace", icon: LayoutDashboard },
+  { id: "human-tasks", label: "Human Tasks — Guided Step-by-Step Help", group: "Workspace", icon: Hand },
+  { id: "domains", label: "Websites — All Tracked Sites & Logins", group: "Workspace", icon: Globe },
+  { id: "inbox", label: "Inbox — Email & Replies", group: "Workspace", icon: Inbox },
+  { id: "office", label: "AI Team — Virtual Office & Activity", group: "Workspace", icon: Bot },
+  { id: "backlinks", label: "Link Building — Channels & Submissions", group: "Growth", icon: Compass },
+  { id: "backlinks?subtab=live_browser", label: "Link Building — Guided Live Browser", group: "Growth", icon: Monitor },
+  { id: "backlinks?subtab=drafts", label: "Link Building — Outreach Emails", group: "Growth", icon: FileSearch },
+  { id: "backlinks?subtab=discovery", label: "Link Building — Find New Sites", group: "Growth", icon: Search },
+  { id: "vault", label: "Saved Logins — Accounts & Profiles", group: "Growth", icon: KeyRound },
+  { id: "seo", label: "SEO & Analytics — Traffic & Search Lift", group: "Growth", icon: LineChart },
+  { id: "seo?subtab=audit", label: "SEO & Analytics — Page & AI Search Audit", group: "Growth", icon: Sparkles },
+  { id: "seo?subtab=parity", label: "SEO & Analytics — Sitemap Check", group: "Growth", icon: Database },
+  { id: "seo?subtab=catalog", label: "SEO & Analytics — Your Pages Catalog", group: "Growth", icon: Database },
+  { id: "goals", label: "Goals & Site Fixes — Targets & Code Fixes", group: "Growth", icon: Target },
+  { id: "settings", label: "Settings — All 9 Control Tiles", group: "Control", icon: Settings },
+  { id: "settings?tile=autonomy", label: "Settings — Safety & Automation Rules", group: "Settings Tiles", icon: ShieldCheck },
+  { id: "settings?tile=workspaces", label: "Settings — Connected Email Accounts", group: "Settings Tiles", icon: Globe },
+  { id: "settings?tile=deliverability", label: "Settings — Email Health & Blocked List", group: "Settings Tiles", icon: ShieldCheck },
+  { id: "settings?tile=browser", label: "Settings — Browser & Channel Preferences", group: "Settings Tiles", icon: Monitor },
+  { id: "settings?tile=discovery", label: "Settings — Site Finder & Search Topics", group: "Settings Tiles", icon: Search },
+  { id: "settings?tile=brand-kit", label: "Settings — Company Profile & Links", group: "Settings Tiles", icon: Palette },
+  { id: "settings?tile=sync", label: "Settings — Analytics, Calendar & Sheets", group: "Settings Tiles", icon: RefreshCw },
+  { id: "settings?tile=system", label: "Settings — System Status & Activity Log", group: "Settings Tiles", icon: Bot },
 ];
 
 export function CommandPalette({
@@ -99,17 +102,26 @@ export function CommandPalette({
   const items = useMemo<PaletteItem[]>(() => {
     const quickItems: PaletteItem[] = [
       {
-        id: "action:verify_pending",
-        label: "Verify Pending Contacts (Sellbird Pipeline)",
+        id: "action:open_needs_human",
+        label: "Open Guided Human Tasks (Step-by-Step Help)",
         auxiliaryData: {
           group: "Quick Actions",
-          keywords: ["sellbird", "email", "deliverability", "verify", "domains"],
+          keywords: ["captcha", "handoff", "human", "help", "login", "task"],
+          icon: AlertTriangle,
+        },
+      },
+      {
+        id: "action:verify_pending",
+        label: "Verify Pending Email Contacts",
+        auxiliaryData: {
+          group: "Quick Actions",
+          keywords: ["email", "deliverability", "verify", "domains", "websites"],
           icon: ShieldCheck,
         },
       },
       {
         id: "action:seo_batch",
-        label: "Run SEO & 5-Pillar GEO Audit Batch",
+        label: "Run Website SEO & AI Search Audit",
         auxiliaryData: {
           group: "Quick Actions",
           keywords: ["seo", "geo", "audit", "batch", "pr"],
@@ -118,7 +130,7 @@ export function CommandPalette({
       },
       {
         id: "action:eval_goals",
-        label: "Evaluate Growth Goals",
+        label: "Update Goal Progress",
         auxiliaryData: {
           group: "Quick Actions",
           keywords: ["goals", "kpi", "ops", "evaluate"],
@@ -127,7 +139,7 @@ export function CommandPalette({
       },
       {
         id: "action:discover_directories",
-        label: "Discover Directory Opportunities (Funnel 1)",
+        label: "Find New Directories to Submit Your Site",
         auxiliaryData: {
           group: "Quick Actions",
           keywords: ["backlink", "directory", "discover", "funnel"],
@@ -135,17 +147,8 @@ export function CommandPalette({
         },
       },
       {
-        id: "action:open_needs_human",
-        label: "Open Needs Human Action Handoffs",
-        auxiliaryData: {
-          group: "Quick Actions",
-          keywords: ["captcha", "handoff", "human", "backlink"],
-          icon: AlertTriangle,
-        },
-      },
-      {
         id: "action:edit_brand_kit",
-        label: "Edit Backlink Brand Kit & Site Profile",
+        label: "Edit Company Profile, Pitch & Links",
         auxiliaryData: {
           group: "Quick Actions",
           keywords: ["brand", "kit", "logo", "directory", "settings"],
@@ -154,10 +157,10 @@ export function CommandPalette({
       },
       {
         id: "action:verify_submitted_backlinks",
-        label: "Verify Submitted Backlinks (Lychee)",
+        label: "Check Whether Submitted Links Are Live",
         auxiliaryData: {
           group: "Quick Actions",
-          keywords: ["verify", "lychee", "live", "backlink"],
+          keywords: ["verify", "live", "backlink", "links"],
           icon: ShieldCheck,
         },
       },

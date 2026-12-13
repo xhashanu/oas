@@ -11,8 +11,9 @@ import { FormLayout } from "@astryxdesign/core/FormLayout";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import {
   Table,
   TableBody,
@@ -328,23 +329,26 @@ export function EngineeringView({
                 <Divider />
 
                 <VStack gap={3}>
-                  {bugs.map((b) => (
-                    <Card key={b.id} padding={4} elevation="none">
+                  {bugs.map((b, idx) => (
+                    <VStack key={b.id} gap={3}>
+                      {idx > 0 && <Divider />}
                       <HStack justify="between" align="start" gap={4} wrap="wrap">
-                        <VStack gap={1.5} style={{ flex: "1 1 320px" }}>
-                          <HStack gap={2} align="center" wrap="wrap">
-                            <Text type="label" hasTabularNumbers>
-                              #{b.id} {b.title}
+                        <StackItem size="fill" className="min-w-72">
+                          <VStack gap={1.5}>
+                            <HStack gap={2} align="center" wrap="wrap">
+                              <Text type="label" hasTabularNumbers>
+                                #{b.id} {b.title}
+                              </Text>
+                              <StatusBadge value={b.severity} />
+                              <StatusBadge value={b.status} />
+                              <Badge variant="neutral" label={b.source} />
+                            </HStack>
+                            <Text type="supporting" color="secondary">
+                              {b.description}
                             </Text>
-                            <StatusBadge value={b.severity} />
-                            <StatusBadge value={b.status} />
-                            <Badge variant="neutral" label={b.source} />
-                          </HStack>
-                          <Text type="supporting" color="secondary">
-                            {b.description}
-                          </Text>
-                          {b.affected_url && <Text type="code">{b.affected_url}</Text>}
-                        </VStack>
+                            {b.affected_url && <Text type="code">{b.affected_url}</Text>}
+                          </VStack>
+                        </StackItem>
 
                         <HStack gap={2} align="center" wrap="wrap">
                           <Selector
@@ -378,7 +382,7 @@ export function EngineeringView({
                               variant="secondary"
                               size="sm"
                               icon={<Wrench className="w-3.5 h-3.5" />}
-                              label={autofixingBugId === b.id ? "Dispatching..." : "Auto-Fix (CI)"}
+                              label={autofixingBugId === b.id ? "Dispatching..." : "Auto-Fix"}
                               isDisabled={autofixingBugId === b.id}
                               onClick={() => void handleTriggerAutofix(b.id)}
                             />
@@ -392,7 +396,7 @@ export function EngineeringView({
                           />
                         </HStack>
                       </HStack>
-                    </Card>
+                    </VStack>
                   ))}
                   {bugs.length === 0 && (
                     <EmptyState
@@ -436,7 +440,7 @@ export function EngineeringView({
                   </HStack>
                 </HStack>
 
-                <div style={{ overflowX: "auto" }}>
+                <ScrollableArea axis="inline" label="Codebase pull requests table">
                   <Table density="compact" dividers="rows" hasHover>
                     <TableHeader>
                       <TableRow isHeaderRow>
@@ -529,7 +533,7 @@ export function EngineeringView({
                       )}
                     </TableBody>
                   </Table>
-                </div>
+                </ScrollableArea>
               </VStack>
             </Card>
             )}

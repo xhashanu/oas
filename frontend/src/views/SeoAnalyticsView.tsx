@@ -54,11 +54,11 @@ export function SeoAnalyticsView({
             <VStack gap={0.5}>
               <Heading level={1}>SEO &amp; Analytics</Heading>
               <Text type="supporting" color="secondary">
-                GA4 &amp; Search Console trends, +14d/+28d PR lift, 5-pillar GEO audits, sitemap parity, and route catalog
+                Track search traffic, inspect pages for SEO improvements, check sitemaps, and browse your site catalog
               </Text>
             </VStack>
             <Link onClick={() => onNavigate("settings?tile=sync")}>
-              GA4 / GSC Bindings in Settings →
+              Manage Analytics Connections
             </Link>
           </HStack>
         </LayoutHeader>

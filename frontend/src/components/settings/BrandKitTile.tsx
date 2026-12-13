@@ -8,7 +8,7 @@ import { FormLayout } from "@astryxdesign/core/FormLayout";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
-import { Section } from "@astryxdesign/core/Section";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
@@ -255,63 +255,59 @@ export function BrandKitTile({
 
               <Divider />
 
-              <Section variant="muted" padding={4}>
-                <VStack gap={3}>
-                  <Heading level={4}>Logo &amp; Directory Screenshots (data/brand_kit/assets)</Heading>
-                  <HStack gap={3} align="center" wrap="wrap">
-                    {logoBlobUrl ? (
-                      <img
-                        src={logoBlobUrl}
-                        alt="Brand logo preview"
-                        className="h-14 w-14 rounded border object-contain"
-                      />
-                    ) : (
-                      <Badge variant="neutral" label="No logo uploaded" />
-                    )}
-                    <input
-                      ref={logoInputRef}
-                      type="file"
-                      accept=".png,.jpg,.jpeg,.webp,.svg"
-                      className="hidden"
-                      onChange={(e) => void handleAssetUpload("logo", e.target.files?.[0])}
+              <VStack gap={3}>
+                <Heading level={4}>Logo &amp; Directory Screenshots (data/brand_kit/assets)</Heading>
+                <HStack gap={3} align="center" wrap="wrap">
+                  {logoBlobUrl ? (
+                    <img
+                      src={logoBlobUrl}
+                      alt="Brand logo preview"
+                      className="h-14 w-14 rounded border object-contain"
                     />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      isLoading={uploading === "logo"}
-                      icon={<Icon icon={Upload} size="xsm" />}
-                      label="Upload 512x512 Logo"
-                      onClick={() => logoInputRef.current?.click()}
-                    />
-
-                    <input
-                      ref={shotInputRef}
-                      type="file"
-                      accept=".png,.jpg,.jpeg,.webp,.svg"
-                      className="hidden"
-                      onChange={(e) => void handleAssetUpload("screenshot", e.target.files?.[0])}
-                    />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      isLoading={uploading === "screenshot"}
-                      icon={<Icon icon={ImagePlus} size="xsm" />}
-                      label="Add Screenshot"
-                      onClick={() => shotInputRef.current?.click()}
-                    />
-                  </HStack>
-
-                  {kit.screenshot_assets && kit.screenshot_assets.length > 0 && (
-                    <HStack gap={1.5} wrap="wrap">
-                      {kit.screenshot_assets.map((name) => (
-                        <Card key={name} padding={2} elevation="none">
-                          <Text type="code">{name}</Text>
-                        </Card>
-                      ))}
-                    </HStack>
+                  ) : (
+                    <Badge variant="neutral" label="No logo uploaded" />
                   )}
-                </VStack>
-              </Section>
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept=".png,.jpg,.jpeg,.webp,.svg"
+                    className="hidden"
+                    onChange={(e) => void handleAssetUpload("logo", e.target.files?.[0])}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={uploading === "logo"}
+                    icon={<Icon icon={Upload} size="xsm" />}
+                    label="Upload 512x512 Logo"
+                    onClick={() => logoInputRef.current?.click()}
+                  />
+
+                  <input
+                    ref={shotInputRef}
+                    type="file"
+                    accept=".png,.jpg,.jpeg,.webp,.svg"
+                    className="hidden"
+                    onChange={(e) => void handleAssetUpload("screenshot", e.target.files?.[0])}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={uploading === "screenshot"}
+                    icon={<Icon icon={ImagePlus} size="xsm" />}
+                    label="Add Screenshot"
+                    onClick={() => shotInputRef.current?.click()}
+                  />
+                </HStack>
+
+                {kit.screenshot_assets && kit.screenshot_assets.length > 0 && (
+                  <HStack gap={1.5} wrap="wrap">
+                    {kit.screenshot_assets.map((name) => (
+                      <Badge key={name} variant="neutral" label={name} />
+                    ))}
+                  </HStack>
+                )}
+              </VStack>
             </VStack>
           )}
         </VStack>
@@ -323,44 +319,23 @@ export function BrandKitTile({
           <VStack gap={0.5}>
             <Heading level={3}>Target Site &amp; Repository Profile</Heading>
             <Text type="supporting" color="secondary">
-              Configured via environment variables (.env) — paths scanned by SEO/GEO Auto-PRs and Schema Audits
+              Configured via environment settings: paths scanned by automated site fixes and SEO audits
             </Text>
           </VStack>
           <Divider />
           {siteProfile ? (
-            <Grid columns={{ minWidth: 220, max: 3 }} gap={3}>
-              <Section variant="muted" padding={3}>
-                <VStack gap={0.5}>
-                  <Text type="supporting" color="secondary">
-                    Target Site
-                  </Text>
-                  <Text type="label">{siteProfile.site_name}</Text>
-                  <Text type="code">{siteProfile.site_base_url}</Text>
-                </VStack>
-              </Section>
-              <Section variant="muted" padding={3}>
-                <VStack gap={0.5}>
-                  <Text type="supporting" color="secondary">
-                    Site Repo Path (OAS_REPO_PATH)
-                  </Text>
-                  <Text type="code">{siteProfile.repo_path || "Not configured"}</Text>
-                  {siteProfile.github_repo && (
-                    <Text type="supporting" color="secondary">
-                      GitHub: {siteProfile.github_repo}
-                    </Text>
-                  )}
-                </VStack>
-              </Section>
-              <Section variant="muted" padding={3}>
-                <VStack gap={0.5}>
-                  <Text type="supporting" color="secondary">
-                    Public &amp; Migrations Dirs
-                  </Text>
-                  <Text type="code">Public: {siteProfile.site_public_dir}</Text>
-                  <Text type="code">Migrations: {siteProfile.site_migrations_dir}</Text>
-                </VStack>
-              </Section>
-            </Grid>
+            <MetadataList columns="multi" orientation="horizontal">
+              <MetadataListItem label="Website">
+                {siteProfile.site_name} ({siteProfile.site_base_url})
+              </MetadataListItem>
+              <MetadataListItem label="Code Folder">
+                {siteProfile.repo_path || "Not configured"}
+                {siteProfile.github_repo ? ` · ${siteProfile.github_repo}` : ""}
+              </MetadataListItem>
+              <MetadataListItem label="Public & Migrations">
+                {siteProfile.site_public_dir} / {siteProfile.site_migrations_dir}
+              </MetadataListItem>
+            </MetadataList>
           ) : (
             <LoadingState text="Loading site profile..." />
           )}

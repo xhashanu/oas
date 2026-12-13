@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -11,7 +13,8 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
-import { ListItem } from "@astryxdesign/core/List";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
@@ -22,6 +25,7 @@ import {
   VerifierStatusResponse,
 } from "../api/client";
 import { LoadingState, StatusIndicator } from "../components/ui";
+import { formatFunnelLabel } from "../utils/plainLabels";
 
 export function OverviewView({
   overview,
@@ -77,6 +81,8 @@ export function OverviewView({
     { stage: "Live Verified", count: funnelTotals?.verified_live ?? 0 },
   ];
 
+  const needsHumanCount = pending_actions.backlink_needs_human ?? 0;
+
   const kpis: Array<{
     label: string;
     value: string | number;
@@ -85,82 +91,70 @@ export function OverviewView({
     target?: string;
   }> = [
     {
-      label: "Live Backlinks",
+      label: "Live Links Earned",
       value: totalLiveBacklinks,
-      hint: `${funnelTotals?.verified_live ?? 0} funnel · ${current.links_won} outreach`,
+      hint: `${funnelTotals?.verified_live ?? 0} channel · ${current.links_won} email`,
       color: "primary",
       target: "backlinks",
     },
     {
-      label: "Target Domains",
-      value: domainSummary?.total_domains ?? 0,
-      hint: `${domainSummary?.domains_with_live_links ?? 0} with live links`,
-      target: "domains",
+      label: "Needs Your Help",
+      value: needsHumanCount,
+      hint: "Sign-ins or security checks",
+      color: needsHumanCount > 0 ? "accent" : "primary",
+      target: "human-tasks",
     },
     {
-      label: "Saved Profiles",
-      value: vaultSummary?.total ?? 0,
-      hint: `${vaultSummary?.live_verified ?? 0} live · ${unverifiedProfiles} unverified`,
-      target: "vault",
-    },
-    {
-      label: "Needs Handoff",
-      value: pending_actions.backlink_needs_human ?? 0,
-      hint: "CAPTCHA / human sign-off",
-      color: (pending_actions.backlink_needs_human ?? 0) > 0 ? "accent" : "primary",
-      target: "backlinks?preset=needs_human",
-    },
-    {
-      label: "Pending Review",
+      label: "Waiting for Approval",
       value:
         (pending_actions.drafts_awaiting_approval ?? 0) +
         (pending_actions.backlink_pending_approval ?? 0),
-      hint: `${pending_actions.drafts_awaiting_approval} drafts · ${pending_actions.backlink_pending_approval ?? 0} actions`,
+      hint: `${pending_actions.drafts_awaiting_approval} emails · ${pending_actions.backlink_pending_approval ?? 0} link tasks`,
       target: "backlinks?preset=pending_approval",
     },
     {
-      label: "7d Bounce Rate",
-      value: `${bouncePct}%`,
-      hint: `${current.emails_sent} sent · ${current.replies_received} replies`,
+      label: "Websites Tracked",
+      value: domainSummary?.total_domains ?? 0,
+      hint: `${domainSummary?.domains_with_live_links ?? 0} live · ${bouncePct}% 7d bounce`,
       color: bouncePct >= 5 ? "accent" : "primary",
-      target: "settings?tile=deliverability",
+      target: "domains",
     },
   ];
 
   const attentionItems = [
     {
-      label: "CAPTCHA / Human Handoffs",
-      desc: "Funnel runs paused waiting for interactive browser or credential sign-off",
-      count: pending_actions.backlink_needs_human ?? 0,
-      variant: (pending_actions.backlink_needs_human ?? 0) > 0 ? ("warning" as const) : ("neutral" as const),
-      target: "backlinks?preset=needs_human",
+      label: "Guided Human Tasks",
+      desc: "Websites paused for sign-in, security checks (CAPTCHA), or confirmation — with step-by-step instructions.",
+      count: needsHumanCount,
+      variant: needsHumanCount > 0 ? ("warning" as const) : ("neutral" as const),
+      target: "human-tasks",
     },
     {
-      label: "Unverified Profiles in Vault",
-      desc: "Newly created directory/portal logins waiting for manual or live link verification",
+      label: "Saved Logins to Double-Check",
+      desc: "Accounts created recently that are waiting for a quick live check.",
       count: unverifiedProfiles,
       variant: unverifiedProfiles > 0 ? ("warning" as const) : ("neutral" as const),
       target: "vault?status=unverified",
     },
     {
-      label: "Backlink Actions Pending Approval",
-      desc: "Queued directory, form, GitHub PR, or syndication submissions",
+      label: "Link Tasks Waiting Approval",
+      desc: "Prepared directory, profile, and listing submissions ready for you to review.",
       count: pending_actions.backlink_pending_approval ?? 0,
       variant:
         (pending_actions.backlink_pending_approval ?? 0) > 0 ? ("info" as const) : ("neutral" as const),
       target: "backlinks?preset=pending_approval",
     },
     {
-      label: "Email Drafts Awaiting Approval",
-      desc: "Broken-link, follow-up, and attribution outreach awaiting Tier-1 sign-off",
+      label: "Outreach Emails to Approve",
+      desc: "Prepared email drafts waiting for your OK before sending.",
       count: pending_actions.drafts_awaiting_approval,
       variant:
         pending_actions.drafts_awaiting_approval > 0 ? ("warning" as const) : ("neutral" as const),
       target: "backlinks?subtab=drafts",
     },
     {
-      label: "Unhandled Inbox Replies",
-      desc: "Incoming prospect replies ready for triage",
+      label: "Unread Inbox Replies",
+      desc: "Replies from websites ready for your response.",
       count: pending_actions.unhandled_replies,
       variant: pending_actions.unhandled_replies > 0 ? ("info" as const) : ("neutral" as const),
       target: "inbox?subtab=replies",
@@ -193,7 +187,7 @@ export function OverviewView({
             <VStack gap={0.5}>
               <Heading level={1}>Dashboard</Heading>
               <Text type="supporting" color="secondary">
-                Daily growth briefing across target domains, all 10 backlink funnels, saved profiles, and goals
+                Daily summary of your websites, links earned, saved logins, and tasks needing your help
               </Text>
             </VStack>
             <HStack gap={2} align="center" wrap="wrap">
@@ -211,8 +205,8 @@ export function OverviewView({
               <Button
                 variant="primary"
                 size="sm"
-                label="Open Domains"
-                onClick={() => onNavigate("domains")}
+                label={needsHumanCount > 0 ? `Open Human Tasks (${needsHumanCount})` : "Open Websites"}
+                onClick={() => onNavigate(needsHumanCount > 0 ? "human-tasks" : "domains")}
               />
             </HStack>
           </HStack>
@@ -221,8 +215,25 @@ export function OverviewView({
       content={
         <LayoutContent padding={0}>
           <VStack gap={5}>
-            {/* Top KPI Strip */}
-            <Grid columns={{ minWidth: 185, max: 6 }} gap={3}>
+            {needsHumanCount > 0 && (
+              <Banner
+                status="warning"
+                container="card"
+                title={`${needsHumanCount} website ${needsHumanCount === 1 ? "task needs" : "tasks need"} your help to finish`}
+                description="Sign in, pass a quick security check, or confirm the live link using the step-by-step guide so OAS can finish the rest automatically."
+                endContent={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    label="Start Guided Walkthrough"
+                    onClick={() => onNavigate("human-tasks")}
+                  />
+                }
+              />
+            )}
+
+            {/* Top Summary Metrics */}
+            <Grid columns={{ minWidth: 190, max: 4 }} gap={3}>
               {kpis.map((kpi) => (
                 <Card key={kpi.label} padding={4} elevation="low">
                   <VStack gap={1}>
@@ -258,23 +269,28 @@ export function OverviewView({
                     <VStack gap={0.5}>
                       <Heading level={3}>Needs Your Attention</Heading>
                       <Text type="supporting" color="secondary">
-                        Actionable queues across all funnels, profiles, and replies
+                        Tasks ready for your quick help or review
                       </Text>
                     </VStack>
                     <Button
                       variant="secondary"
                       size="sm"
-                      label="Backlink Studio"
+                      label="Link Building"
                       onClick={() => onNavigate("backlinks")}
                     />
                   </HStack>
                   <Divider />
-                  <VStack gap={1.5}>
+                  <List hasDividers density="balanced" edge="flush">
                     {attentionItems.map((item) => (
                       <ListItem
                         key={item.label}
+                        align="first-line"
                         label={item.label}
-                        description={item.desc}
+                        description={
+                          <Text type="supporting" color="secondary" textWrap="pretty">
+                            {item.desc}
+                          </Text>
+                        }
                         endContent={
                           <HStack gap={1.5} align="center">
                             <Badge variant={item.variant} label={String(item.count)} />
@@ -284,7 +300,7 @@ export function OverviewView({
                         onClick={() => onNavigate(item.target)}
                       />
                     ))}
-                  </VStack>
+                  </List>
                 </VStack>
               </Card>
 
@@ -294,13 +310,13 @@ export function OverviewView({
                     <VStack gap={0.5}>
                       <Heading level={3}>Daily Goals Progress</Heading>
                       <Text type="supporting" color="secondary">
-                        Active daily KPIs and sprint targets
+                        Today&apos;s active growth targets
                       </Text>
                     </VStack>
                     <Button
                       variant="secondary"
                       size="sm"
-                      label="Goals & Code"
+                      label="Goals & Site Fixes"
                       onClick={() => onNavigate("goals")}
                     />
                   </HStack>
@@ -310,13 +326,13 @@ export function OverviewView({
                   ) : dailyGoals.length === 0 ? (
                     <EmptyState
                       title="No Active Daily Goals"
-                      description="Create daily targets in Goals & Code to track execution progress here."
+                      description="Create daily targets in Goals & Site Fixes to track progress here."
                       isCompact
                       actions={
                         <Button
                           variant="primary"
                           size="sm"
-                          label="Configure Goals"
+                          label="Set Up Goals"
                           onClick={() => onNavigate("goals")}
                         />
                       }
@@ -358,12 +374,12 @@ export function OverviewView({
                 <VStack gap={3}>
                   <HStack justify="between" align="center" wrap="wrap">
                     <VStack gap={0.5}>
-                      <Heading level={3}>Multi-Funnel &amp; Outreach Activity (7d)</Heading>
+                      <Heading level={3}>Weekly Link &amp; Outreach Activity</Heading>
                       <Text type="supporting" color="secondary">
-                        Email sequences combined with automated/interactive funnel submissions
+                        Email outreach combined with channel submissions over the last 7 days
                       </Text>
                     </VStack>
-                    <Badge variant="neutral" label="7d Window" />
+                    <Badge variant="neutral" label="Last 7 days" />
                   </HStack>
                   <Divider />
                   <ResponsiveContainer width="100%" height={220}>
@@ -372,7 +388,7 @@ export function OverviewView({
                       <XAxis dataKey="stage" tick={{ fontSize: 11 }} />
                       <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
                       <Tooltip />
-                      <Bar dataKey="count" fill="var(--color-accent, #18181b)" radius={[6, 6, 0, 0]} />
+                      <Bar dataKey="count" fill="var(--color-accent)" radius={[6, 6, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </VStack>
@@ -382,13 +398,13 @@ export function OverviewView({
                 <VStack gap={3}>
                   <HStack justify="between" align="center" wrap="wrap">
                     <VStack gap={0.5}>
-                      <Heading level={3}>Funnel Coverage &amp; Workspace Quotas</Heading>
+                      <Heading level={3}>Top Channels &amp; Email Sending Limits</Heading>
                       <Text type="supporting" color="secondary">
-                        Top backlink channels and rolling 24h mailbox utilization
+                        Live links per channel and daily email capacity
                       </Text>
                     </VStack>
                     <Link onClick={() => onNavigate("settings?tile=workspaces")}>
-                      Manage Workspaces
+                      Email Accounts
                     </Link>
                   </HStack>
                   <Divider />
@@ -402,12 +418,11 @@ export function OverviewView({
                         return (
                           <HStack key={funnelKey} justify="between" align="center">
                             <Text type="supporting" color="secondary">
-                              {funnelKey}
+                              {formatFunnelLabel(funnelKey)}
                             </Text>
-                            <HStack gap={1.5} align="center">
-                              <Badge variant="neutral" label={`${counts.total ?? 0} total`} />
-                              <Badge variant="success" label={`${counts.verified_live ?? 0} live`} />
-                            </HStack>
+                            <Text type="supporting" weight="medium" hasTabularNumbers>
+                              {counts.verified_live ?? 0} live · {counts.total ?? 0} total
+                            </Text>
                           </HStack>
                         );
                       })}
@@ -416,7 +431,7 @@ export function OverviewView({
                   <Divider />
                   {workspaces.length === 0 ? (
                     <Text type="supporting" color="secondary">
-                      No Google Workspace accounts connected. Connect accounts in Settings → Workspaces.
+                      No email accounts connected yet. Open Settings to connect Google Workspace.
                     </Text>
                   ) : (
                     <VStack gap={2}>
@@ -446,44 +461,50 @@ export function OverviewView({
               </Card>
             </Grid>
 
-            {/* Compact Read-Only System Health Strip */}
+            {/* Quiet System Status Summary */}
             <Card padding={4} elevation="low">
-              <HStack justify="between" align="center" gap={3} wrap="wrap">
-                <HStack gap={3} align="center" wrap="wrap">
-                  <Text type="label">Health Strip</Text>
-                  <StatusIndicator
-                    variant={components.primary_db === "ok" ? "success" : "error"}
-                    text={`DB: ${components.primary_db === "ok" ? "OK" : String(components.primary_db)}`}
-                  />
-                  <Badge variant="neutral" label={`Redis: ${String(components.redis ?? "unknown")}`} />
-                  <Badge variant="neutral" label={`Workers: ${String(components.active_workers ?? 0)}`} />
-                  <Badge
-                    variant={lycheeComp?.available ? "success" : "warning"}
-                    label={`Links: ${lycheeComp?.available ? "Lychee" : "SafeHttp"}`}
-                  />
-                  <Badge
-                    variant={browserUseComp?.available && browserUseComp?.enabled ? "success" : "neutral"}
-                    label={`Browser-Use: ${browserUseComp?.enabled ? "On" : "Off"}`}
-                  />
-                  <Badge
-                    variant={gitComp?.ready ? "success" : "neutral"}
-                    label={`Git Repo: ${gitComp?.ready ? "Ready" : "Check"}`}
-                  />
-                  {verifierStatus && (
-                    <Badge
-                      variant="info"
-                      label={`Verify API: ${verifierStatus.daily_quota.used}/${verifierStatus.daily_quota.limit}`}
+              <VStack gap={3}>
+                <HStack justify="between" align="center" gap={3} wrap="wrap">
+                  <HStack gap={4} align="center" wrap="wrap">
+                    <Text type="label">System Status</Text>
+                    <StatusIndicator
+                      variant={components.primary_db === "ok" ? "success" : "error"}
+                      text={components.primary_db === "ok" ? "All core systems ready" : "Check system health"}
                     />
-                  )}
-                  <Badge variant="neutral" label={`Autonomy: ${controls.autonomy_tier}`} />
+                    <StatusIndicator
+                      variant={browserUseComp?.enabled ? "success" : "neutral"}
+                      text={`Browser assistant: ${browserUseComp?.enabled ? "Ready" : "Paused"}`}
+                    />
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
+                      {String(components.active_workers ?? 0)} background task(s) running
+                    </Text>
+                  </HStack>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    label="Open System Settings"
+                    onClick={() => onNavigate("settings?tile=system")}
+                  />
                 </HStack>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  label="All Controls in Settings"
-                  onClick={() => onNavigate("settings?tile=system")}
-                />
-              </HStack>
+                <Collapsible
+                  trigger={<Text type="supporting" color="secondary">Technical details</Text>}
+                  defaultIsOpen={false}
+                >
+                  <MetadataList columns="multi" orientation="horizontal">
+                    <MetadataListItem label="Database">{String(components.primary_db)}</MetadataListItem>
+                    <MetadataListItem label="Queue Cache">{String(components.redis ?? "unknown")}</MetadataListItem>
+                    <MetadataListItem label="Workers">{String(components.active_workers ?? 0)}</MetadataListItem>
+                    <MetadataListItem label="Link Checker">{lycheeComp?.available ? "Lychee" : "SafeHttp"}</MetadataListItem>
+                    <MetadataListItem label="Code Repo">{gitComp?.ready ? "Connected" : "Needs setup"}</MetadataListItem>
+                    <MetadataListItem label="Automation Mode">{controls.autonomy_tier}</MetadataListItem>
+                    {verifierStatus && (
+                      <MetadataListItem label="Email Verifier Quota">
+                        {verifierStatus.daily_quota.used}/{verifierStatus.daily_quota.limit}
+                      </MetadataListItem>
+                    )}
+                  </MetadataList>
+                </Collapsible>
+              </VStack>
             </Card>
           </VStack>
         </LayoutContent>

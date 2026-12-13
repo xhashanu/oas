@@ -34,12 +34,12 @@ import { useViewOptions } from "../hooks/useViewOptions";
 import { DomainWorkspaceView, type OpenDomainTab } from "./DomainWorkspaceView";
 
 const STATUS_OPTIONS = [
-  { value: "all", label: "All Statuses" },
-  { value: "discovered", label: "Discovered" },
-  { value: "active", label: "Active" },
-  { value: "engaged", label: "Engaged" },
-  { value: "won", label: "Link Won" },
-  { value: "suppressed", label: "Suppressed" },
+  { value: "all", label: "All Websites" },
+  { value: "discovered", label: "Found" },
+  { value: "active", label: "Working on it" },
+  { value: "engaged", label: "In conversation" },
+  { value: "won", label: "Live link earned" },
+  { value: "suppressed", label: "Paused / skipped" },
 ];
 
 const SITE_TYPE_FILTER_OPTIONS = [
@@ -54,39 +54,39 @@ const SITE_TYPE_FILTER_OPTIONS = [
 ];
 
 const AUTH_STATE_OPTIONS = [
-  { value: "all", label: "All Site Access" },
-  { value: "logged_in", label: "Logged-In" },
-  { value: "public_supported", label: "Public Supported" },
-  { value: "login_required", label: "Needs Login" },
-  { value: "unclassified", label: "Unclassified" },
-  { value: "blocked", label: "Blocked / Omitted" },
+  { value: "all", label: "All Access Levels" },
+  { value: "logged_in", label: "Signed in (auto)" },
+  { value: "public_supported", label: "Open form (auto)" },
+  { value: "login_required", label: "Needs sign-in" },
+  { value: "unclassified", label: "Not checked yet" },
+  { value: "blocked", label: "Blocked / skipped" },
 ];
 
 const OMIT_REASON_OPTIONS = [
-  { value: "ip_blocked", label: "IP Blocked (site blocks our IP / WAF)" },
-  { value: "discarded", label: "Discarded (funny / irrelevant / spam)" },
-  { value: "broken_site", label: "Broken Site (dead / invalid forms)" },
+  { value: "ip_blocked", label: "Site blocked automated visits" },
+  { value: "discarded", label: "Irrelevant or low-quality site" },
+  { value: "broken_site", label: "Website is down or broken" },
 ];
 
 const DOMAIN_PRESETS = [
-  { id: "logged_in", label: "Logged-In & Auto-Ready" },
-  { id: "needs_login", label: "Needs Login / Queue" },
-  { id: "blocked", label: "Omitted / IP Blocked" },
+  { id: "logged_in", label: "Ready for Auto-Run" },
+  { id: "needs_login", label: "Needs Sign-In" },
+  { id: "blocked", label: "Blocked / Skipped" },
   { id: "has_live_links", label: "Has Live Links" },
-  { id: "needs_action", label: "Needs Action" },
-  { id: "has_saved_profile", label: "Has Saved Profile" },
+  { id: "needs_action", label: "Needs Help" },
+  { id: "has_saved_profile", label: "Has Saved Account" },
   { id: "email_ready", label: "Email Ready" },
 ];
 
 const DOMAIN_COLUMNS_META = [
-  { id: "domain", label: "Domain" },
+  { id: "domain", label: "Website" },
   { id: "auth_state", label: "Site Access" },
   { id: "site_type", label: "Type" },
   { id: "status", label: "Status" },
   { id: "links_live_count", label: "Live Links" },
-  { id: "funnels", label: "Funnels & Opps" },
+  { id: "funnels", label: "Channels & Tasks" },
   { id: "best_contact", label: "Best Contact" },
-  { id: "profiles", label: "Saved Profiles" },
+  { id: "profiles", label: "Saved Accounts" },
   { id: "last_activity_at", label: "Last Activity" },
   { id: "actions", label: "Actions" },
 ];
@@ -522,9 +522,9 @@ export function DomainsView({
         <LayoutHeader hasDivider>
           <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
             <VStack gap={0.5}>
-              <Heading level={1}>Domains</Heading>
+              <Heading level={1}>Websites</Heading>
               <Text type="supporting" color="secondary">
-                1 canonical row per target website across email outreach, 10 backlink funnels, and saved logins
+                One clean row for every website you reach out to, including saved logins and live links
               </Text>
             </VStack>
             <HStack gap={2} align="center" wrap="wrap">
@@ -540,7 +540,7 @@ export function DomainsView({
                 variant="primary"
                 size="sm"
                 icon={<Icon icon={Plus} size="xsm" />}
-                label="Add Domain"
+                label="Add Website"
                 onClick={() => setShowCreate(true)}
               />
             </HStack>
@@ -550,25 +550,25 @@ export function DomainsView({
       content={
         <LayoutContent padding={0}>
           <VStack gap={4}>
-            {/* Domain Summary Strip */}
+            {/* Website Summary Strip */}
             <Grid columns={{ minWidth: 190, max: 4 }} gap={3}>
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Canonical Domains
+                    Websites Tracked
                   </Text>
                   <Text type="display-2" weight="bold" hasTabularNumbers>
                     {summary?.total_domains ?? 0}
                   </Text>
                   <Text type="supporting" color="secondary">
-                    Live links on {summary?.domains_with_live_links ?? 0} domains
+                    Live links on {summary?.domains_with_live_links ?? 0} websites
                   </Text>
                 </VStack>
               </Card>
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Logged-In & Auto-Ready
+                    Ready Automatically
                   </Text>
                   <Text type="display-2" weight="bold" color="primary" hasTabularNumbers>
                     {loggedInCount}
@@ -578,7 +578,7 @@ export function DomainsView({
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Needs Login / Queue
+                    Needs Sign-In
                   </Text>
                   <Text type="display-2" weight="bold" hasTabularNumbers>
                     {needsLoginCount}
@@ -588,14 +588,14 @@ export function DomainsView({
               <Card padding={4} elevation="low">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
-                    Omitted / IP Blocked
+                    Blocked / Skipped
                   </Text>
                   <HStack justify="between" align="center">
                     <Text type="display-2" weight="bold" hasTabularNumbers>
                       {blockedCount}
                     </Text>
                     <Link onClick={() => onNavigate("settings?tile=deliverability")}>
-                      Rules →
+                      Blocked list rules
                     </Link>
                   </HStack>
                 </VStack>

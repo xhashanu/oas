@@ -22,10 +22,11 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { api, Prospect, VerifierStatusResponse } from "../api/client";
@@ -344,11 +345,11 @@ export function ProspectsView({
         return (
           <VStack gap={0.5} maxWidth={260}>
             <Text type="label">{p.domain}</Text>
-            <div onClick={(e) => e.stopPropagation()}>
+            <StackItem onClick={(e) => e.stopPropagation()}>
               <Link href={p.target_url} isExternalLink>
                 {p.target_url}
               </Link>
-            </div>
+            </StackItem>
             {p.page_section && (
               <Text type="supporting" color="secondary" maxLines={1}>
                 {p.page_section} {p.anchor_text ? `· "${p.anchor_text}"` : ""}
@@ -463,7 +464,7 @@ export function ProspectsView({
       cell: ({ row }) => {
         const p = row.original;
         return (
-          <div onClick={(e) => e.stopPropagation()}>
+          <StackItem onClick={(e) => e.stopPropagation()}>
             <HStack justify="end" gap={1.5} wrap="nowrap">
               <Button
                 variant="secondary"
@@ -481,7 +482,7 @@ export function ProspectsView({
                 onClick={() => void handleGenerateDraft(p)}
               />
             </HStack>
-          </div>
+          </StackItem>
         );
       },
     },
@@ -495,9 +496,9 @@ export function ProspectsView({
         <LayoutHeader hasDivider>
           <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
             <VStack gap={0.5}>
-              <Heading level={1}>Prospects &amp; Sellbird Verification</Heading>
+              <Heading level={1}>Websites &amp; Contact Verification</Heading>
               <Text type="supporting" color="secondary">
-                4-tier email deliverability pipeline, bulk verification, and prospect inspector drawer
+                Check whether outreach email addresses are deliverable before sending emails
               </Text>
             </VStack>
             <HStack gap={2} align="center" wrap="wrap">
@@ -533,13 +534,13 @@ export function ProspectsView({
         <LayoutContent padding={0}>
           <VStack gap={5}>
             {/* Verification Pipeline Bucket Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <Grid columns={{ minWidth: 150, max: 5 }} gap={3}>
               {(["verified", "risky", "guess", "unverified", "invalid"] as const).map((bucket) => {
                 const isActive = verifFilter === bucket;
                 return (
                   <ClickableCard
                     key={bucket}
-                    label={`Filter by ${bucket} prospects`}
+                    label={`Filter by ${bucket} websites`}
                     padding={3}
                     variant={isActive ? "muted" : "default"}
                     elevation={isActive ? "med" : "low"}
@@ -554,7 +555,7 @@ export function ProspectsView({
                   </ClickableCard>
                 );
               })}
-            </div>
+            </Grid>
 
             {/* Prospects Table Card */}
             <Card padding={5} elevation="low">
@@ -857,60 +858,32 @@ export function ProspectsView({
                       ) : (
                         <ShieldAlert className="w-4 h-4" />
                       )}
-                      <Heading level={4}>Sellbird 4-Tier Verification Trace</Heading>
+                      <Heading level={4}>Email Verification Details</Heading>
                     </HStack>
 
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          Provider
-                        </Text>
-                        <Text type="label">
-                          {selectedProspect.email_verification_provider || "Not checked"}
-                        </Text>
-                      </VStack>
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          MX Provider
-                        </Text>
-                        <Text type="label">{selectedProspect.email_mx_provider || "—"}</Text>
-                      </VStack>
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          Catch-All
-                        </Text>
-                        <Text type="label">
-                          {selectedProspect.email_is_catch_all ? "Yes" : "No"}
-                        </Text>
-                      </VStack>
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          Verified At
-                        </Text>
-                        <Text type="label" hasTabularNumbers>
-                          {formatTime(selectedProspect.email_verified_at)}
-                        </Text>
-                      </VStack>
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          Composite Score
-                        </Text>
-                        <Text type="label" hasTabularNumbers>
-                          {Math.round((selectedProspect.deliverability_score ?? 0) * 100)}% (
-                          {selectedProspect.contact_source} ·{" "}
-                          {Math.round((selectedProspect.contact_confidence ?? 0) * 100)}%)
-                        </Text>
-                      </VStack>
-                      <VStack gap={0}>
-                        <Text type="supporting" color="secondary">
-                          Discovery Mode
-                        </Text>
-                        <Text type="label">
-                          {MODE_LABELS[selectedProspect.discovery_mode || "broken_link"] ??
-                            selectedProspect.discovery_mode}
-                        </Text>
-                      </VStack>
-                    </div>
+                    <MetadataList columns={2} orientation="horizontal">
+                      <MetadataListItem label="Checker">
+                        {selectedProspect.email_verification_provider || "Not checked"}
+                      </MetadataListItem>
+                      <MetadataListItem label="Mail Host">
+                        {selectedProspect.email_mx_provider || "Not checked"}
+                      </MetadataListItem>
+                      <MetadataListItem label="Accept-All Server">
+                        {selectedProspect.email_is_catch_all ? "Yes" : "No"}
+                      </MetadataListItem>
+                      <MetadataListItem label="Last Checked">
+                        {formatTime(selectedProspect.email_verified_at)}
+                      </MetadataListItem>
+                      <MetadataListItem label="Confidence Score">
+                        {Math.round((selectedProspect.deliverability_score ?? 0) * 100)}% (
+                        {selectedProspect.contact_source} ·{" "}
+                        {Math.round((selectedProspect.contact_confidence ?? 0) * 100)}%)
+                      </MetadataListItem>
+                      <MetadataListItem label="How Found">
+                        {MODE_LABELS[selectedProspect.discovery_mode || "broken_link"] ??
+                          selectedProspect.discovery_mode}
+                      </MetadataListItem>
+                    </MetadataList>
 
                     {selectedProspect.email_verification_detail && (
                       <Section variant="section" padding={2}>
@@ -918,17 +891,17 @@ export function ProspectsView({
                       </Section>
                     )}
 
-                    <div>
+                    <HStack>
                       <Button
                         variant="secondary"
                         size="sm"
                         isLoading={busyId === selectedProspect.id}
                         isDisabled={!selectedProspect.contact_email || busyId === selectedProspect.id}
                         icon={<ShieldCheck className="w-3.5 h-3.5" />}
-                        label="Re-Verify Now (Bypass Cache)"
+                        label="Re-Check Email Now"
                         onClick={() => void handleVerifyOne(selectedProspect, true)}
                       />
-                    </div>
+                    </HStack>
                   </VStack>
                 </Section>
 
@@ -936,7 +909,7 @@ export function ProspectsView({
                   <VStack gap={3}>
                     <Heading level={4}>Contact &amp; Context</Heading>
                     <HStack gap={2} align="end">
-                      <div style={{ flex: 1 }}>
+                      <StackItem size="fill">
                         <TextInput
                           label="Contact Email"
                           size="sm"
@@ -944,7 +917,7 @@ export function ProspectsView({
                           onChange={(val) => setEmailEdit(val)}
                           placeholder="curator@domain.org"
                         />
-                      </div>
+                      </StackItem>
                       <Button
                         variant="secondary"
                         size="sm"

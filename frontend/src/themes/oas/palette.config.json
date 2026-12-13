@@ -1,0 +1,7 @@
+{
+  "recipe": "astryx-oklch-v2",
+  "families": [
+    { "id": "cobalt", "seed": "#1d5bbf" },
+    { "id": "slate", "seed": "#4b5565" }
+  ]
+}

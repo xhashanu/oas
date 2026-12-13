@@ -7,7 +7,7 @@ import { Card } from "@astryxdesign/core/Card";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Link } from "@astryxdesign/core/Link";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
   Table,
@@ -155,7 +155,7 @@ export function KeywordResearchView({
           }
         >
           <Link onClick={() => onNavigate("settings?tile=workspaces")}>
-            Open Workspaces →
+            Open Email Accounts
           </Link>
         </Banner>
       )}
@@ -206,22 +206,22 @@ export function KeywordResearchView({
           </VStack>
 
           <HStack gap={3} wrap="wrap" align="end">
-            <div style={{ flex: "2 1 260px" }}>
+            <StackItem size="fill" className="min-w-64">
               <TextInput
                 label="Seed Keywords (comma-separated)"
                 value={seedsInput}
                 onChange={setSeedsInput}
                 placeholder="e.g. pdf to word, json formatter, image compressor"
               />
-            </div>
-            <div style={{ flex: "2 1 240px" }}>
+            </StackItem>
+            <StackItem size="fill" className="min-w-60">
               <TextInput
                 label="Target Page URL (optional)"
                 value={pageUrlInput}
                 onChange={setPageUrlInput}
                 placeholder="https://toolbox24.org/tools/..."
               />
-            </div>
+            </StackItem>
             <HStack gap={2} align="center">
               <Switch
                 value={includeSerp}
@@ -369,14 +369,14 @@ export function KeywordResearchView({
             </Text>
           </VStack>
           <HStack gap={3} align="end" wrap="wrap">
-            <div style={{ flex: "1 1 380px" }}>
+            <StackItem size="fill" className="min-w-80">
               <TextInput
                 label="URLs (one per line or comma-separated, max 25)"
                 value={indexUrlsInput}
                 onChange={setIndexUrlsInput}
                 placeholder="https://toolbox24.org/tools/pdf-to-word"
               />
-            </div>
+            </StackItem>
             <Button
               variant="primary"
               label={indexingBusy ? "Submitting..." : "Inspect & Index ASAP"}

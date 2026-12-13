@@ -1,16 +1,14 @@
 import { useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
-import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import {
@@ -74,90 +72,39 @@ export function SystemAuditTile({
       {/* Readiness Probes Card */}
       <Card padding={5} elevation="low">
         <VStack gap={3}>
-          <Heading level={3}>Runtime Readiness Probes</Heading>
+          <Heading level={3}>System Checks</Heading>
           <Divider />
-          <Grid columns={{ minWidth: 200, max: 4 }} gap={3}>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Primary Database
-                </Text>
-                <StatusIndicator
-                  variant={components.primary_db === "ok" ? "success" : "error"}
-                  text={components.primary_db === "ok" ? "Healthy" : String(components.primary_db ?? "unknown")}
-                />
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Redis Event Bus
-                </Text>
-                <Text type="code">{String(components.redis ?? "unknown")}</Text>
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Active Workers
-                </Text>
-                <Text type="large" weight="bold" hasTabularNumbers>
-                  {String(components.active_workers ?? 0)}
-                </Text>
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Playwright SPA Engine
-                </Text>
-                <Text type="code">{String(components.playwright_spa ?? "unknown")}</Text>
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Lychee Link Engine
-                </Text>
-                <Badge
-                  variant={lycheeComp?.available ? "success" : "warning"}
-                  label={lycheeComp?.available ? "Rust CLI Ready" : String(lycheeComp?.mode ?? "SafeHttp Fallback")}
-                />
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Sandboxed Browser-Use
-                </Text>
-                <Badge
-                  variant={browserComp?.available && browserComp?.enabled ? "success" : "neutral"}
-                  label={`${browserComp?.driver ? String(browserComp.driver) : "auto"} · ${
-                    browserComp?.llm_configured ? ".env LLM OK" : "Hermes/Manual"
-                  } · ${browserComp?.enabled ? "Enabled" : "Off"}`}
-                />
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Git Repo (OAS_REPO_PATH)
-                </Text>
-                <Badge
-                  variant={gitComp?.ready ? "success" : "neutral"}
-                  label={gitComp?.ready ? "Ready" : gitComp?.configured ? "Check Path" : "Unconfigured"}
-                />
-              </VStack>
-            </Section>
-            <Section variant="muted" padding={3}>
-              <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                  Telegram Alerts
-                </Text>
-                <Text type="code">{String(components.telegram_alerts ?? "unconfigured")}</Text>
-              </VStack>
-            </Section>
-          </Grid>
+          <MetadataList columns="multi" orientation="horizontal">
+            <MetadataListItem label="Primary Database">
+              <StatusIndicator
+                variant={components.primary_db === "ok" ? "success" : "error"}
+                text={components.primary_db === "ok" ? "Healthy" : String(components.primary_db ?? "unknown")}
+              />
+            </MetadataListItem>
+            <MetadataListItem label="Queue Cache (Redis)">
+              {String(components.redis ?? "unknown")}
+            </MetadataListItem>
+            <MetadataListItem label="Active Workers">
+              {String(components.active_workers ?? 0)}
+            </MetadataListItem>
+            <MetadataListItem label="Browser Engine">
+              {String(components.playwright_spa ?? "unknown")}
+            </MetadataListItem>
+            <MetadataListItem label="Link Checker">
+              {lycheeComp?.available ? "Lychee Ready" : String(lycheeComp?.mode ?? "SafeHttp Fallback")}
+            </MetadataListItem>
+            <MetadataListItem label="Browser Assistant">
+              {`${browserComp?.driver ? String(browserComp.driver) : "auto"} · ${
+                browserComp?.llm_configured ? "AI Key OK" : "Guided/Manual"
+              } · ${browserComp?.enabled ? "Active" : "Paused"}`}
+            </MetadataListItem>
+            <MetadataListItem label="Code Repository">
+              {gitComp?.ready ? "Connected" : gitComp?.configured ? "Check folder" : "Not configured"}
+            </MetadataListItem>
+            <MetadataListItem label="Telegram Alerts">
+              {String(components.telegram_alerts ?? "not configured")}
+            </MetadataListItem>
+          </MetadataList>
         </VStack>
       </Card>
 

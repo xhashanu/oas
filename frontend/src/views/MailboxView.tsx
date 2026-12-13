@@ -17,16 +17,17 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
-import { ClickableCard } from "@astryxdesign/core/ClickableCard";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { FormLayout } from "@astryxdesign/core/FormLayout";
+import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
-import { Section } from "@astryxdesign/core/Section";
+import { List, ListItem } from "@astryxdesign/core/List";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
@@ -57,7 +58,7 @@ function buildSafeSrcDoc(html: string, allowExternalImages: boolean): string {
   const imgSrc = allowExternalImages ? "https: http: data:" : "data:";
   const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;">`;
   const base = `<base target="_blank" rel="noopener noreferrer">`;
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}${base}<style>body{font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;color:#18181b;margin:12px;word-break:break-word;}img{max-width:100%;height:auto;}</style></head><body>${html}</body></html>`;
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}${base}<style>body{font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;color:CanvasText;background:Canvas;color-scheme:light;margin:12px;word-break:break-word;}img{max-width:100%;height:auto;}</style></head><body>${html}</body></html>`;
 }
 
 function makeUuid(): string {
@@ -353,7 +354,7 @@ export function MailboxView({
           actions={
             <Button
               variant="primary"
-              label="Go to Settings → Workspaces"
+              label="Connect Email Account"
               onClick={() => onNavigate("settings?tile=workspaces")}
             />
           }
@@ -458,19 +459,18 @@ export function MailboxView({
                   }}
                 >
                   <HStack gap={2} align="center">
-                    <div style={{ width: 220 }}>
-                      <TextInput
-                        type="search"
-                        size="sm"
-                        label="Search Gmail"
-                        isLabelHidden
-                        value={searchInput}
-                        onChange={(val) => setSearchInput(val)}
-                        placeholder="Search Gmail (from:alice)"
-                        startIcon={<Search className="w-3.5 h-3.5" />}
-                        hasClear
-                      />
-                    </div>
+                    <TextInput
+                      type="search"
+                      size="sm"
+                      width={220}
+                      label="Search Gmail"
+                      isLabelHidden
+                      value={searchInput}
+                      onChange={(val) => setSearchInput(val)}
+                      placeholder="Search Gmail (from:alice)"
+                      startIcon={<Search className="w-3.5 h-3.5" />}
+                      hasClear
+                    />
                     <Button type="submit" variant="secondary" size="sm" label="Find" />
                   </HStack>
                 </form>
@@ -494,82 +494,85 @@ export function MailboxView({
               />
             )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <Grid columns={{ minWidth: 340, max: 2 }} gap={5}>
               {/* Thread list */}
-              <div className="lg:col-span-5">
-                <Card padding={4} elevation="low">
-                  <VStack gap={3}>
-                    <HStack justify="between" align="center">
-                      <Heading level={3}>Conversations</Heading>
-                      <Badge variant="neutral" label={`${threads.length} loaded`} />
-                    </HStack>
-                    <Divider />
-                    <div className="space-y-2 max-h-[65vh] overflow-y-auto pr-1">
-                      {threads.map((t) => {
-                        const isSelected = selectedThreadId === t.id;
-                        return (
-                          <ClickableCard
-                            key={t.id}
-                            label={`Open thread ${t.subject || "(no subject)"}`}
-                            padding={3}
-                            variant={isSelected ? "muted" : "default"}
-                            elevation={isSelected ? "med" : "none"}
-                            onClick={() =>
-                              selectedAccountId !== null && void openThread(selectedAccountId, t.id)
-                            }
-                          >
-                            <VStack gap={1}>
-                              <HStack justify="between" align="center" gap={2}>
-                                <HStack gap={1.5} align="center">
-                                  {t.is_unread && <StatusDot variant="accent" label="Unread" />}
-                                  <Text type={t.is_unread ? "label" : "body"} maxLines={1}>
-                                    {folder === "sent"
-                                      ? `To: ${t.to || "(unknown)"}`
-                                      : t.from || "(unknown)"}
+              <Card padding={4} elevation="low">
+                <VStack gap={3}>
+                  <HStack justify="between" align="center">
+                    <Heading level={3}>Conversations</Heading>
+                    <Badge variant="neutral" label={`${threads.length} loaded`} />
+                  </HStack>
+                  <Divider />
+                  <ScrollableArea axis="block" height={520} label="Conversations list">
+                    {threads.length > 0 && (
+                      <List hasDividers density="balanced" edge="flush">
+                        {threads.map((t) => {
+                          const isSelected = selectedThreadId === t.id;
+                          return (
+                            <ListItem
+                              key={t.id}
+                              align="first-line"
+                              isSelected={isSelected}
+                              startContent={
+                                t.is_unread ? <StatusDot variant="accent" label="Unread" /> : undefined
+                              }
+                              label={
+                                folder === "sent"
+                                  ? `To: ${t.to || "(unknown)"}`
+                                  : t.from || "(unknown)"
+                              }
+                              description={
+                                <VStack gap={0.5}>
+                                  <Text type={t.is_unread ? "label" : "supporting"} maxLines={1}>
+                                    {t.subject || "(no subject)"}
                                   </Text>
-                                </HStack>
+                                  <Text type="supporting" color="secondary" maxLines={2}>
+                                    {t.snippet}
+                                  </Text>
+                                </VStack>
+                              }
+                              endContent={
                                 <Text type="supporting" color="secondary" hasTabularNumbers>
                                   {t.message_count > 1 ? `(${t.message_count}) ` : ""}
                                   {t.date.slice(0, 16)}
                                 </Text>
-                              </HStack>
-                              <Text type={t.is_unread ? "label" : "body"} maxLines={1}>
-                                {t.subject || "(no subject)"}
-                              </Text>
-                              <Text type="supporting" color="secondary" maxLines={2}>
-                                {t.snippet}
-                              </Text>
-                            </VStack>
-                          </ClickableCard>
-                        );
-                      })}
-                      {threads.length === 0 && !loadingList && (
-                        <EmptyState
-                          title={`No threads found in ${folder}`}
-                          isCompact
-                        />
-                      )}
-                      {nextPageToken && selectedAccountId !== null && (
+                              }
+                              onClick={() =>
+                                selectedAccountId !== null && void openThread(selectedAccountId, t.id)
+                              }
+                            />
+                          );
+                        })}
+                      </List>
+                    )}
+                    {threads.length === 0 && !loadingList && (
+                      <EmptyState
+                        title={`No conversations in ${folder}`}
+                        isCompact
+                      />
+                    )}
+                    {nextPageToken && selectedAccountId !== null && (
+                      <VStack gap={2} paddingBlockStart={2}>
                         <Button
                           variant="secondary"
                           size="sm"
                           width="100%"
                           isLoading={loadingList}
                           isDisabled={loadingList}
-                          label="Load Older Threads"
+                          label="Load Older Messages"
                           onClick={() => void loadThreads(selectedAccountId, nextPageToken)}
                         />
-                      )}
-                    </div>
-                  </VStack>
-                </Card>
-              </div>
+                      </VStack>
+                    )}
+                  </ScrollableArea>
+                </VStack>
+              </Card>
 
               {/* Message reader */}
-              <div className="lg:col-span-7">
+              <VStack gap={0}>
                 {loadingThread ? (
                   <Card padding={6} elevation="low">
-                    <LoadingState text="Loading thread..." />
+                    <LoadingState text="Loading conversation..." />
                   </Card>
                 ) : threadDetail ? (
                   <Card padding={5} elevation="low">
@@ -614,14 +617,15 @@ export function MailboxView({
 
                       <Divider />
 
-                      <VStack gap={3}>
-                        {threadDetail.messages.map((m) => {
+                      <VStack gap={4}>
+                        {threadDetail.messages.map((m, idx) => {
                           const hasHtml = Boolean(m.body_html);
                           const showHtml = htmlModeByMsg[m.id] ?? (hasHtml && !m.body_text);
                           const allowImg = allowImagesByMsg[m.id] ?? false;
 
                           return (
-                            <Section key={m.id} variant="muted" padding={4}>
+                            <VStack key={m.id} gap={3}>
+                              {idx > 0 && <Divider />}
                               <VStack gap={2}>
                                 <HStack justify="between" align="start" gap={2} wrap="wrap">
                                   <VStack gap={0}>
@@ -664,9 +668,9 @@ export function MailboxView({
 
                                 {m.attachments.length > 0 && (
                                   <HStack gap={1.5} wrap="wrap">
-                                    {m.attachments.map((att, idx) => (
+                                    {m.attachments.map((att, attIdx) => (
                                       <Badge
-                                        key={`${m.id}-att-${idx}`}
+                                        key={`${m.id}-att-${attIdx}`}
                                         variant="neutral"
                                         label={`${att.filename} (${formatBytes(att.size)})`}
                                       />
@@ -688,13 +692,13 @@ export function MailboxView({
                                       <Banner
                                         status="info"
                                         container="card"
-                                        title="External images blocked to prevent tracking pixels."
+                                        title="External images blocked to protect your privacy."
                                         endContent={
                                           <Button
                                             variant="secondary"
                                             size="sm"
                                             icon={<Eye className="w-3.5 h-3.5" />}
-                                            label="Load external images"
+                                            label="Show images"
                                             onClick={() =>
                                               setAllowImagesByMsg((prev) => ({
                                                 ...prev,
@@ -709,24 +713,16 @@ export function MailboxView({
                                       title={`msg-${m.id}`}
                                       sandbox="allow-popups allow-popups-to-escape-sandbox"
                                       srcDoc={buildSafeSrcDoc(m.body_html, allowImg)}
-                                      style={{
-                                        width: "100%",
-                                        minHeight: 260,
-                                        backgroundColor: "#ffffff",
-                                        borderRadius: "var(--radius-element, 8px)",
-                                        border: "1px solid var(--color-border-subtle, #e4e4e7)",
-                                      }}
+                                      className="w-full min-h-64 rounded-lg border border-black/10 bg-white"
                                     />
                                   </VStack>
                                 ) : (
-                                  <Section variant="section" padding={3}>
-                                    <pre className="text-xs whitespace-pre-wrap font-sans m-0">
-                                      {m.body_text || m.snippet || "(empty message)"}
-                                    </pre>
-                                  </Section>
+                                  <Text type="supporting" textWrap="wrap" className="whitespace-pre-wrap">
+                                    {m.body_text || m.snippet || "(empty message)"}
+                                  </Text>
                                 )}
                               </VStack>
-                            </Section>
+                            </VStack>
                           );
                         })}
                       </VStack>
@@ -736,14 +732,14 @@ export function MailboxView({
                   <Card padding={6} elevation="low">
                     <EmptyState
                       icon={<Paperclip className="w-7 h-7" />}
-                      title="No Thread Selected"
-                      description="Select a conversation on the left to read messages, or click Compose Email."
+                      title="No Conversation Selected"
+                      description="Choose a conversation on the left to read messages, or click Compose Email."
                       isCompact
                     />
                   </Card>
                 )}
-              </div>
-            </div>
+              </VStack>
+            </Grid>
           </VStack>
 
           {/* Compose / Reply Modal Dialog */}
@@ -779,7 +775,7 @@ export function MailboxView({
 
                       <VStack gap={1.5}>
                         <HStack gap={2} align="end">
-                          <div style={{ flex: 1 }}>
+                          <StackItem size="fill">
                             <TextInput
                               type="email"
                               label="To"
@@ -791,7 +787,7 @@ export function MailboxView({
                                 setComposeVerifyRes(null);
                               }}
                             />
-                          </div>
+                          </StackItem>
                           {!replyThreadId && (
                             <Button
                               variant="secondary"

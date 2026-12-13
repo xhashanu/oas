@@ -27,7 +27,6 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from "@astryxdesign/core/Layout";
 import { Link } from "@astryxdesign/core/Link";
-import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
@@ -41,20 +40,21 @@ import {
   RevealedCredentialResponse,
 } from "../api/client";
 import { formatTime, LoadingState, StatusBadge } from "../components/ui";
+import { formatAuthMethodLabel } from "../utils/plainLabels";
 
 const AUTH_METHOD_OPTIONS = [
-  { value: "email_otp", label: "Email OTP" },
-  { value: "password", label: "Email + Password" },
-  { value: "magic_link", label: "Magic Link" },
-  { value: "oauth", label: "OAuth / Google Sign-In" },
+  { value: "email_otp", label: "Email verification code" },
+  { value: "password", label: "Email & password" },
+  { value: "magic_link", label: "Email sign-in link" },
+  { value: "oauth", label: "Google / social sign-in" },
 ];
 
 const VERIFICATION_STATUS_OPTIONS = [
-  { value: "unverified", label: "Unverified" },
-  { value: "manual_verified", label: "Manual Verified" },
-  { value: "live_verified", label: "Live Verified" },
-  { value: "needs_attention", label: "Needs Attention" },
-  { value: "suspended", label: "Suspended" },
+  { value: "unverified", label: "Not checked" },
+  { value: "manual_verified", label: "Confirmed by you" },
+  { value: "live_verified", label: "Verified live" },
+  { value: "needs_attention", label: "Needs attention" },
+  { value: "suspended", label: "Paused" },
 ];
 
 export function ProfilesVaultView({
@@ -319,9 +319,9 @@ export function ProfilesVaultView({
           <LayoutHeader hasDivider>
             <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
               <VStack gap={0.5}>
-                <Heading level={1}>Profiles &amp; Vault</Heading>
+                <Heading level={1}>Saved Logins &amp; Profiles</Heading>
                 <Text type="supporting" color="secondary">
-                  Encrypted directory logins, OTP accounts, public profiles, and manual + live verification
+                  Accounts, sign-in details, and public profiles used across partner and directory websites
                 </Text>
               </VStack>
               <HStack gap={2} align="center" wrap="wrap">
@@ -336,7 +336,7 @@ export function ProfilesVaultView({
                   variant="primary"
                   size="sm"
                   icon={<Icon icon={Plus} size="xsm" />}
-                  label="Add Manual Profile"
+                  label="Add Saved Login"
                   onClick={openCreateModal}
                 />
               </HStack>
@@ -351,7 +351,7 @@ export function ProfilesVaultView({
                 <Card padding={4} elevation="low">
                   <VStack gap={0.5}>
                     <Text type="supporting" color="secondary">
-                      Total Vault Entries
+                      Total Saved
                     </Text>
                     <Text type="display-2" weight="bold" hasTabularNumbers>
                       {summary?.total ?? 0}
@@ -361,7 +361,7 @@ export function ProfilesVaultView({
                 <Card padding={4} elevation="low">
                   <VStack gap={0.5}>
                     <Text type="supporting" color="secondary">
-                      Live Verified
+                      Verified Live
                     </Text>
                     <Text type="display-2" weight="bold" color="primary" hasTabularNumbers>
                       {summary?.live_verified ?? 0}
@@ -371,7 +371,7 @@ export function ProfilesVaultView({
                 <Card padding={4} elevation="low">
                   <VStack gap={0.5}>
                     <Text type="supporting" color="secondary">
-                      Manual Verified
+                      Confirmed by You
                     </Text>
                     <Text type="display-2" weight="bold" hasTabularNumbers>
                       {summary?.manual_verified ?? 0}
@@ -381,7 +381,7 @@ export function ProfilesVaultView({
                 <Card padding={4} elevation="low">
                   <VStack gap={0.5}>
                     <Text type="supporting" color="secondary">
-                      Unverified Queue
+                      Not Checked
                     </Text>
                     <Text type="display-2" weight="bold" color="accent" hasTabularNumbers>
                       {summary?.unverified ?? 0}
@@ -414,26 +414,26 @@ export function ProfilesVaultView({
                       hasClear
                     />
                     <Link onClick={() => onNavigate("backlinks?subtab=live_browser")}>
-                      Open Live Browser Workspace →
+                      Open Guided Live Browser
                     </Link>
                   </HStack>
 
                   <TabList value={statusTab} onChange={setStatusTab} hasDivider>
                     <Tab value="all" label={`All (${summary?.total ?? 0})`} />
-                    <Tab value="unverified" label={`Unverified (${summary?.unverified ?? 0})`} />
+                    <Tab value="unverified" label={`Not Checked (${summary?.unverified ?? 0})`} />
                     <Tab
                       value="manual_verified"
-                      label={`Manual Verified (${summary?.manual_verified ?? 0})`}
+                      label={`Confirmed by You (${summary?.manual_verified ?? 0})`}
                     />
                     <Tab
                       value="live_verified"
-                      label={`Live Verified (${summary?.live_verified ?? 0})`}
+                      label={`Verified Live (${summary?.live_verified ?? 0})`}
                     />
                     <Tab
                       value="needs_attention"
                       label={`Needs Attention (${summary?.needs_attention ?? 0})`}
                     />
-                    <Tab value="suspended" label={`Suspended (${summary?.suspended ?? 0})`} />
+                    <Tab value="suspended" label={`Paused (${summary?.suspended ?? 0})`} />
                   </TabList>
                 </VStack>
               </Card>
@@ -473,7 +473,7 @@ export function ProfilesVaultView({
                               >
                                 {cred.domain}
                               </Link>
-                              <Badge variant="neutral" label={cred.auth_method} />
+                              <Badge variant="neutral" label={formatAuthMethodLabel(cred.auth_method)} />
                               <StatusBadge status={cred.verification_status} />
                               {cred.verified_rel && (
                                 <Badge variant="success" label={cred.verified_rel} />
@@ -510,8 +510,8 @@ export function ProfilesVaultView({
                           </HStack>
 
                           {/* Credential Quick Copy & Links Strip */}
-                          <Section variant="muted" padding={3}>
-                            <VStack gap={2}>
+                          <Divider />
+                          <VStack gap={2}>
                               <HStack justify="between" align="center" gap={2} wrap="wrap">
                                 <HStack gap={3} align="center" wrap="wrap">
                                   <Text type="label">{cred.login_email}</Text>
@@ -526,7 +526,7 @@ export function ProfilesVaultView({
                                     </Text>
                                   ) : (
                                     <Text type="supporting" color="secondary">
-                                      Passwordless ({cred.auth_method})
+                                      No password needed ({formatAuthMethodLabel(cred.auth_method)})
                                     </Text>
                                   )}
                                 </HStack>
@@ -611,8 +611,7 @@ export function ProfilesVaultView({
                                   Updated {formatTime(cred.updated_at)}
                                 </Text>
                               </HStack>
-                            </VStack>
-                          </Section>
+                          </VStack>
 
                           <Divider />
 

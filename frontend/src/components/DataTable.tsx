@@ -17,8 +17,9 @@ import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Section } from "@astryxdesign/core/Section";
-import { HStack, VStack } from "@astryxdesign/core/Stack";
+import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import {
   Table,
   TableBody,
@@ -84,7 +85,7 @@ export function DataTable<TData>({
         );
       },
       cell: ({ row }) => (
-        <div onClick={(e) => e.stopPropagation()}>
+        <StackItem onClick={(e) => e.stopPropagation()}>
           <CheckboxInput
             label="Select row"
             isLabelHidden
@@ -92,7 +93,7 @@ export function DataTable<TData>({
             value={row.getIsSelected()}
             onChange={(checked) => row.toggleSelected(checked)}
           />
-        </div>
+        </StackItem>
       ),
       enableSorting: false,
       size: 40,
@@ -127,7 +128,7 @@ export function DataTable<TData>({
   return (
     <VStack gap={3}>
       <HStack justify="between" align="center" gap={2} wrap="wrap">
-        <div style={{ minWidth: 240, maxWidth: 360, flex: "1 1 240px" }}>
+        <StackItem size="fill" className="min-w-60 max-w-96">
           <TextInput
             type="search"
             size="sm"
@@ -139,7 +140,7 @@ export function DataTable<TData>({
             startIcon={<Search className="w-3.5 h-3.5" />}
             hasClear
           />
-        </div>
+        </StackItem>
 
         <HStack gap={2} align="center" wrap="wrap">
           {enableRowSelection && selectedRows.length > 0 && renderBulkActions && (
@@ -154,7 +155,7 @@ export function DataTable<TData>({
         </HStack>
       </HStack>
 
-      <div style={{ overflowX: "auto" }}>
+      <ScrollableArea axis="inline" label="Table container">
         <Table density={density} dividers="rows" hasHover>
           <TableHeader>
             {table.getHeaderGroups().map((hg) => (
@@ -204,7 +205,7 @@ export function DataTable<TData>({
                         }
                       : undefined
                   }
-                  style={onRowClick ? { cursor: "pointer" } : undefined}
+                  className={onRowClick ? "cursor-pointer" : undefined}
                 >
                   {row.getVisibleCells().map((cell) => (
                     <TableCell key={cell.id}>
@@ -216,7 +217,7 @@ export function DataTable<TData>({
             )}
           </TableBody>
         </Table>
-      </div>
+      </ScrollableArea>
 
       {table.getPageCount() > 1 && (
         <HStack justify="between" align="center" wrap="wrap">

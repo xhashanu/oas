@@ -38,13 +38,13 @@ export function GoalsCodeView({
         <LayoutHeader hasDivider>
           <HStack justify="between" align="center" width="100%" gap={3} wrap="wrap">
             <VStack gap={0.5}>
-              <Heading level={1}>Goals &amp; Code</Heading>
+              <Heading level={1}>Goals &amp; Site Fixes</Heading>
               <Text type="supporting" color="secondary">
-                Daily/weekly sprint goals paired with unified bug reports, codebase SEO fixes, and external OSS PRs
+                Track daily growth targets alongside website issues and automated code fixes
               </Text>
             </VStack>
             <Link onClick={() => onNavigate("settings?tile=sync")}>
-              Calendar &amp; Sheets Sync in Settings →
+              Calendar &amp; Sheets Settings
             </Link>
           </HStack>
         </LayoutHeader>
