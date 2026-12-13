@@ -2350,6 +2350,13 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  getGrowthCeoDigest: () => request<Record<string, unknown>>("/agents/digest"),
+
+  triggerDailyCeoBrief: (sendTelegram = true) =>
+    request<Record<string, unknown>>(`/agents/ceo-brief?send_telegram=${sendTelegram}`, {
+      method: "POST",
+    }),
+
   conveneMeeting: (body: { topic: string; participants?: string[] }) =>
     request<{ meeting: AgentMeetingDetail }>("/agents/meetings", {
       method: "POST",
@@ -3074,6 +3081,49 @@ export interface CycleScorecardSummary {
   >;
 }
 
+export interface GrowthCeoPaceDigest {
+  north_star_goal_id: number | null;
+  north_star_status: string;
+  target_mau: number;
+  current_mau: number;
+  period_start: string;
+  period_end: string;
+  elapsed_days: number;
+  days_remaining: number;
+  sprint_expired: boolean;
+  daily_pace_gap_to_100k: number;
+  week_phase: string;
+  mau_7d_ago: number | null;
+  mau_7d_delta_pct: number | null;
+  mau_source: string;
+  gsc_max_date: string | null;
+  top_5_gaining_urls: Array<{ page_url: string; net_gain: number; recent_7d_total: number }>;
+  top_5_striking_distance_urls: Array<{
+    page_url: string;
+    gsc_impressions: number;
+    gsc_ctr: number;
+    gsc_position: number | null;
+    top_query: string | null;
+  }>;
+  channel_roi_30d?: {
+    onpage_seo?: { cycles_evaluated: number; keep: number; rollback: number; pass_rate: number };
+    email_outreach?: { emails_sent_30d: number; replies_30d: number; wins_30d: number; bounce_rate_30d: number };
+    offpage_funnels?: Record<
+      string,
+      {
+        attempts_30d: number;
+        wins_30d: number;
+        cost_usd: number;
+        win_rate: number;
+        cost_per_win: number;
+        velocity_tier: string;
+        paused: boolean;
+      }
+    >;
+  };
+  recommended_priority_shift: string;
+}
+
 export interface OfficeRoomStateResponse {
   agents: AgentProfileItem[];
   tasks: AgentTaskItem[];
@@ -3081,6 +3131,7 @@ export interface OfficeRoomStateResponse {
   shared_context: SharedContextItem[];
   cycles?: AgentTaskCycleItem[];
   cycle_scorecard?: CycleScorecardSummary;
+  ceo_pace?: GrowthCeoPaceDigest | null;
   usage: {
     global: {
       input_tokens: number;

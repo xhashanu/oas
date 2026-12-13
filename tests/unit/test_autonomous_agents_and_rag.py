@@ -26,13 +26,15 @@ from oas.services.shared_context_service import SharedContextService
 
 
 def test_scoped_tool_registry_isolation() -> None:
-    for slug in ("atlas", "scout", "quill", "navigator", "sentinel", "sage", "pulse"):
+    for slug in ("atlas", "scout", "quill", "navigator", "sentinel", "sage", "nova", "forge", "pulse"):
         tools = get_tools_for_agent(slug)
         assert 3 <= len(tools) <= 10
     assert is_tool_allowed("quill", "create_email_draft") is True
     assert is_tool_allowed("quill", "delegate_agent_task") is False
     assert is_tool_allowed("sentinel", "verify_live_backlink_dom") is True
     assert is_tool_allowed("sentinel", "browser_fill_or_act") is False
+    assert is_tool_allowed("nova", "tb24_db_patch_seo") is True
+    assert is_tool_allowed("forge", "execute_github_awesome_pr") is True
 
 
 def test_otp_broker_extracts_both_code_and_scored_verify_link() -> None:

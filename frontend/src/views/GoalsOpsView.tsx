@@ -45,6 +45,7 @@ const METRIC_KEYS = [
   "gsc.indexed_pages",
   "ga4.sessions_daily",
   "ga4.engaged_sessions_7d",
+  "ga4.active_users_28d",
   "outreach.sent_24h",
   "outreach.replies_7d",
   "outreach.wins_30d",

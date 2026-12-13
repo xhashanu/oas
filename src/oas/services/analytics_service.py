@@ -495,6 +495,18 @@ class AnalyticsService:
             end_date=ga4_end,
             site_base_url=site_base_url,
         )
+        mau_28d_row: dict[str, Any] | None = None
+        if hasattr(self._ga4, "fetch_rolling_active_users"):
+            try:
+                mau_28d_row = await self._ga4.fetch_rolling_active_users(
+                    account_id=ops_account_id,
+                    property_id=clean_prop,
+                    start_date=ga4_end - timedelta(days=27),
+                    end_date=ga4_end,
+                )
+            except Exception as exc:
+                logger.debug("ga4_rolling_28d_fetch_skipped", error=str(exc))
+
         async with self._uow_factory() as uow:
             for drow in ga4_daily:
                 await uow.analytics.upsert_daily_metric(
@@ -507,6 +519,18 @@ class AnalyticsService:
                     active_users=drow["active_users"],
                     conversions=drow["conversions"],
                     raw_payload=drow.get("raw_payload"),
+                )
+            if isinstance(mau_28d_row, dict) and mau_28d_row.get("active_users") is not None:
+                await uow.analytics.upsert_daily_metric(
+                    metric_date=ga4_end,
+                    source="ga4_mau_28d",
+                    workspace_account_id=ops_account_id,
+                    property_key=clean_prop,
+                    sessions=mau_28d_row.get("sessions"),
+                    engaged_sessions=mau_28d_row.get("engaged_sessions"),
+                    active_users=int(mau_28d_row["active_users"]),
+                    conversions=mau_28d_row.get("conversions"),
+                    raw_payload={"channel_split": mau_28d_row.get("channel_split") or {}},
                 )
             upserted_ga4_pages = await uow.analytics.upsert_page_metrics_batch(
                 ga4_pages,
@@ -1280,3 +1304,47 @@ class AnalyticsService:
     ) -> tuple[list[dict[str, Any]], int]:
         async with self._uow_factory() as uow:
             return await uow.pr_lift.list_filtered(status=status, limit=limit, offset=offset)
+
+    async def get_growth_ceo_metrics(
+        self,
+        *,
+        account_id: int | None = None,
+        ga4_property_id: str | None = None,
+        gsc_site_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Return 28d deduplicated MAU, top 5 gaining pages, and top 5 striking-distance URLs."""
+        resolved = await self._resolve_sources()
+        eff_ga4 = ga4_property_id or resolved.get("ga4_property_id")
+        eff_gsc = gsc_site_url or resolved.get("gsc_site_url")
+        async with self._uow_factory() as uow:
+            mau = await uow.analytics.get_rolling_28d_mau(
+                account_id=account_id,
+                ga4_property_id=eff_ga4,
+            )
+            gainers = await uow.analytics.list_top_gaining_pages(
+                limit=5,
+                account_id=account_id,
+                ga4_property_id=eff_ga4,
+                gsc_site_url=eff_gsc,
+            )
+            striking, _ = await uow.analytics.list_page_opportunities(
+                filter_mode="striking_distance",
+                account_id=account_id,
+                ga4_property_id=eff_ga4,
+                gsc_site_url=eff_gsc,
+                limit=5,
+            )
+            if not striking:
+                striking, _ = await uow.analytics.list_page_opportunities(
+                    filter_mode="all",
+                    min_impressions=50,
+                    account_id=account_id,
+                    ga4_property_id=eff_ga4,
+                    gsc_site_url=eff_gsc,
+                    limit=5,
+                )
+        return {
+            "mau": mau,
+            "top_5_gaining_urls": gainers,
+            "top_5_striking_distance_urls": striking,
+        }

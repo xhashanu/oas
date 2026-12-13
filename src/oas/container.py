@@ -34,9 +34,9 @@ from oas.infra.site_adapters.git_updater import GitUpdaterAdapter
 from oas.infra.site_adapters.mariadb_catalog import MariaDBCatalogAdapter
 from oas.infra.site_adapters.static_catalog import StaticJsonCatalogAdapter
 from oas.infra.site_adapters.toolbox24_api import Toolbox24AdminApiClient
-from oas.infra.toolbox24_db_api import Toolbox24DbApiClient
 from oas.infra.spa_renderer import SpaRenderer
 from oas.infra.telegram_client import TelegramHttpClient
+from oas.infra.toolbox24_db_api import Toolbox24DbApiClient
 from oas.infra.vault import VaultCrypto
 from oas.infra.workspace_ops_sync import WorkspaceOpsSyncClient
 from oas.services.analytics_service import AnalyticsService
@@ -390,6 +390,8 @@ def build_container(
         sync_guard=sync_guard,
         outreach_service=outreach_svc,
         workspace_service=workspace_svc,
+        telegram_client=telegram,
+        shared_context_service=shared_context_svc,
     )
     analytics_svc = AnalyticsService(
         settings=cfg,
@@ -546,4 +548,5 @@ def build_container(
         closed_loop=closed_loop_svc,
     )
     orchestrator_svc._container = container
+    reporting_svc._orchestrator = orchestrator_svc
     return container

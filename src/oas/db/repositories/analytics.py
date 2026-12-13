@@ -261,8 +261,8 @@ class AnalyticsRepository(BaseRepository):
 
     async def list_synced_scopes(self, *, account_id: int | None = None) -> dict[str, list[str]]:
         """Return distinct property_keys synced in seo_daily_metrics/seo_page_metrics."""
-        daily_filters: list[Any] = []
-        page_filters: list[Any] = []
+        daily_filters: list[Any] = [SeoDailyMetric.source.in_(("gsc", "ga4"))]
+        page_filters: list[Any] = [SeoPageMetric.source.in_(("gsc", "ga4"))]
         if account_id is not None:
             daily_filters.append(SeoDailyMetric.workspace_account_id == account_id)
             page_filters.append(SeoPageMetric.workspace_account_id == account_id)
@@ -964,6 +964,198 @@ class AnalyticsRepository(BaseRepository):
             "ctr": ctr,
             "avg_position": avg_pos,
         }
+
+    async def get_rolling_28d_mau(
+        self,
+        *,
+        account_id: int | None = None,
+        ga4_property_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Return true deduplicated 28-day MAU from source='ga4_mau_28d' (and 7d delta),
+        falling back to daily 'ga4' sums if deduplicated rows have not synced yet.
+        """
+        mau_filters: list[Any] = [SeoDailyMetric.source == "ga4_mau_28d"]
+        if account_id is not None:
+            mau_filters.append(SeoDailyMetric.workspace_account_id == account_id)
+        if ga4_property_id:
+            mau_filters.append(SeoDailyMetric.property_key == ga4_property_id)
+
+        latest_mau = (
+            await self.session.execute(
+                select(SeoDailyMetric)
+                .where(*mau_filters)
+                .order_by(SeoDailyMetric.metric_date.desc(), SeoDailyMetric.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        if latest_mau is not None:
+            curr_val = int(latest_mau.active_users or 0)
+            prev_cutoff = latest_mau.metric_date - timedelta(days=7)
+            prev_mau = (
+                await self.session.execute(
+                    select(SeoDailyMetric)
+                    .where(*mau_filters, SeoDailyMetric.metric_date <= prev_cutoff)
+                    .order_by(SeoDailyMetric.metric_date.desc(), SeoDailyMetric.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            prev_val = int(prev_mau.active_users or 0) if prev_mau is not None else 0
+            delta_pct = (
+                round(((curr_val - prev_val) / prev_val) * 100.0, 2)
+                if prev_val > 0
+                else None
+            )
+            channel_split: dict[str, Any] = {}
+            try:
+                raw_meta = json.loads(latest_mau.raw_json or "{}")
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("channel_split"), dict):
+                    channel_split = raw_meta["channel_split"]
+            except ValueError:
+                channel_split = {}
+            return {
+                "mau_28d": curr_val,
+                "mau_7d_ago": prev_val if prev_mau is not None else None,
+                "mau_7d_delta_pct": delta_pct,
+                "as_of_date": latest_mau.metric_date.isoformat(),
+                "source": "ga4_dedup_28d",
+                "channel_split": channel_split,
+            }
+
+        # Fallback: compute from daily 'ga4' rows explicitly filtered by source=='ga4'
+        max_ga4 = await self.get_max_ga4_date(account_id=account_id, property_key=ga4_property_id)
+        if max_ga4 is None:
+            return {
+                "mau_28d": 0,
+                "mau_7d_ago": None,
+                "mau_7d_delta_pct": None,
+                "as_of_date": None,
+                "source": "none",
+                "channel_split": {},
+            }
+
+        w28_start = max_ga4 - timedelta(days=27)
+        base_filters: list[Any] = [SeoDailyMetric.source == "ga4"]
+        if account_id is not None:
+            base_filters.append(SeoDailyMetric.workspace_account_id == account_id)
+        if ga4_property_id:
+            base_filters.append(SeoDailyMetric.property_key == ga4_property_id)
+
+        curr_sum = int(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(SeoDailyMetric.active_users), 0)).where(
+                        *base_filters,
+                        SeoDailyMetric.metric_date >= w28_start,
+                        SeoDailyMetric.metric_date <= max_ga4,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        prev_end = max_ga4 - timedelta(days=7)
+        prev_start = prev_end - timedelta(days=27)
+        prev_sum = int(
+            (
+                await self.session.execute(
+                    select(func.coalesce(func.sum(SeoDailyMetric.active_users), 0)).where(
+                        *base_filters,
+                        SeoDailyMetric.metric_date >= prev_start,
+                        SeoDailyMetric.metric_date <= prev_end,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        delta_pct = round(((curr_sum - prev_sum) / prev_sum) * 100.0, 2) if prev_sum > 0 else None
+        return {
+            "mau_28d": curr_sum,
+            "mau_7d_ago": prev_sum if prev_sum > 0 else None,
+            "mau_7d_delta_pct": delta_pct,
+            "as_of_date": max_ga4.isoformat(),
+            "source": "daily_sum_fallback",
+            "channel_split": {},
+        }
+
+    async def list_top_gaining_pages(
+        self,
+        *,
+        limit: int = 5,
+        min_net_gain: int = 5,
+        min_recent_volume: int = 10,
+        account_id: int | None = None,
+        ga4_property_id: str | None = None,
+        gsc_site_url: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Rank fastest-growing pages by absolute net gain (recent 7d - prior 7d)
+        on GSC clicks + GA4 sessions, filtering out low-volume percentage noise.
+        """
+        max_gsc = await self.get_max_gsc_date(account_id=account_id, property_key=gsc_site_url)
+        max_ga4 = await self.get_max_ga4_date(account_id=account_id, property_key=ga4_property_id)
+        candidates = [d for d in (max_gsc, max_ga4) if d is not None]
+        if not candidates:
+            return []
+        end_d = max(candidates)
+        curr_start = end_d - timedelta(days=6)
+        prior_start = end_d - timedelta(days=13)
+
+        gsc_conds: list[Any] = [SeoPageMetric.source == "gsc"]
+        ga4_conds: list[Any] = [SeoPageMetric.source == "ga4"]
+        if account_id is not None:
+            gsc_conds.append(SeoPageMetric.workspace_account_id == account_id)
+            ga4_conds.append(SeoPageMetric.workspace_account_id == account_id)
+        if gsc_site_url:
+            gsc_conds.append(SeoPageMetric.property_key == gsc_site_url)
+        if ga4_property_id:
+            ga4_conds.append(SeoPageMetric.property_key == ga4_property_id)
+
+        rows = (
+            await self.session.execute(
+                select(SeoPageMetric).where(
+                    SeoPageMetric.metric_date >= prior_start,
+                    SeoPageMetric.metric_date <= end_d,
+                    or_(and_(*gsc_conds), and_(*ga4_conds)),
+                )
+            )
+        ).scalars().all()
+
+        agg: dict[str, dict[str, int]] = {}
+        for r in rows:
+            bucket = agg.setdefault(
+                r.page_url,
+                {"curr_clicks": 0, "prior_clicks": 0, "curr_sessions": 0, "prior_sessions": 0},
+            )
+            is_curr = r.metric_date >= curr_start
+            if r.source == "gsc":
+                bucket["curr_clicks" if is_curr else "prior_clicks"] += int(r.gsc_clicks or 0)
+            elif r.source == "ga4":
+                bucket["curr_sessions" if is_curr else "prior_sessions"] += int(r.ga4_sessions or 0)
+
+        gainers: list[dict[str, Any]] = []
+        for url, m in agg.items():
+            recent_total = m["curr_clicks"] + m["curr_sessions"]
+            prior_total = m["prior_clicks"] + m["prior_sessions"]
+            net_gain = recent_total - prior_total
+            if net_gain < min_net_gain or recent_total < min_recent_volume:
+                continue
+            pct_gain = (
+                round((net_gain / prior_total) * 100.0, 1) if prior_total > 0 else None
+            )
+            gainers.append(
+                {
+                    "page_url": url,
+                    "recent_7d_clicks": m["curr_clicks"],
+                    "recent_7d_sessions": m["curr_sessions"],
+                    "recent_7d_total": recent_total,
+                    "prior_7d_total": prior_total,
+                    "net_gain": net_gain,
+                    "pct_gain": pct_gain,
+                }
+            )
+        gainers.sort(key=lambda x: (int(x["net_gain"]), int(x["recent_7d_total"])), reverse=True)
+        return gainers[: max(1, limit)]
 
     async def get_opportunity_for_url(
         self,

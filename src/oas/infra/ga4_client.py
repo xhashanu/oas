@@ -244,3 +244,83 @@ class Ga4Client:
                 }
             )
         return results
+
+    async def fetch_rolling_active_users(
+        self,
+        *,
+        account_id: int,
+        property_id: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[str, Any]:
+        """
+        Fetch true deduplicated GA4 activeUsers over [start_date, end_date] (no date dimension)
+        plus channel-group referral/organic/direct totals.
+        """
+        prop = property_id.strip().removeprefix("properties/")
+        url = f"{GA4_API_BASE}/properties/{prop}:runReport"
+        date_range = {"startDate": start_date.isoformat(), "endDate": end_date.isoformat()}
+        body = {
+            "dateRanges": [date_range],
+            "metrics": [
+                {"name": "activeUsers"},
+                {"name": "sessions"},
+                {"name": "engagedSessions"},
+                {"name": "conversions"},
+            ],
+        }
+        resp = await self._api.request_google_api(
+            account_id,
+            "POST",
+            url,
+            required_scope=ANALYTICS_READONLY_SCOPE,
+            json_body=body,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        rows = data.get("rows") or []
+        met = rows[0].get("metricValues", []) if rows else []
+
+        active_users = _parse_int(met[0].get("value") if len(met) > 0 else 0)
+        sessions = _parse_int(met[1].get("value") if len(met) > 1 else 0)
+        engaged_sessions = _parse_int(met[2].get("value") if len(met) > 2 else 0)
+        conversions = _parse_int(met[3].get("value") if len(met) > 3 else 0)
+
+        channel_split: dict[str, dict[str, int]] = {}
+        try:
+            ch_body = {
+                "dateRanges": [date_range],
+                "dimensions": [{"name": "sessionDefaultChannelGroup"}],
+                "metrics": [{"name": "activeUsers"}, {"name": "sessions"}],
+                "limit": "25",
+            }
+            ch_resp = await self._api.request_google_api(
+                account_id,
+                "POST",
+                url,
+                required_scope=ANALYTICS_READONLY_SCOPE,
+                json_body=ch_body,
+            )
+            ch_resp.raise_for_status()
+            for r in ch_resp.json().get("rows") or []:
+                dims = r.get("dimensionValues") or []
+                mvals = r.get("metricValues") or []
+                if not dims:
+                    continue
+                grp = str(dims[0].get("value") or "Unassigned")
+                channel_split[grp] = {
+                    "active_users": _parse_int(mvals[0].get("value") if len(mvals) > 0 else 0),
+                    "sessions": _parse_int(mvals[1].get("value") if len(mvals) > 1 else 0),
+                }
+        except Exception:
+            channel_split = {}
+
+        return {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "active_users": active_users,
+            "sessions": sessions,
+            "engaged_sessions": engaged_sessions,
+            "conversions": conversions,
+            "channel_split": channel_split,
+        }

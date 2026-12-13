@@ -331,6 +331,7 @@ class AgentToolExecutor:
                     if p.get("expected_revision_id") is not None
                     else None
                 ),
+                baseline_text=str(p["baseline_text"]) if p.get("baseline_text") else None,
             )
 
         if tool_name == "tb24_db_rotate_indexability":

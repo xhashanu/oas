@@ -64,6 +64,7 @@ class ConfigService:
                     "shared_browser_tab_idle_ttl_seconds",
                     "shared_browser_reuse_bot_tab",
                     "onpage_daily_edit_cap",
+                    "backlink_daily_directory_cap",
                 ):
                     if cfg_key not in raw:
                         raw[cfg_key] = getattr(self._settings, cfg_key)

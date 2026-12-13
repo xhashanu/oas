@@ -21,12 +21,15 @@ from oas.observability import (
 from oas.services.sync_guard import SyncGuard, SyncOutcome
 
 if TYPE_CHECKING:
+    from oas.infra.telegram_client import TelegramHttpClient
+    from oas.services.orchestrator_service import OrchestratorService
     from oas.services.outreach_service import OutreachService
+    from oas.services.shared_context_service import SharedContextService
     from oas.services.workspace_service import WorkspaceService
 
 
 class ReportingService:
-    """Aggregate real outreach metrics, crawl-budget stats, and weekly briefs."""
+    """Aggregate real outreach metrics, crawl-budget stats, and weekly/daily CEO briefs."""
 
     def __init__(
         self,
@@ -37,6 +40,9 @@ class ReportingService:
         sync_guard: SyncGuard | None = None,
         outreach_service: OutreachService | None = None,
         workspace_service: WorkspaceService | None = None,
+        telegram_client: TelegramHttpClient | None = None,
+        orchestrator_service: OrchestratorService | None = None,
+        shared_context_service: SharedContextService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._catalog = catalog
@@ -44,6 +50,9 @@ class ReportingService:
         self._sync_guard = sync_guard
         self._outreach = outreach_service
         self._workspaces = workspace_service
+        self._telegram = telegram_client
+        self._orchestrator = orchestrator_service
+        self._shared_context = shared_context_service
 
     async def get_overview_metrics(self, *, period_days: int = 7) -> dict[str, Any]:
         now = utcnow()
@@ -327,4 +336,100 @@ class ReportingService:
             "catalog": catalog_stats,
             "priorities": priorities[:3],
             "snapshots_count": len(recent_snapshots),
+        }
+
+    async def generate_and_send_daily_ceo_brief(
+        self,
+        *,
+        send_telegram: bool = True,
+    ) -> dict[str, Any]:
+        """Generate the 09:00 IST Daily Growth CEO Brief and optionally dispatch via Telegram."""
+        digest = (
+            await self._orchestrator.get_authority_digest()
+            if self._orchestrator is not None
+            else {}
+        )
+        pace = digest.get("growth_ceo_pace") or {}
+        overview = await self.get_overview_metrics(period_days=7)
+        pending = overview.get("pending_actions") or {}
+        pending_human = int(pending.get("backlink_needs_human") or 0)
+
+        async with self._uow_factory() as uow:
+            w7 = await uow.analytics.aggregate_window(days=7)
+            cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
+            usage_today = await uow.agents.get_daily_usage_summary()
+
+        mau_28d = int(pace.get("current_mau") or 0)
+        target_mau = int(pace.get("target_mau") or 100_000)
+        delta_pct = pace.get("mau_7d_delta_pct")
+        delta_str = f"{delta_pct:+.1f}%" if delta_pct is not None else "n/a"
+        daily_gap = float(pace.get("daily_pace_gap_to_100k") or 0.0)
+        days_rem = int(pace.get("days_remaining") or 0)
+        gsc_clicks_7d = int(w7.get("gsc_clicks") or 0)
+        ga4_sessions_7d = int(w7.get("ga4_sessions") or 0)
+
+        onpage_stats = cycle_scorecard.get("by_channel", {}).get("onpage_seo", {})
+        onpage_keeps = int(onpage_stats.get("keep") or 0)
+        onpage_rollbacks = int(onpage_stats.get("rollback") or 0)
+        live_backlinks = int(digest.get("verified_live_backlinks") or 0)
+        usd_spent = float(usage_today.get("est_cost_usd") or 0.0)
+        usd_cap = float(self._settings.llm_daily_usd_cap) if self._settings else 2.0
+        priority_shift = str(
+            pace.get("recommended_priority_shift")
+            or "Scale high-velocity direct funnels + striking-distance SEO"
+        )
+
+        lines = [
+            f"MAU (28d): {mau_28d:,} / {target_mau:,} ({delta_str} vs 7d ago)",
+            f"Sprint Pace: {days_rem}d left | Need +{daily_gap:,.1f} users/day",
+            f"7d Traffic: {gsc_clicks_7d:,} GSC clicks | {ga4_sessions_7d:,} GA4 sessions",
+            f"Authority: {live_backlinks} verified live links | On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback",
+            f"Budget: ${usd_spent:.3f} / ${usd_cap:.2f} today",
+            f"Human Gate Queue: {pending_human} Live Browser verification(s)",
+            f"Priority #1: {priority_shift}",
+        ]
+        summary_text = "\n".join(lines)
+
+        telegram_sent = False
+        if send_telegram and self._telegram is not None and self._telegram.enabled:
+            severity = "warning" if pending_human > 0 or onpage_rollbacks > 0 else "info"
+            telegram_sent = await self._telegram.send_alert(
+                title="OAS Growth CEO Brief (09:00 IST)",
+                details=summary_text,
+                severity=severity,
+            )
+
+        if self._shared_context is not None:
+            await self._shared_context.publish(
+                author_agent_slug="atlas",
+                category="authority_metric",
+                summary_text=f"Daily CEO Brief: MAU {mau_28d:,}/{target_mau:,}, {live_backlinks} live links — {priority_shift}",
+                payload={
+                    "mau_28d": mau_28d,
+                    "target_mau": target_mau,
+                    "live_backlinks": live_backlinks,
+                    "pending_human": pending_human,
+                    "telegram_sent": telegram_sent,
+                },
+                importance=8,
+                ttl_hours=24,
+            )
+
+        return {
+            "telegram_sent": telegram_sent,
+            "mau_28d": mau_28d,
+            "target_mau": target_mau,
+            "mau_7d_delta_pct": delta_pct,
+            "days_remaining": days_rem,
+            "daily_pace_gap_to_100k": daily_gap,
+            "gsc_clicks_7d": gsc_clicks_7d,
+            "ga4_sessions_7d": ga4_sessions_7d,
+            "verified_live_backlinks": live_backlinks,
+            "onpage_keeps": onpage_keeps,
+            "onpage_rollbacks": onpage_rollbacks,
+            "usd_spent_today": usd_spent,
+            "usd_daily_cap": usd_cap,
+            "pending_human_verifications": pending_human,
+            "priority_shift": priority_shift,
+            "summary_text": summary_text,
         }

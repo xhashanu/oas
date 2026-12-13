@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from oas.domain.draft_linter import has_self_ranking_listicle_spam
 from oas.domain.enums import (
     BROWSER_DRIVEN_BACKLINK_ACTION_TYPES,
     TIER_MAX_PR_PAGES,
@@ -522,6 +523,13 @@ class GuardrailPolicyEngine:
                 reason="Canonical syndication requires the original URL to be GSC-indexed for >= 2 days",
             )
 
+        if ctx.backlink_pitch_text and has_self_ranking_listicle_spam(ctx.backlink_pitch_text):
+            return PolicyDecision(
+                allowed=False,
+                code="SELF_RANKING_LISTICLE_SPAM",
+                reason="Self-ranking '#1' / fake Top-10 listicle claims violate September 2026 Spam Policy",
+            )
+
         return PolicyDecision(allowed=True, code="OK", reason="Backlink action content compliant")
 
     @staticmethod
@@ -703,6 +711,20 @@ class GuardrailPolicyEngine:
                 allowed=False,
                 code="BROWSER_USE_DAILY_CAP_REACHED",
                 reason=f"Daily browser-use limit ({cfg.browser_use_daily_limit}) reached",
+            )
+
+        if (
+            ctx.backlink_funnel
+            in {
+                BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+                BacklinkFunnel.BRAND_PROFILE.value,
+            }
+            and ctx.backlink_directory_used_today >= cfg.backlink_daily_directory_cap
+        ):
+            return PolicyDecision(
+                allowed=False,
+                code="DIRECTORY_DAILY_CAP_REACHED",
+                reason=f"Daily directory/profile cap ({cfg.backlink_daily_directory_cap}) reached under 2026 anti-spam policy",
             )
 
         return PolicyDecision(allowed=True, code="OK", reason="Backlink action execution allowed")

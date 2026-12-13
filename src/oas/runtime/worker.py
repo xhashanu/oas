@@ -573,4 +573,9 @@ class WorkerRuntime:
                 limit=int(payload.get("limit", 30))
             )
 
+        if job_type == "daily_ceo_brief":
+            return await self._c.reporting.generate_and_send_daily_ceo_brief(
+                send_telegram=bool(payload.get("send_telegram", True))
+            )
+
         raise ValueError(f"Unknown job_type: '{job_type}'")

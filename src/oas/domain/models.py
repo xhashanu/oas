@@ -64,6 +64,7 @@ class RuntimeConfig(BaseModel):
     auto_execute_awesome_draft_prs: bool = False
     auto_execute_canonical_syndication_drafts: bool = False
     onpage_daily_edit_cap: int = Field(default=20, ge=1, le=200)
+    backlink_daily_directory_cap: int = Field(default=8, ge=1, le=50)
 
     @model_validator(mode="after")
     def _validate_gaps(self) -> RuntimeConfig:
@@ -155,6 +156,8 @@ class PolicyContext(BaseModel):
     backlink_gsc_indexed_days: int | None = None
     backlink_is_draft_pr: bool = False
     backlink_browser_used_today: int = 0
+    backlink_directory_used_today: int = 0
+    backlink_pitch_text: str = ""
     domain_auth_state: str = "unclassified"
     domain_auto_run_supported: bool = False
     has_active_browser_session: bool = False

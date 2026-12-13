@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -18,6 +18,7 @@ from oas.infra.llm_gateway import LlmGateway
 from oas.observability import get_logger
 from oas.services.closed_loop_service import ClosedLoopService
 from oas.services.funnel_checker_service import FunnelCheckerService
+from oas.services.goal_service import NORTH_STAR_TARGET_MAU, compute_sprint_pacing
 from oas.services.meeting_service import MeetingService
 from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_context_service import SharedContextService
@@ -28,8 +29,16 @@ _DELEGATABLE_SLUGS = {"scout", "quill", "navigator", "sentinel", "sage", "nova",
 _ALL_11_FUNNELS: tuple[str, ...] = tuple(
     f.value for f in BacklinkFunnel if f != BacklinkFunnel.BROKEN_LINK
 )
+_HIGH_VELOCITY_DIRECT_FUNNELS = frozenset(
+    {"embed_widget", "dev_marketplace", "github_awesome", "syndication_reclaim", "listicle_roundup"}
+)
+_COMPOUNDING_OUTREACH_FUNNELS = frozenset(
+    {"broken_link", "digital_pr", "dataset_magnet", "contact_form"}
+)
+_PASSIVE_DIRECTORY_FUNNELS = frozenset({"directory_launchpad", "brand_profile"})
 _FORGE_FUNNELS = frozenset({"github_awesome", "syndication_reclaim", "dataset_magnet", "embed_widget"})
 _BROWSER_FUNNELS = frozenset({"brand_profile", "directory_launchpad", "contact_form", "digital_pr", "dev_marketplace"})
+_DIRECTORY_SOFT_DAILY_CAP = 6
 
 
 class OrchestratorService:
@@ -59,14 +68,152 @@ class OrchestratorService:
         self._funnel_cursor: int = 0
 
     async def get_authority_digest(self) -> dict[str, Any]:
-        """Collect compact operational & authority KPIs without raw logs."""
+        """Collect compact operational, authority & Growth CEO sprint KPIs without raw logs."""
+        now = utcnow()
+        since_30d = now - timedelta(days=30)
+        resolved_ga4: str | None = None
+        resolved_gsc: str | None = None
+        if self._container is not None and hasattr(self._container, "analytics"):
+            try:
+                res_src = await self._container.analytics._resolve_sources()
+                resolved_ga4 = res_src.get("ga4_property_id")
+                resolved_gsc = res_src.get("gsc_site_url")
+            except Exception:
+                pass
+
         async with self._uow_factory() as uow:
             _, prospects_new = await uow.prospects.list_filtered(status="discovered", limit=1)
             _, drafts_pending = await uow.drafts.list_filtered(status="pending_approval", limit=1)
-            actions, _ = await uow.backlinks.list_filtered(limit=200)
+            actions, _ = await uow.backlinks.list_filtered(limit=500)
             _, replies_unclassified = await uow.replies.list_filtered(classification="unclassified", limit=1)
             _, open_bugs = await uow.bugs.list_filtered(status="open", limit=1)
             usage_today = await uow.agents.get_daily_usage_summary()
+
+            outreach_30d = await uow.outreach.funnel_counts_since(since_30d)
+            replies_30d = await uow.replies.count_since(since_30d)
+            wins_30d = await uow.replies.count_since(since_30d, classification="positive")
+            cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
+
+            mau_info = await uow.analytics.get_rolling_28d_mau(ga4_property_id=resolved_ga4)
+            max_gsc = await uow.analytics.get_max_gsc_date(property_key=resolved_gsc)
+            gaining_pages = await uow.analytics.list_top_gaining_pages(
+                limit=5, ga4_property_id=resolved_ga4, gsc_site_url=resolved_gsc
+            )
+            striking_pages, _ = await uow.analytics.list_page_opportunities(
+                filter_mode="striking_distance",
+                ga4_property_id=resolved_ga4,
+                gsc_site_url=resolved_gsc,
+                limit=5,
+            )
+            if not striking_pages:
+                striking_pages, _ = await uow.analytics.list_page_opportunities(
+                    filter_mode="all",
+                    min_impressions=50,
+                    ga4_property_id=resolved_ga4,
+                    gsc_site_url=resolved_gsc,
+                    limit=5,
+                )
+            north_star_goal = await uow.goals.get_by_metric_keys(
+                ("ga4.active_users_28d", "ga4_active_users_28d")
+            )
+            cooldown_entries = await uow.agents.list_context_entries(
+                categories=["funnel_cooldown"], limit=25
+            )
+
+        manual_paused_funnels: set[str] = set()
+        for ce in cooldown_entries:
+            try:
+                cp = json.loads(ce.get("payload_json") or "{}")
+                if isinstance(cp, dict) and cp.get("funnel"):
+                    manual_paused_funnels.add(str(cp["funnel"]))
+            except ValueError:
+                pass
+
+        funnel_roi: dict[str, dict[str, Any]] = {}
+        cutoff_30d_naive = since_30d.replace(tzinfo=None)
+        for fn in _ALL_11_FUNNELS:
+            vtier = (
+                "high_velocity_direct"
+                if fn in _HIGH_VELOCITY_DIRECT_FUNNELS
+                else (
+                    "passive_directory"
+                    if fn in _PASSIVE_DIRECTORY_FUNNELS
+                    else "compounding_outreach"
+                )
+            )
+            funnel_roi[fn] = {
+                "attempts_30d": 0,
+                "wins_30d": 0,
+                "cost_usd": 0.0,
+                "win_rate": 0.0,
+                "cost_per_win": 0.0,
+                "velocity_tier": vtier,
+                "paused": fn in manual_paused_funnels,
+            }
+
+        for act in actions:
+            fn = str(act.get("funnel") or "")
+            if fn not in funnel_roi:
+                continue
+            created = act.get("created_at")
+            if isinstance(created, datetime) and created.replace(tzinfo=None) < cutoff_30d_naive:
+                continue
+            st = funnel_roi[fn]
+            if act.get("status") in {"submitted", "verified_live", "failed", "rejected"}:
+                st["attempts_30d"] += 1
+                st["cost_usd"] = round(float(st["cost_usd"]) + float(act.get("cost_usd") or 0.0), 4)
+            if act.get("funnel_check_status") == "verified_live" or act.get("status") == "verified_live":
+                st["wins_30d"] += 1
+
+        for _fn, st in funnel_roi.items():
+            att = int(st["attempts_30d"])
+            wins = int(st["wins_30d"])
+            st["win_rate"] = round(wins / att, 4) if att > 0 else 0.0
+            st["cost_per_win"] = round(float(st["cost_usd"]) / wins, 4) if wins > 0 else float(st["cost_usd"])
+            if att >= 10 and wins == 0:
+                st["paused"] = True
+
+        onpage_stats = cycle_scorecard.get("by_channel", {}).get("onpage_seo", {})
+        onpage_keep = int(onpage_stats.get("keep", 0))
+        onpage_rb = int(onpage_stats.get("rollback", 0))
+        onpage_eval = onpage_keep + onpage_rb
+        onpage_roi = {
+            "cycles_evaluated": onpage_eval,
+            "keep": onpage_keep,
+            "rollback": onpage_rb,
+            "pass_rate": round(onpage_keep / onpage_eval, 4) if onpage_eval > 0 else 1.0,
+        }
+        email_roi = {
+            "emails_sent_30d": int(outreach_30d.get("emails_sent", 0)),
+            "replies_30d": replies_30d,
+            "wins_30d": wins_30d,
+            "bounce_rate_30d": float(outreach_30d.get("bounce_rate", 0.0)),
+        }
+
+        today_local = now.date()
+        if self._container is not None and hasattr(self._container, "goals"):
+            today_local = self._container.goals._today_local(now)
+        pacing = compute_sprint_pacing(
+            north_star_goal,
+            current_mau=float(mau_info["mau_28d"]),
+            today_local=today_local,
+        )
+
+        best_direct_funnel = max(
+            _HIGH_VELOCITY_DIRECT_FUNNELS,
+            key=lambda fn: (
+                funnel_roi.get(fn, {}).get("wins_30d", 0),
+                -funnel_roi.get(fn, {}).get("attempts_30d", 0),
+            ),
+        )
+        if striking_pages:
+            top_sd = striking_pages[0].get("page_url")
+            priority_shift = f"Prioritize CTR/GEO lifts on {top_sd} + scale {best_direct_funnel}"
+        elif gaining_pages:
+            top_g = gaining_pages[0].get("page_url")
+            priority_shift = f"Boost momentum on {top_g} via link_target_boost & {best_direct_funnel}"
+        else:
+            priority_shift = f"Accelerate direct traffic via {best_direct_funnel} + striking-distance SEO"
 
         runnable_actions = sum(1 for a in actions if a.get("status") in {"discovered", "approved"})
         unverified_subs = sum(
@@ -86,10 +233,37 @@ class OrchestratorService:
             "open_bugs": open_bugs,
             "daily_tokens_used": usage_today["total_tokens"],
             "daily_cost_usd": usage_today["est_cost_usd"],
+            "growth_ceo_pace": {
+                **pacing,
+                "target_mau": int(pacing.get("target_mau") or NORTH_STAR_TARGET_MAU),
+                "mau_7d_ago": mau_info["mau_7d_ago"],
+                "mau_7d_delta_pct": mau_info["mau_7d_delta_pct"],
+                "mau_source": mau_info["source"],
+                "channel_split": mau_info["channel_split"],
+                "gsc_max_date": max_gsc.isoformat() if max_gsc else None,
+                "top_5_gaining_urls": gaining_pages,
+                "top_5_striking_distance_urls": [
+                    {
+                        "page_url": s.get("page_url"),
+                        "gsc_impressions": s.get("gsc_impressions"),
+                        "gsc_ctr": s.get("gsc_ctr"),
+                        "gsc_position": s.get("gsc_position"),
+                        "top_query": s.get("top_query"),
+                    }
+                    for s in striking_pages[:5]
+                ],
+                "channel_roi_30d": {
+                    "onpage_seo": onpage_roi,
+                    "offpage_funnels": funnel_roi,
+                    "email_outreach": email_roi,
+                },
+                "recommended_priority_shift": priority_shift,
+            },
         }
 
     @staticmethod
     def compute_state_hash(digest: dict[str, Any]) -> str:
+        ceo_pace = digest.get("growth_ceo_pace") or {}
         relevant = {
             "pending_prospects": digest.get("pending_prospects", 0),
             "pending_drafts_approval": digest.get("pending_drafts_approval", 0),
@@ -97,6 +271,8 @@ class OrchestratorService:
             "unverified_submissions": digest.get("unverified_submissions", 0),
             "unread_replies": digest.get("unread_replies", 0),
             "open_bugs": digest.get("open_bugs", 0),
+            "mau_28d": ceo_pace.get("current_mau", 0),
+            "gsc_max_date": ceo_pace.get("gsc_max_date"),
         }
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
@@ -148,12 +324,21 @@ class OrchestratorService:
             loop_eval_summary: dict[str, Any] | None = None
             if self._closed_loop is not None:
                 loop_eval_summary = await self._closed_loop.evaluate_due_cycles(now=now, limit=25)
+            if self._container is not None and hasattr(self._container, "goals"):
+                try:
+                    await self._container.goals.ensure_north_star_sprint_goal()
+                except Exception as exc:
+                    logger.debug("north_star_goal_seed_skipped", error=str(exc))
 
             async with self._uow_factory() as uow:
                 queued_tasks = await uow.agents.list_tasks(status="queued", limit=200)
                 running_tasks = await uow.agents.list_tasks(status="running", limit=100)
                 active_tasks = [*queued_tasks, *running_tasks]
                 actions, _ = await uow.backlinks.list_filtered(limit=300)
+                dir_submitted_24h = await uow.backlinks.count_submitted_since(
+                    since=now - timedelta(hours=24),
+                    funnels=tuple(_PASSIVE_DIRECTORY_FUNNELS),
+                )
                 blocked_domains_list, _ = await uow.target_domains.list_filtered(
                     auth_state=SiteAuthState.BLOCKED.value,
                     include_blocked=True,
@@ -163,6 +348,41 @@ class OrchestratorService:
                 atlas_prof = await uow.agents.get_profile("atlas")
                 recent_sage_tasks = await uow.agents.list_tasks(agent_slug="sage", limit=1)
                 recent_nova_tasks = await uow.agents.list_tasks(agent_slug="nova", limit=1)
+                ctx_cooldown_boost = await uow.agents.list_context_entries(
+                    categories=["funnel_cooldown", "link_target_boost"], limit=40
+                )
+
+            # Deduplicated link_target_boost publication for newly surging top-5 URLs
+            already_boosted_urls: set[str] = set()
+            explicit_paused_funnels: set[str] = set()
+            for ce in ctx_cooldown_boost:
+                cat = ce.get("category")
+                try:
+                    cp = json.loads(ce.get("payload_json") or "{}")
+                except ValueError:
+                    cp = {}
+                if cat == "funnel_cooldown" and isinstance(cp, dict) and cp.get("funnel"):
+                    explicit_paused_funnels.add(str(cp["funnel"]))
+                elif cat == "link_target_boost" and isinstance(cp, dict):
+                    for item in cp.get("pages", []) or []:
+                        if isinstance(item, dict) and item.get("page_url"):
+                            already_boosted_urls.add(str(item["page_url"]))
+
+            ceo_pace = digest.get("growth_ceo_pace") or {}
+            new_gainers = [
+                g
+                for g in (ceo_pace.get("top_5_gaining_urls") or [])
+                if g.get("page_url") and str(g["page_url"]) not in already_boosted_urls
+            ]
+            if new_gainers:
+                await self._shared_context.publish(
+                    author_agent_slug="atlas",
+                    category="link_target_boost",
+                    summary_text=f"Growth CEO boost: double down on {len(new_gainers)} top-gaining tool URL(s).",
+                    payload={"pages": new_gainers},
+                    importance=8,
+                    ttl_hours=168,
+                )
 
             # Compute funnel ROI & 7-day pause list for zero-win high-attempt funnels
             funnel_stats: dict[str, dict[str, Any]] = {}
@@ -179,7 +399,7 @@ class OrchestratorService:
                 if act.get("funnel_check_status") == "verified_live" or act.get("status") == "verified_live":
                     st["wins"] += 1
 
-            paused_funnels = {
+            paused_funnels = explicit_paused_funnels | {
                 fn
                 for fn, st in funnel_stats.items()
                 if st["attempts"] >= 10
@@ -187,15 +407,30 @@ class OrchestratorService:
                 and st["last_at"] is not None
                 and st["last_at"] >= paused_cutoff
             }
-            eligible_funnels = [f for f in _ALL_11_FUNNELS if f not in paused_funnels] or list(_ALL_11_FUNNELS)
-            # Prioritize winning funnels first while still rotating across all 11
-            eligible_funnels.sort(
-                key=lambda fn: (
-                    (funnel_stats.get(fn, {}).get("wins", 0) + 1)
-                    / (funnel_stats.get(fn, {}).get("attempts", 0) + 2)
-                ),
-                reverse=True,
-            )
+            dir_soft_exhausted = dir_submitted_24h >= _DIRECTORY_SOFT_DAILY_CAP
+
+            def _ceo_funnel_score(fn: str) -> float:
+                st = funnel_stats.get(fn, {})
+                att = int(st.get("attempts", 0))
+                wins = int(st.get("wins", 0))
+                cost_per_win = (float(st.get("cost_usd", 0.0)) / wins) if wins > 0 else 0.0
+                if fn in _HIGH_VELOCITY_DIRECT_FUNNELS:
+                    tier_w = 2.0
+                elif fn in _PASSIVE_DIRECTORY_FUNNELS:
+                    tier_w = 0.7
+                else:
+                    tier_w = 1.3
+                return (tier_w * ((wins + 1.0) / (att + 2.0))) / (1.0 + cost_per_win)
+
+            eligible_funnels = [
+                f
+                for f in _ALL_11_FUNNELS
+                if f not in paused_funnels
+                and not (dir_soft_exhausted and f in _PASSIVE_DIRECTORY_FUNNELS)
+            ]
+            if not eligible_funnels:
+                eligible_funnels = [f for f in _ALL_11_FUNNELS if f not in paused_funnels] or list(_ALL_11_FUNNELS)
+            eligible_funnels.sort(key=_ceo_funnel_score, reverse=True)
             chosen_funnel = eligible_funnels[self._funnel_cursor % len(eligible_funnels)]
             self._funnel_cursor += 1
 
@@ -248,16 +483,20 @@ class OrchestratorService:
                     active_tasks.append(t)
                     sentinel_count += 1
 
-            # 3) Navigator execution for approved browser actions (cap 3, exclude blocked/dead_404)
+            # 3) Navigator execution for approved browser actions (cap 3, respect 6/day soft directory cap)
             nav_count = 0
+            dir_dispatched = 0
             for act in actions:
                 if nav_count >= 3:
                     break
                 aid = int(act["id"])
                 dom = str(act.get("target_domain") or "").lower()
-                if dom in blocked_domains:
+                fn = str(act.get("funnel") or "")
+                if dom in blocked_domains or fn in paused_funnels:
                     continue
-                if act.get("funnel") not in _BROWSER_FUNNELS:
+                if fn not in _BROWSER_FUNNELS:
+                    continue
+                if fn in _PASSIVE_DIRECTORY_FUNNELS and (dir_submitted_24h + dir_dispatched) >= _DIRECTORY_SOFT_DAILY_CAP:
                     continue
                 if act.get("status") == "approved" and act.get("funnel_check_status") not in {"dead_404", "blocked"}:
                     if not self._has_active_task(active_tasks, "navigator", entity_key="action_id", entity_val=aid):
@@ -266,13 +505,15 @@ class OrchestratorService:
                             title=f"Execute approved funnel #{aid} ({dom})",
                             objective=f"Execute submission on {act.get('target_url')}",
                             input_data={"action_id": aid},
-                            priority=75,
+                            priority=80 if fn in _HIGH_VELOCITY_DIRECT_FUNNELS else 70,
                         )
                         delegated.append(t)
                         active_tasks.append(t)
                         nav_count += 1
+                        if fn in _PASSIVE_DIRECTORY_FUNNELS:
+                            dir_dispatched += 1
 
-            # 3b) Forge execution for approved API/code/dataset/widget actions & open bugs
+            # 3b) Forge execution prioritized for high-velocity direct funnels + open bugs
             forge_count = 0
             for act in actions:
                 if forge_count >= 2:
@@ -290,7 +531,7 @@ class OrchestratorService:
                         title=f"Forge {fn} #{aid} ({dom})",
                         objective=f"Execute {fn} on {act.get('target_url')}",
                         input_data={"action_id": aid, "funnel": fn},
-                        priority=74,
+                        priority=82 if fn in _HIGH_VELOCITY_DIRECT_FUNNELS else 74,
                     )
                     delegated.append(t)
                     active_tasks.append(t)
@@ -344,19 +585,29 @@ class OrchestratorService:
                 delegated.append(t)
                 active_tasks.append(t)
 
-            # 6b) Sage live SEO audit + keyword research + indexing + DB CTR fixes when stale (>12h) or open bugs exist
+            # 6b) Sage live SEO audit + keyword research + indexing + DB CTR fixes on striking-distance URLs
             sage_stale = True
             if recent_sage_tasks:
                 last_sage_at = recent_sage_tasks[0].get("created_at")
                 if last_sage_at is not None and last_sage_at >= (now - timedelta(hours=12)):
                     sage_stale = False
+            striking_urls = [
+                str(s["page_url"])
+                for s in (ceo_pace.get("top_5_striking_distance_urls") or [])
+                if s.get("page_url")
+            ][:5]
             if (sage_stale or digest["open_bugs"] > 0) and not self._has_active_task(active_tasks, "sage"):
                 t = await self.delegate_task(
                     agent_slug="sage",
                     title="Run live SEO audit, keyword & indexing cycle",
-                    objective="Audit priority pages, research keywords, apply safe DB SEO/indexability fixes, and submit unindexed URLs.",
-                    input_data={"limit": 5, "check_internal_links": True, "fetch_cwv": None},
-                    priority=65,
+                    objective="Audit striking-distance pages, research keywords, apply safe DB CTR/indexability fixes, and submit unindexed URLs.",
+                    input_data={
+                        "limit": 5,
+                        "check_internal_links": True,
+                        "fetch_cwv": None,
+                        "priority_urls": striking_urls,
+                    },
+                    priority=72 if striking_urls else 65,
                 )
                 delegated.append(t)
                 active_tasks.append(t)
@@ -651,7 +902,7 @@ class OrchestratorService:
                             )
                 else:
                     async with self._uow_factory() as uow:
-                        audits, _ = await uow.seo_audits.list_filtered(has_critical=True, limit=3)
+                        audits = await uow.seo_audits.list_filtered(has_critical=True, limit=3)
                     proposals: list[dict[str, Any]] = []
                     for au in audits:
                         try:
@@ -903,7 +1154,19 @@ class OrchestratorService:
                     and self._container.toolbox24_db.is_configured
                     and opps
                 ):
-                    lead_opp = next((o for o in opps if o.get("is_low_ctr") or o.get("is_striking_distance")), None)
+                    priority_urls = {str(u) for u in (input_data.get("priority_urls") or []) if u}
+                    lead_opp = next(
+                        (
+                            o
+                            for o in opps
+                            if o.get("page_url") in priority_urls
+                            and (o.get("is_low_ctr") or o.get("is_striking_distance"))
+                        ),
+                        None,
+                    ) or next(
+                        (o for o in opps if o.get("is_low_ctr") or o.get("is_striking_distance")),
+                        None,
+                    )
                     if lead_opp and lead_opp.get("page_url"):
                         lead_url = str(lead_opp["page_url"])
                         lead_slug = urlparse(lead_url).path.strip("/") or "home"
@@ -982,7 +1245,7 @@ class OrchestratorService:
             elif slug == "nova" and self._container is not None:
                 executor = AgentToolExecutor(self._container)
                 async with self._uow_factory() as uow:
-                    low_geo_audits, _ = await uow.seo_audits.list_filtered(max_overall=79, limit=int(input_data.get("limit") or 3))
+                    low_geo_audits = await uow.seo_audits.list_filtered(max_overall=79, limit=int(input_data.get("limit") or 3))
                 fixed_pages: list[dict[str, Any]] = []
                 cfg_runtime = await self._container.config.get_runtime_config()
                 for au in low_geo_audits:

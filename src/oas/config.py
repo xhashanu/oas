@@ -213,6 +213,7 @@ class Settings(BaseSettings):
     funnel_auto_approve_safe_directories: bool = False
     funnel_auto_run_logged_in_only: bool = True
     funnel_allow_public_no_login_auto: bool = True
+    backlink_daily_directory_cap: int = Field(default=8, ge=1, le=50)
     brand_kit_seed_path: Path = Path("./data/brand_kit.json")
     brand_kit_assets_dir: Path = Path("./data/brand_kit/assets")
     backlink_screenshots_dir: Path = Path("./data/screenshots/backlink_actions")

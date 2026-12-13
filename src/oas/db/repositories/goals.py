@@ -90,6 +90,22 @@ class GoalRepository(BaseRepository):
         stmt = select(GrowthGoal.id).where(*filters).limit(1)
         return (await self.session.execute(stmt)).first() is not None
 
+    async def get_by_metric_keys(self, metric_keys: tuple[str, ...]) -> dict[str, Any] | None:
+        """Return most recent GrowthGoal matching any given metric_key regardless of status."""
+        if not metric_keys:
+            return None
+        stmt = (
+            select(GrowthGoal)
+            .where(GrowthGoal.metric_key.in_(metric_keys))
+            .order_by(GrowthGoal.id.desc())
+            .limit(1)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return self._model_to_dict(row) if row is not None else None
+
+    async def exists_by_metric_key(self, metric_keys: tuple[str, ...]) -> bool:
+        return (await self.get_by_metric_keys(metric_keys)) is not None
+
     async def update_fields(self, goal_id: int, **values: Any) -> dict[str, Any] | None:
         values["updated_at"] = utcnow()
         stmt = (

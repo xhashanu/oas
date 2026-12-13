@@ -1941,6 +1941,13 @@ class BacklinkFunnelService:
         async with self._uow_factory() as uow:
             suppressed = await uow.suppression.find_matching_values(domain)
             browser_used = await uow.config.get_counter(f"browser_use_quota:{day_pt}")
+            dir_used_today = await uow.backlinks.count_submitted_since(
+                since=utcnow() - timedelta(hours=24),
+                funnels=(
+                    BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+                    BacklinkFunnel.BRAND_PROFILE.value,
+                ),
+            )
             td = await uow.target_domains.get_by_domain(domain)
             sess = await uow.backlink_sessions.get_latest_for_domain(domain)
 
@@ -1974,6 +1981,20 @@ class BacklinkFunnelService:
                 domain_auto_run_supported = False
 
         embed_html = str(payload.get("embed_html") or "")
+        pitch_parts = [
+            str(payload.get(k) or "")
+            for k in (
+                "title",
+                "headline",
+                "subject",
+                "pitch",
+                "description",
+                "body_markdown",
+                "body_html",
+                "body_text",
+            )
+        ]
+        pitch_text = "\n".join(part for part in pitch_parts if part.strip())
         return PolicyContext(
             actor_id=actor_id,
             actor_scopes=actor_scopes,
@@ -1991,6 +2012,8 @@ class BacklinkFunnelService:
             backlink_gsc_indexed_days=payload.get("gsc_indexed_days"),
             backlink_is_draft_pr=bool(payload.get("draft", True)),
             backlink_browser_used_today=browser_used,
+            backlink_directory_used_today=dir_used_today,
+            backlink_pitch_text=pitch_text,
             domain_auth_state=domain_auth_state,
             domain_auto_run_supported=domain_auto_run_supported,
             has_active_browser_session=has_active_session,

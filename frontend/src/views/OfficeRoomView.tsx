@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Brain, Play, RefreshCw, RotateCcw, Trash2, Users } from "lucide-react";
+import { Bot, Brain, Play, RefreshCw, RotateCcw, Send, Trash2, TrendingUp, Users } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -79,6 +79,7 @@ export function OfficeRoomView({
   const [selectedCycle, setSelectedCycle] = useState<AgentTaskCycleItem | null>(null);
   const [evaluatingLoops, setEvaluatingLoops] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<number | null>(null);
+  const [sendingBrief, setSendingBrief] = useState(false);
 
   const [meetingTopic, setMeetingTopic] = useState("");
   const [activeMeeting, setActiveMeeting] = useState<AgentMeetingDetail | null>(null);
@@ -210,9 +211,31 @@ export function OfficeRoomView({
     }
   }
 
+  async function handleSendCeoBrief() {
+    setSendingBrief(true);
+    try {
+      const res = await api.triggerDailyCeoBrief(true);
+      onNotify(
+        res.telegram_sent
+          ? "Sent Daily Growth CEO Brief to Telegram"
+          : "Generated Growth CEO Brief (Telegram disabled in env)"
+      );
+      await loadOffice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to generate CEO brief", "error");
+    } finally {
+      setSendingBrief(false);
+    }
+  }
+
   if (loading && !state) {
     return <LoadingState text="Loading OAS Office Room..." />;
   }
+
+  const ceoPace = state?.ceo_pace ?? null;
+  const mauTarget = Math.max(1, ceoPace?.target_mau ?? 100000);
+  const mauCurrent = ceoPace?.current_mau ?? 0;
+  const mauPct = Math.min(100, Math.round((mauCurrent / mauTarget) * 100));
 
   const usageGlobal = state?.usage.global;
   const budgetTokens = state?.usage.daily_token_budget ?? 500000;
@@ -262,6 +285,61 @@ export function OfficeRoomView({
         content={
           <LayoutContent padding={0}>
             <VStack gap={5}>
+              {ceoPace && (
+                <Card>
+                  <VStack gap={3}>
+                    <HStack justify="between" align="center" width="100%" wrap="wrap" gap={2}>
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <Icon icon={TrendingUp} size="sm" />
+                        <Heading level={4}>
+                          Growth CEO Sprint — 100k MAU ({ceoPace.week_phase.replaceAll("_", " ")})
+                        </Heading>
+                        <Badge
+                          label={`${mauCurrent.toLocaleString()} / ${mauTarget.toLocaleString()} MAU (${mauPct}%)`}
+                          variant={mauPct >= 80 ? "success" : "info"}
+                        />
+                        {ceoPace.mau_7d_delta_pct !== null && (
+                          <Badge
+                            label={`7d Delta: ${ceoPace.mau_7d_delta_pct >= 0 ? "+" : ""}${ceoPace.mau_7d_delta_pct}%`}
+                            variant={ceoPace.mau_7d_delta_pct >= 0 ? "success" : "warning"}
+                          />
+                        )}
+                      </HStack>
+                      <HStack gap={2} align="center">
+                        <Badge
+                          label={
+                            ceoPace.sprint_expired
+                              ? "Sprint window ended"
+                              : `${ceoPace.days_remaining}d left · Need +${ceoPace.daily_pace_gap_to_100k.toLocaleString()}/day`
+                          }
+                          variant={ceoPace.sprint_expired ? "warning" : "neutral"}
+                        />
+                        <Button
+                          label={sendingBrief ? "Sending..." : "Send CEO Brief"}
+                          icon={<Icon icon={Send} size="xsm" />}
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={sendingBrief}
+                          onClick={() => void handleSendCeoBrief()}
+                        />
+                      </HStack>
+                    </HStack>
+                    <ProgressBar
+                      label={`GA4 28d Active Users (${ceoPace.mau_source}): ${mauCurrent.toLocaleString()} / ${mauTarget.toLocaleString()}`}
+                      value={mauPct}
+                    />
+                    <HStack justify="between" width="100%" wrap="wrap" gap={2}>
+                      <Text size="sm" color="secondary">
+                        Priority #1: {ceoPace.recommended_priority_shift}
+                      </Text>
+                      <Text size="sm" color="secondary">
+                        Top Gainers: {ceoPace.top_5_gaining_urls.length} · Striking Distance: {ceoPace.top_5_striking_distance_urls.length}
+                      </Text>
+                    </HStack>
+                  </VStack>
+                </Card>
+              )}
+
               <Card>
                 <VStack gap={2}>
                   <HStack justify="between" width="100%">

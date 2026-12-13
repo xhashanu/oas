@@ -29,11 +29,11 @@ DEFAULT_NATIVE_SPECS: tuple[ScheduledJobSpec, ...] = (
     ),
     ScheduledJobSpec(
         name="agent_orchestrator_tick",
-        cron="*/15 * * * *",
+        cron="0 */2 * * *",
         job_type="agent_orchestrator_tick",
-        slot_granularity="minute",
+        slot_granularity="hour",
         priority=75,
-        payload={"trigger": "scheduled_15m"},
+        payload={"trigger": "scheduled_2h"},
     ),
     ScheduledJobSpec(
         name="agent_weekly_strategy_meeting",
@@ -42,10 +42,18 @@ DEFAULT_NATIVE_SPECS: tuple[ScheduledJobSpec, ...] = (
         slot_granularity="week",
         priority=65,
         payload={
-            "topic": "Weekly Authority & Web Presence Review",
-            "participant_slugs": ["atlas", "scout", "sage", "sentinel"],
+            "topic": "Weekly Growth CEO Sprint Review — 100k MAU Pace & Channel ROI",
+            "participant_slugs": ["atlas", "sage", "forge", "scout"],
             "called_by": "atlas",
         },
+    ),
+    ScheduledJobSpec(
+        name="daily_ceo_brief",
+        cron="30 3 * * *",
+        job_type="daily_ceo_brief",
+        slot_granularity="day",
+        priority=72,
+        payload={"send_telegram": True},
     ),
     ScheduledJobSpec(
         name="funnel_check_sweep",

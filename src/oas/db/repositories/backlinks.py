@@ -321,6 +321,21 @@ class BacklinkActionRepository(BaseRepository):
         )
         return int(getattr(res, "rowcount", 0) or 0) > 0
 
+    async def count_submitted_since(
+        self,
+        *,
+        since: datetime,
+        funnels: tuple[str, ...] | None = None,
+    ) -> int:
+        filters: list[Any] = [
+            BacklinkAction.submitted_at.is_not(None),
+            BacklinkAction.submitted_at >= since,
+        ]
+        if funnels:
+            filters.append(BacklinkAction.funnel.in_(funnels))
+        stmt = select(func.count(BacklinkAction.id)).where(*filters)
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
     @staticmethod
     def _model_to_dict(model: BacklinkAction) -> dict[str, Any]:
         data = {col.name: getattr(model, col.name) for col in BacklinkAction.__table__.columns}

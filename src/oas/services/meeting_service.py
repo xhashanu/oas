@@ -182,6 +182,66 @@ class MeetingService:
                     importance=9,
                 )
 
+            # Autonomous CEO Sprint Review deterministic enforcement:
+            # pause 0-win high-attempt funnels for 7d and promote top-5 gaining URLs
+            ceo_pace = (authority_digest or {}).get("growth_ceo_pace") or {}
+            if isinstance(ceo_pace, dict) and ceo_pace:
+                async with self._uow_factory() as uow:
+                    active_ctx = await uow.agents.list_context_entries(
+                        categories=["funnel_cooldown", "link_target_boost"], limit=40
+                    )
+                existing_cooldowns: set[str] = set()
+                existing_boosts: set[str] = set()
+                for ce in active_ctx:
+                    try:
+                        cp = json.loads(ce.get("payload_json") or "{}")
+                    except ValueError:
+                        cp = {}
+                    if not isinstance(cp, dict):
+                        continue
+                    if ce.get("category") == "funnel_cooldown" and cp.get("funnel"):
+                        existing_cooldowns.add(str(cp["funnel"]))
+                    elif ce.get("category") == "link_target_boost":
+                        for item in cp.get("pages", []) or []:
+                            if isinstance(item, dict) and item.get("page_url"):
+                                existing_boosts.add(str(item["page_url"]))
+
+                offpage_roi = (ceo_pace.get("channel_roi_30d") or {}).get("offpage_funnels") or {}
+                for fn, stats in offpage_roi.items():
+                    if not isinstance(stats, dict):
+                        continue
+                    if (
+                        int(stats.get("attempts_30d") or 0) >= 10
+                        and int(stats.get("wins_30d") or 0) == 0
+                        and fn not in existing_cooldowns
+                    ):
+                        await self._shared_context.publish(
+                            author_agent_slug="atlas",
+                            category="funnel_cooldown",
+                            entity_type="meeting",
+                            entity_id=meeting_id,
+                            summary_text=f"CEO Sprint Review paused zero-ROI funnel '{fn}' for 7d.",
+                            payload={"funnel": fn, "attempts_30d": stats.get("attempts_30d"), "wins_30d": 0},
+                            importance=8,
+                            ttl_hours=168,
+                        )
+                new_gainers = [
+                    g
+                    for g in (ceo_pace.get("top_5_gaining_urls") or [])
+                    if isinstance(g, dict) and g.get("page_url") and str(g["page_url"]) not in existing_boosts
+                ]
+                if new_gainers:
+                    await self._shared_context.publish(
+                        author_agent_slug="atlas",
+                        category="link_target_boost",
+                        entity_type="meeting",
+                        entity_id=meeting_id,
+                        summary_text=f"CEO Sprint Review promoted {len(new_gainers)} top-gaining URL(s) for backlinks.",
+                        payload={"pages": new_gainers},
+                        importance=8,
+                        ttl_hours=168,
+                    )
+
             await self._shared_context.broadcast_office_event(
                 "meeting_ended",
                 {"meeting_id": meeting_id, "tasks_created": len(created_tasks)},

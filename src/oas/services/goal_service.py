@@ -34,6 +34,8 @@ AUTOMATED_METRIC_KEYS = frozenset(
         "gsc.indexed_pages",
         "ga4.sessions_daily",
         "ga4.engaged_sessions_7d",
+        "ga4.active_users_28d",
+        "ga4_active_users_28d",
         "outreach.sent_24h",
         "outreach.replies_7d",
         "outreach.wins_30d",
@@ -41,6 +43,65 @@ AUTOMATED_METRIC_KEYS = frozenset(
         "engineering.prs_merged_7d",
     }
 )
+
+_MAU_METRIC_KEYS: tuple[str, ...] = ("ga4.active_users_28d", "ga4_active_users_28d")
+NORTH_STAR_TARGET_MAU = 100_000.0
+NORTH_STAR_SPRINT_DAYS = 60
+
+
+def compute_sprint_pacing(
+    goal: dict[str, Any] | None,
+    *,
+    current_mau: float,
+    today_local: date,
+) -> dict[str, Any]:
+    """Compute safe, zero-division-proof 60-day sprint pacing metrics toward 100k MAU."""
+    target_val = float(goal.get("target_value") or NORTH_STAR_TARGET_MAU) if goal else NORTH_STAR_TARGET_MAU
+    p_start = goal.get("period_start") if goal else None
+    p_end = goal.get("period_end") if goal else None
+    if isinstance(p_start, str):
+        p_start = date.fromisoformat(p_start)
+    if isinstance(p_end, str):
+        p_end = date.fromisoformat(p_end)
+
+    if not isinstance(p_start, date) or not isinstance(p_end, date):
+        p_start = today_local
+        p_end = today_local + timedelta(days=NORTH_STAR_SPRINT_DAYS)
+
+    total_days = max(1, (p_end - p_start).days)
+    raw_elapsed = (today_local - p_start).days
+    elapsed_days = max(0, min(total_days, raw_elapsed))
+    raw_remaining = (p_end - today_local).days
+    sprint_expired = raw_remaining <= 0
+    days_remaining = max(1, raw_remaining) if not sprint_expired else 0
+
+    remaining_users = max(0.0, target_val - max(0.0, float(current_mau)))
+    daily_pace_gap = (
+        0.0
+        if remaining_users <= 0.0
+        else round(remaining_users / float(max(1, days_remaining)), 1)
+    )
+
+    if elapsed_days < 7:
+        week_phase = "week_1_hygiene_and_ctr"
+    elif elapsed_days < 21:
+        week_phase = "week_2_3_geo_and_drops"
+    else:
+        week_phase = "week_4_8_scale_winners"
+
+    return {
+        "north_star_goal_id": int(goal["id"]) if goal and goal.get("id") is not None else None,
+        "north_star_status": str(goal.get("status") or "active") if goal else "unseeded",
+        "target_mau": int(target_val),
+        "current_mau": int(max(0.0, float(current_mau))),
+        "period_start": p_start.isoformat(),
+        "period_end": p_end.isoformat(),
+        "elapsed_days": elapsed_days,
+        "days_remaining": days_remaining,
+        "sprint_expired": sprint_expired,
+        "daily_pace_gap_to_100k": daily_pace_gap,
+        "week_phase": week_phase,
+    }
 
 
 def compute_period_bounds(
@@ -170,6 +231,9 @@ class GoalService:
                     anchor_date=anchor, property_key=ga4_prop
                 )
             )
+        if metric_key in _MAU_METRIC_KEYS:
+            mau_info = await uow.analytics.get_rolling_28d_mau(ga4_property_id=ga4_prop)
+            return float(mau_info["mau_28d"])
 
         if metric_key == "outreach.sent_24h":
             return float(await uow.outreach.count_sent_since(since=now_utc - timedelta(hours=24)))
@@ -541,3 +605,45 @@ class GoalService:
             "rolled_over": rolled_over,
             "pr_lift": pr_lift_eval,
         }
+
+    async def ensure_north_star_sprint_goal(self) -> dict[str, Any]:
+        """
+        Idempotently seed the 60-day 100,000 MAU milestone goal if no
+        ga4.active_users_28d / ga4_active_users_28d goal exists in any status.
+        """
+        today_local = self._today_local()
+        async with self._uow_factory() as uow:
+            existing = await uow.goals.get_by_metric_keys(_MAU_METRIC_KEYS)
+            if existing is not None:
+                return existing
+
+            curr_mau = await self._resolve_metric_value(
+                uow, metric_key="ga4.active_users_28d", period_end=today_local
+            )
+            created = await uow.goals.create(
+                GrowthGoal(
+                    title="60-Day North-Star Sprint: 100,000 MAU",
+                    description=(
+                        "Grow deduplicated GA4 28-day active users (ga4.active_users_28d) "
+                        "to 100,000 inside 60 days via high-velocity direct distribution + SEO/GEO."
+                    ),
+                    cadence=GoalCadence.MILESTONE.value,
+                    goal_type=GoalType.AUTOMATED_METRIC.value,
+                    metric_key="ga4.active_users_28d",
+                    target_value=NORTH_STAR_TARGET_MAU,
+                    current_value=curr_mau,
+                    unit="users",
+                    status=(
+                        GoalStatus.ACHIEVED.value
+                        if curr_mau >= NORTH_STAR_TARGET_MAU
+                        else GoalStatus.ACTIVE.value
+                    ),
+                    is_recurring=False,
+                    period_start=today_local,
+                    period_end=today_local + timedelta(days=NORTH_STAR_SPRINT_DAYS),
+                    auto_evaluated_at=utcnow(),
+                    created_by="atlas:growth_ceo",
+                )
+            )
+            await uow.commit()
+            return created

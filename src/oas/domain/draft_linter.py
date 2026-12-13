@@ -22,6 +22,24 @@ _SHORTENER_RE = re.compile(
 )
 _ALL_CAPS_WORD_RE = re.compile(r"\b[A-Z]{4,}\b")
 _ALLOWED_CAPS = frozenset({"HTTP", "HTTPS", "HTML", "JSON", "URL", "SEO", "GEO", "CTA", "ASAP", "RE", "USA", "UK", "ISO", "SI"})
+# Matches explicit self-ranking superlatives (#1 Toolbox24, ranked #1, self-published Top 10 (#1 Toolbox24)),
+# while allowing neutral outreach referencing an editor's external "Top 10" or "Best free" listicle.
+_SELF_RANKING_LISTICLE_RE = re.compile(
+    r"(?:"
+    r"#\s*1\s+(?:best\s+|free\s+)?toolbox24\b"
+    r"|toolbox24(?:\.org)?\s+(?:is\s+|was\s+|got\s+)?(?:rated|ranked|voted|picked)\s+(?:#\s*1|number\s+1|top\s+1)\b"
+    r"|\bbest\s+#\s*1\b"
+    r"|(?:^|\n)\s*(?:#+\s*)?(?:top|best)\s+\d{1,2}\s+[^\n]{0,80}(?:\(\s*#\s*1\s*toolbox24|#\s*1\s*:\s*toolbox24)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def has_self_ranking_listicle_spam(text: str) -> bool:
+    """Return True if text asserts self-ranking '#1' / fake Top-10 listicle claims."""
+    if not text:
+        return False
+    return bool(_SELF_RANKING_LISTICLE_RE.search(text))
 
 
 def lint_draft_content(
@@ -158,6 +176,14 @@ def lint_draft_content(
                 "code": "ALL_CAPS_SUBJECT",
                 "severity": "warning",
                 "message": f"ALL-CAPS words in subject ({', '.join(caps_words[:3])}) increase spam score.",
+            }
+        )
+    if has_self_ranking_listicle_spam(combined):
+        warnings.append(
+            {
+                "code": "SELF_RANKING_LISTICLE_SPAM",
+                "severity": "error",
+                "message": "Self-ranking '#1' / fake Top-10 listicle claims violate September 2026 Spam Policy.",
             }
         )
 

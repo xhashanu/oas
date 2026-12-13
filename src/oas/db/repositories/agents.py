@@ -149,32 +149,6 @@ def _memory_dict(row: AgentMemoryChunk) -> dict[str, Any]:
     }
 
 
-def _cycle_dict(row: AgentTaskCycle) -> dict[str, Any]:
-    return {
-        "id": row.id,
-        "task_id": row.task_id,
-        "parent_cycle_id": row.parent_cycle_id,
-        "agent_slug": row.agent_slug,
-        "channel": row.channel,
-        "entity_type": row.entity_type,
-        "entity_id": row.entity_id,
-        "iteration": int(row.iteration),
-        "max_iterations": int(row.max_iterations),
-        "assigned_task_json": row.assigned_task_json,
-        "aimed_result_json": row.aimed_result_json,
-        "baseline_snapshot_json": row.baseline_snapshot_json,
-        "gained_result_json": row.gained_result_json,
-        "drawback_json": row.drawback_json,
-        "reevaluation_verdict": row.reevaluation_verdict,
-        "reevaluation_phase": row.reevaluation_phase,
-        "reevaluation_due_at": row.reevaluation_due_at,
-        "evaluated_at": row.evaluated_at,
-        "cooldown_until": row.cooldown_until,
-        "created_at": row.created_at,
-        "updated_at": row.updated_at,
-    }
-
-
 class AgentRepository:
     """CRUD & query helpers for autonomous agents, shared context, meetings, usage, and RAG."""
 

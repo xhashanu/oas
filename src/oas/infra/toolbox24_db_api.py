@@ -12,13 +12,38 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 
-from oas.domain.errors import ConflictError, NotFoundError, OASError, PolicyDeniedError, ValidationError
+from oas.domain.errors import (
+    ConflictError,
+    NotFoundError,
+    OASError,
+    PolicyDeniedError,
+    ValidationError,
+)
 from oas.observability import get_logger
 
 logger = get_logger(__name__)
 
 _XSS_RE = re.compile(r"<\s*(?:script|iframe|object|embed|svg\s+on)|javascript\s*:|\bon[a-z]+\s*=", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(r"\{\{[^}]+\}\}|\[INSERT[^\]]*\]", re.IGNORECASE)
+_STRUCTURAL_BLOCK_RE = re.compile(
+    r"(?:<\s*(?:li|code|pre|table|h2|h3|dl)\b|```|\b(?:formula|example|step\s+1|si\s+unit)\b|\s=\s)",
+    re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
+
+
+def _strip_html_tags(text: str) -> str:
+    return re.sub(r"<[^>]+>", " ", text or "")
+
+
+def _token_jaccard(a: str, b: str) -> float:
+    ta = set(_WORD_TOKEN_RE.findall(_strip_html_tags(a).lower()))
+    tb = set(_WORD_TOKEN_RE.findall(_strip_html_tags(b).lower()))
+    if not ta and not tb:
+        return 1.0
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
 
 
 def build_canonical_hmac_payload(
@@ -93,19 +118,59 @@ class Toolbox24DbApiClient:
             )
         self._edits_today_utc[day_key] = used + 1
 
-    def _validate_seo_payload_local(self, payload: dict[str, Any]) -> None:
-        for field in ("meta_title", "title", "h1_title", "h1", "meta_description", "content_top", "content_bottom", "content_html"):
+    def _validate_seo_payload_local(
+        self, payload: dict[str, Any], *, baseline_text: str | None = None
+    ) -> None:
+        for field in (
+            "meta_title",
+            "title",
+            "h1_title",
+            "h1",
+            "meta_description",
+            "content_top",
+            "content_bottom",
+            "content_html",
+        ):
             val = payload.get(field)
             if isinstance(val, str):
                 if _XSS_RE.search(val):
                     raise ValidationError(f"Disallowed script/XSS pattern in '{field}'")
                 if _PLACEHOLDER_RE.search(val):
                     raise ValidationError(f"Unresolved template placeholder in '{field}'")
+
+        for meta_field in ("meta_title", "title", "meta_description"):
+            mval = payload.get(meta_field)
+            if isinstance(mval, str) and mval.strip():
+                counts: dict[str, int] = {}
+                for tok in re.findall(r"[a-z0-9]{4,}", mval.lower()):
+                    counts[tok] = counts.get(tok, 0) + 1
+                    if counts[tok] > 3:
+                        raise ValidationError(
+                            f"Keyword stuffing detected in '{meta_field}' ('{tok}' repeated >3 times)"
+                        )
+
+        raw_faqs = payload.get("faqs") if "faqs" in payload else payload.get("faq_json")
+        has_valid_faqs = False
+        if raw_faqs is not None:
+            parsed_faqs = json.loads(raw_faqs) if isinstance(raw_faqs, str) else raw_faqs
+            if not isinstance(parsed_faqs, list):
+                raise ValidationError("faqs/faq_json must be a list of Q&A objects")
+            for fq in parsed_faqs:
+                if not isinstance(fq, dict) or not (
+                    (fq.get("question") and fq.get("answer")) or (fq.get("q") and fq.get("a"))
+                ):
+                    raise ValidationError("Each FAQ entry must provide question and answer")
+            has_valid_faqs = len(parsed_faqs) >= 1
+
+        has_valid_schema = False
         if "schema_json" in payload and payload["schema_json"] is not None:
             raw = payload["schema_json"]
             parsed = json.loads(raw) if isinstance(raw, str) else raw
             if not isinstance(parsed, dict) or not parsed.get("@context") or not parsed.get("@type"):
                 raise ValidationError("schema_json must be a JSON-LD object with @context and @type")
+            has_valid_schema = True
+
+        has_valid_links = False
         if "internal_links_json" in payload and payload["internal_links_json"] is not None:
             links = payload["internal_links_json"]
             if isinstance(links, str):
@@ -121,6 +186,42 @@ class Toolbox24DbApiClient:
                     or href.startswith("https://www.toolbox24.org/")
                 ):
                     raise ValidationError(f"Invalid internal link href '{href}'")
+            has_valid_links = len(links) >= 1
+
+        body_parts = [
+            str(payload[k]).strip()
+            for k in ("content_top", "content_bottom", "content_html")
+            if isinstance(payload.get(k), str) and str(payload[k]).strip()
+        ]
+        if body_parts:
+            new_body = "\n".join(body_parts)
+            new_struct_count = len(_STRUCTURAL_BLOCK_RE.findall(new_body))
+            has_structural_value = (
+                new_struct_count > 0 or has_valid_faqs or has_valid_schema or has_valid_links
+            )
+            if not has_structural_value and len(_strip_html_tags(new_body).strip()) < 120:
+                raise ValidationError(
+                    "Body SEO/GEO edit lacks concrete structural value-add (FAQ, schema, internal links, example, code, table, or list)."
+                )
+            if baseline_text and baseline_text.strip():
+                base_plain = _strip_html_tags(baseline_text).strip()
+                new_plain = _strip_html_tags(new_body).strip()
+                len_change_ratio = abs(len(new_plain) - len(base_plain)) / max(1, len(base_plain))
+                base_struct_count = len(_STRUCTURAL_BLOCK_RE.findall(baseline_text))
+                added_structural_block = (
+                    new_struct_count > base_struct_count
+                    or has_valid_faqs
+                    or has_valid_schema
+                    or has_valid_links
+                )
+                if (
+                    len_change_ratio < 0.15
+                    and not added_structural_block
+                    and _token_jaccard(new_plain, base_plain) >= 0.85
+                ):
+                    raise ValidationError(
+                        "Rejected boilerplate/synonym-swap rewrite lacking new structural value."
+                    )
 
     async def _request(
         self,
@@ -211,9 +312,10 @@ class Toolbox24DbApiClient:
         changed_by: str = "oas:sage",
         cycle_id: int | None = None,
         expected_revision_id: int | None = None,
+        baseline_text: str | None = None,
     ) -> dict[str, Any]:
         clean = slug.strip().lstrip("/")
-        self._validate_seo_payload_local(payload)
+        self._validate_seo_payload_local(payload, baseline_text=baseline_text)
         self._check_and_bump_local_edit_cap()
         body = {
             **payload,

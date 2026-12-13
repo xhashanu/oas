@@ -71,6 +71,7 @@ async def get_office_room_state(
         usage_by_agent = await uow.agents.get_daily_usage_by_agent()
         cycles = await uow.agents.list_cycles(limit=40)
         cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
+    digest = await c.orchestrator.get_authority_digest()
     return {
         "agents": profiles,
         "tasks": tasks,
@@ -78,6 +79,7 @@ async def get_office_room_state(
         "shared_context": context_entries,
         "cycles": cycles,
         "cycle_scorecard": cycle_scorecard,
+        "ceo_pace": digest.get("growth_ceo_pace"),
         "usage": {
             "global": usage_global,
             "by_agent": usage_by_agent,
@@ -86,6 +88,26 @@ async def get_office_room_state(
             "llm_configured": c.llm_gateway.configured,
         },
     }
+
+
+@router.get("/digest")
+async def get_growth_ceo_digest(
+    request: Request,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    c = get_container(request)
+    return await c.orchestrator.get_authority_digest()
+
+
+@router.post("/ceo-brief")
+async def trigger_daily_ceo_brief(
+    request: Request,
+    send_telegram: bool = True,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+) -> dict[str, Any]:
+    _ensure_not_mcp_agent(principal)
+    c = get_container(request)
+    return await c.reporting.generate_and_send_daily_ceo_brief(send_telegram=send_telegram)
 
 
 @router.get("/cycles")
