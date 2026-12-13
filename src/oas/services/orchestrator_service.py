@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -18,7 +18,7 @@ from oas.infra.llm_gateway import LlmGateway
 from oas.observability import get_logger
 from oas.services.closed_loop_service import ClosedLoopService
 from oas.services.funnel_checker_service import FunnelCheckerService
-from oas.services.goal_service import NORTH_STAR_TARGET_MAU, compute_sprint_pacing
+from oas.services.goal_service import NORTH_STAR_TARGET_MAU, GoalService, compute_sprint_pacing
 from oas.services.meeting_service import MeetingService
 from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_context_service import SharedContextService
@@ -76,8 +76,9 @@ class OrchestratorService:
         if self._container is not None and hasattr(self._container, "analytics"):
             try:
                 res_src = await self._container.analytics._resolve_sources()
-                resolved_ga4 = res_src.get("ga4_property_id")
-                resolved_gsc = res_src.get("gsc_site_url")
+                if isinstance(res_src, dict):
+                    resolved_ga4 = res_src.get("ga4_property_id")
+                    resolved_gsc = res_src.get("gsc_site_url")
             except Exception:
                 pass
 
@@ -191,8 +192,11 @@ class OrchestratorService:
         }
 
         today_local = now.date()
-        if self._container is not None and hasattr(self._container, "goals"):
-            today_local = self._container.goals._today_local(now)
+        goals_svc = getattr(self._container, "goals", None) if self._container is not None else None
+        if isinstance(goals_svc, GoalService):
+            candidate_day = goals_svc._today_local(now)
+            if isinstance(candidate_day, date) and not isinstance(candidate_day, datetime):
+                today_local = candidate_day
         pacing = compute_sprint_pacing(
             north_star_goal,
             current_mau=float(mau_info["mau_28d"]),
@@ -324,9 +328,10 @@ class OrchestratorService:
             loop_eval_summary: dict[str, Any] | None = None
             if self._closed_loop is not None:
                 loop_eval_summary = await self._closed_loop.evaluate_due_cycles(now=now, limit=25)
-            if self._container is not None and hasattr(self._container, "goals"):
+            goals_svc = getattr(self._container, "goals", None) if self._container is not None else None
+            if isinstance(goals_svc, GoalService):
                 try:
-                    await self._container.goals.ensure_north_star_sprint_goal()
+                    await goals_svc.ensure_north_star_sprint_goal()
                 except Exception as exc:
                     logger.debug("north_star_goal_seed_skipped", error=str(exc))
 
