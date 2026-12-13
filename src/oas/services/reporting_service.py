@@ -366,6 +366,7 @@ class ReportingService:
             logged_entries = await uow.agents.list_context_entries(
                 categories=["office_brief_report"], limit=max(1, log_limit)
             )
+            backlink_scoreboard = await uow.backlinks.get_scoreboard_metrics(now=generated_at)
 
         mau_28d = int(pace.get("current_mau") or 0)
         target_mau = int(pace.get("target_mau") or 100_000)
@@ -447,11 +448,14 @@ class ReportingService:
             f"${usd_spent:.3f}/${usd_cap:.2f} today"
         )
 
+        w7_bl = (backlink_scoreboard.get("windows") or {}).get("7d") or {}
+        w24_bl = (backlink_scoreboard.get("windows") or {}).get("24h") or {}
         lines = [
             f"MAU (28d): {mau_28d:,} / {target_mau:,} ({delta_str} vs 7d ago)",
             f"Sprint Pace: {days_rem}d left | Need +{daily_gap:,.1f} users/day",
             f"7d Traffic: {gsc_clicks_7d:,} GSC clicks | {ga4_sessions_7d:,} GA4 sessions",
             f"Authority: {live_backlinks} verified live links | On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback",
+            f"24/7 Backlink Scoreboard: 24h ({w24_bl.get('submitted', 0)} sub / {w24_bl.get('verified_live', 0)} live) | 7d ({w7_bl.get('submitted', 0)} sub / {w7_bl.get('verified_live', 0)} live, {w7_bl.get('unique_referring_domains', 0)} ref domains, {w7_bl.get('link_lost', 0)} lost)",
             f"Outreach (7d): {emails_sent_7d} sent | {replies_7d} replies | {links_won_7d} won | {bounce_rate_7d:.1%} bounce",
             f"Office Ops: {len(profiles)} agents ({active_agents_count} active) | Tasks: {completed_tasks_count} done, {running_tasks_count} running, {queued_tasks_count} queued, {failed_tasks_count} failed | Cycles: {total_cycles}",
             f"Budget: ${usd_spent:.3f} / ${usd_cap:.2f} today ({tokens_today:,} tokens)",
@@ -543,6 +547,7 @@ class ReportingService:
             "running_tasks_count": running_tasks_count,
             "queued_tasks_count": queued_tasks_count,
             "failed_tasks_count": failed_tasks_count,
+            "backlink_scoreboard": backlink_scoreboard,
             "failed_jobs_count": failed_jobs_count,
         }
 

@@ -1649,34 +1649,58 @@ class DiscoveryService:
                 engine = "http_status"
                 detail = f"http_{resp.status_code}"
             else:
-                res = await self._lychee.verify_domain_backlinks(
-                    resp.text,
-                    base_url=resp.url,
-                    target_domain=self._settings.site_domain,
-                )
-                lychee_status = str(res["status"])
-                found_url = str(res["found_url"]) if res.get("found_url") else None
-                engine = str(res.get("engine") or "lychee")
-                detail = (
-                    f"found={len(res.get('found_urls') or [])};"
-                    f"broken={len(res.get('broken_target_urls') or [])}"
-                )
-                if lychee_status == LinkStatus.LIVE.value:
-                    rel_attr = "dofollow"
-                elif lychee_status == LinkStatus.NOFOLLOW.value:
-                    rel_attr = "nofollow"
-                else:
-                    # Also check rel="canonical" link element pointing to target domain
-                    soup = BeautifulSoup(resp.text, "html.parser")
+                site_dom = canonical_domain(self._settings.site_domain)
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for a_tag in soup.find_all("a", href=True):
+                    raw_href = str(a_tag.get("href") or "").strip()
+                    if not raw_href:
+                        continue
+                    abs_href = urljoin(resp.url, raw_href)
+                    href_dom = canonical_domain(abs_href)
+                    if not site_dom or not (href_dom == site_dom or href_dom.endswith(f".{site_dom}")):
+                        continue
+                    found_url = abs_href
+                    raw_rel = a_tag.get("rel")
+                    if isinstance(raw_rel, list):
+                        rel_tokens = {str(r).strip().lower() for r in raw_rel}
+                    elif isinstance(raw_rel, str):
+                        rel_tokens = {r.strip().lower() for r in raw_rel.split()}
+                    else:
+                        rel_tokens = set()
+                    if rel_tokens & {"nofollow", "ugc", "sponsored"}:
+                        rel_attr = "nofollow"
+                    else:
+                        rel_attr = "dofollow"
+                    engine = "dom_parser"
+                    break
+
+                if found_url is None:
                     canonical_tag = soup.find("link", rel=lambda v: v and "canonical" in str(v).lower())
                     canon_href = str(canonical_tag.get("href") or "").strip() if canonical_tag else ""
-                    site_dom = canonical_domain(self._settings.site_domain)
-                    if canon_href and canonical_domain(canon_href) == site_dom:
+                    canon_abs = urljoin(resp.url, canon_href) if canon_href else ""
+                    if canon_abs and site_dom and canonical_domain(canon_abs) == site_dom:
                         rel_attr = "canonical"
-                        found_url = canon_href
-                        detail = f"canonical={canon_href}"
+                        found_url = canon_abs
+                        engine = "dom_parser"
+                        detail = f"canonical={canon_abs}"
                     else:
                         rel_attr = LinkStatus.MISSING.value
+                        engine = "dom_parser"
+
+                target_diag = ""
+                try:
+                    ly_res = await self._lychee.verify_domain_backlinks(
+                        resp.text,
+                        base_url=resp.url,
+                        target_domain=self._settings.site_domain,
+                    )
+                    target_diag = (
+                        f";target_found={len(ly_res.get('found_urls') or [])};"
+                        f"target_broken={len(ly_res.get('broken_target_urls') or [])}"
+                    )
+                except Exception:
+                    target_diag = ";target_probe=skipped"
+                detail = (detail or f"found_url={found_url or 'none'}") + target_diag
         except SSRFBlockedError as exc:
             rel_attr = LinkStatus.MISSING.value
             engine = "ssrf_blocked"

@@ -84,3 +84,12 @@ class ProxyUnreachableError(OASError):
         self.next_eligible_at = next_eligible_at
         self.reason = reason
         super().__init__(reason)
+
+
+class LlmUnavailableError(OASError):
+    """Raised when browser-use LLM endpoint is unreachable or timing out (no-penalty deferral)."""
+
+    def __init__(self, reason: str, *, next_eligible_at: datetime) -> None:
+        self.next_eligible_at = next_eligible_at
+        self.reason = reason
+        super().__init__(reason)

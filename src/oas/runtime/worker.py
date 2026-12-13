@@ -16,6 +16,7 @@ from oas.domain.errors import (
     BrowserBusyHumanError,
     ConflictError,
     ExternalRateLimitError,
+    LlmUnavailableError,
     PolicyDeniedError,
     ProxyUnreachableError,
     QuietHoursError,
@@ -67,6 +68,7 @@ class WorkerRuntime:
         self._tasks.append(asyncio.create_task(self._heartbeat_loop()))
         self._tasks.append(asyncio.create_task(self._reaper_loop()))
         self._tasks.append(asyncio.create_task(self._outbox_loop()))
+        self._tasks.append(asyncio.create_task(self._watchdog_loop()))
         if self._c.bus.redis_enabled:
             self._tasks.append(asyncio.create_task(self._config_invalidation_loop()))
         logger.info("worker_runtime_started", worker_id=self._worker_id, concurrency=self._concurrency)
@@ -168,6 +170,24 @@ class WorkerRuntime:
                         severity=str(payload.get("severity") or "info"),
                         inline_buttons=payload.get("inline_buttons"),
                     )
+                else:
+                    logger.warning(
+                        "telegram_alert_undelivered",
+                        title=str(payload.get("title") or "OAS Alert"),
+                        severity=str(payload.get("severity") or "info"),
+                    )
+                    async with self._c.uow_factory() as uow:
+                        existing = await uow.config.get_json("alerts:undelivered")
+                        ring = list(existing) if isinstance(existing, list) else []
+                        ring.append({"event_id": ev_id, **payload})
+                        await uow.config.set_keys(
+                            {"alerts:undelivered": ring[-50:]},
+                            actor_id=f"worker:{self._worker_id}",
+                        )
+                        await uow.commit()
+                    await self._c.bus.publish(
+                        "oas:events", {"type": "alert.undelivered", "payload": payload}
+                    )
 
             async with self._c.uow_factory() as uow:
                 if ok:
@@ -176,6 +196,19 @@ class WorkerRuntime:
                 else:
                     await uow.outbox.mark_retry_or_failed(ev_id)
         return dispatched
+
+    async def _watchdog_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self._c.watchdog.run_check()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("worker_watchdog_error", error=str(exc))
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=900.0)
+            except TimeoutError:
+                pass
 
     async def _config_invalidation_loop(self) -> None:
         async with self._c.bus.subscribe("oas:config") as queue:
@@ -242,7 +275,13 @@ class WorkerRuntime:
                 )
                 await uow.outbox.emit("ws.broadcast", {"type": "job.updated", "payload": completed_job})
 
-        except (QuietHoursError, BrowserBusyHumanError, TabBudgetExhaustedError, ProxyUnreachableError) as exc:
+        except (
+            QuietHoursError,
+            BrowserBusyHumanError,
+            TabBudgetExhaustedError,
+            ProxyUnreachableError,
+            LlmUnavailableError,
+        ) as exc:
             async with self._c.uow_factory() as uow:
                 resched_job = await uow.jobs.reschedule_without_penalty(
                     job_id,
@@ -577,5 +616,27 @@ class WorkerRuntime:
             return await self._c.reporting.generate_and_send_daily_ceo_brief(
                 send_telegram=bool(payload.get("send_telegram", True))
             )
+
+        if job_type == "outreach_send_dispatch":
+            return await self._c.outreach.dispatch_approved_if_ready(
+                limit=int(payload.get("limit", 5)),
+                actor_id=f"worker:{self._worker_id}",
+                actor_scope="worker",
+                correlation_id=f"job:{job_id}",
+            )
+
+        if job_type == "backlink_retry_transient":
+            return await self._c.backlinks.retry_transient_failures(
+                max_retries=int(payload.get("max_retries", 3)),
+                actor_id=f"worker:{self._worker_id}",
+            )
+
+        if job_type == "db_backup":
+            return await self._c.backup.run_daily_backup(
+                keep_days=int(payload.get("keep_days", 14)),
+            )
+
+        if job_type == "backlink_human_digest":
+            return await self._c.backlinks.build_and_send_human_digest()
 
         raise ValueError(f"Unknown job_type: '{job_type}'")

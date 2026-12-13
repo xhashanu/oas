@@ -297,11 +297,18 @@ class JobRepository(BaseRepository):
         return [self._model_to_dict(r) for r in rows]
 
     async def list_filtered(
-        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+        self,
+        *,
+        status: str | None = None,
+        job_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         filters: list[Any] = []
         if status and status != "all":
             filters.append(JobQueue.status == status)
+        if job_type and job_type != "all":
+            filters.append(JobQueue.job_type == job_type)
         stmt = (
             select(JobQueue)
             .where(*filters)

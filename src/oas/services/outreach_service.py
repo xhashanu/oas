@@ -319,12 +319,18 @@ class OutreachService:
                 verif_status = _parse_verif_status(prospect.get("email_verification_status"))
                 verif_gate = GuardrailPolicyEngine._eval_email_verification(
                     PolicyContext(
+                        target_domain=str(prospect.get("domain") or ""),
                         email_verification_status=verif_status,
                         contact_source=str(prospect.get("contact_source") or "unknown"),
                         contact_confidence=float(prospect.get("contact_confidence") or 0.0),
                         email_mx_provider=prospect.get("email_mx_provider"),
                         email_is_catch_all=prospect.get("email_is_catch_all"),
                         deliverability_score=float(prospect.get("deliverability_score") or 0.0),
+                        email_verifier_api_configured=bool(
+                            self._settings.reoon_api_key
+                            or self._settings.zerobounce_api_key
+                            or self._settings.emailverify_api_key
+                        ),
                     ),
                     cfg,
                 )
@@ -587,6 +593,11 @@ class OutreachService:
                     email_mx_provider=prospect.get("email_mx_provider"),
                     email_is_catch_all=prospect.get("email_is_catch_all"),
                     deliverability_score=float(prospect.get("deliverability_score") or 0.0),
+                    email_verifier_api_configured=bool(
+                        self._settings.reoon_api_key
+                        or self._settings.zerobounce_api_key
+                        or self._settings.emailverify_api_key
+                    ),
                     now_local_hour=now_local_hour,
                     account_role=AccountRole(acct.account_role),
                     account_status=AccountStatus(acct.status),
@@ -914,7 +925,91 @@ class OutreachService:
             "evaluated": len(results),
             "graduated_count": sum(1 for r in results if r.get("graduated")),
             "accounts": results,
+            "backlink_velocity": await self._evaluate_backlink_velocity_phase(),
         }
+
+    async def _evaluate_backlink_velocity_phase(self) -> dict[str, Any]:
+        """Graduate autonomous backlink velocity phase (week_1 -> week_2 -> week_3_plus)."""
+        now = utcnow()
+        async with self._uow_factory() as uow:
+            phase = str(await uow.config.get_json("backlink_velocity_phase") or "week_1").strip().lower()
+            started_raw = await uow.config.get_json("backlink_velocity_phase_started_at")
+            if not started_raw:
+                await uow.config.set_keys(
+                    {
+                        "backlink_velocity_phase": phase,
+                        "backlink_velocity_phase_started_at": now.isoformat(),
+                    },
+                    actor_id="worker:warmup",
+                )
+                await uow.commit()
+                return {"phase": phase, "graduated": False, "reason": "initialized"}
+            try:
+                started_dt = datetime.fromisoformat(str(started_raw))
+            except ValueError:
+                started_dt = now
+            age_days = (now.replace(tzinfo=None) - started_dt.replace(tzinfo=None)).days
+            next_phase = phase
+            if phase == "week_1" and age_days >= 7:
+                next_phase = "week_2"
+            elif phase == "week_2" and age_days >= 14:
+                next_phase = "week_3_plus"
+            if next_phase != phase:
+                await uow.config.set_keys(
+                    {
+                        "backlink_velocity_phase": next_phase,
+                        "backlink_velocity_phase_started_at": now.isoformat(),
+                    },
+                    actor_id="worker:warmup",
+                )
+                await uow.commit()
+                return {"phase": next_phase, "prev_phase": phase, "graduated": True}
+        return {"phase": phase, "graduated": False, "age_days": age_days}
+
+    async def dispatch_approved_if_ready(
+        self,
+        *,
+        limit: int = 5,
+        actor_id: str = "worker:outreach_dispatch",
+        actor_scope: str = "worker",
+        correlation_id: str = "outreach-send-dispatch",
+    ) -> dict[str, Any]:
+        """Safely dispatch approved email drafts only when accounts, warmup, quiet hours & drafts allow."""
+        cfg = await self._config_service.get_runtime_config()
+        if cfg.outbound_paused:
+            return {"skipped": True, "reason": "outbound_paused", "queued": 0}
+
+        if cfg.quiet_hours_enabled:
+            hour = utcnow().hour
+            start_h = cfg.quiet_hours_start_hour
+            end_h = cfg.quiet_hours_end_hour
+            in_quiet = (
+                (start_h <= hour < end_h)
+                if start_h < end_h
+                else (hour >= start_h or hour < end_h)
+            )
+            if in_quiet:
+                return {"skipped": True, "reason": "quiet_hours_active", "queued": 0}
+
+        async with self._uow_factory() as uow:
+            active_accts = [
+                a
+                for a in await uow.workspaces.list_active_syncable()
+                if a.account_role in {AccountRole.OUTREACH.value, AccountRole.BOTH.value}
+            ]
+            if not active_accts:
+                return {"skipped": True, "reason": "no_active_outreach_account", "queued": 0}
+            approved_drafts, _ = await uow.drafts.list_filtered(status="approved", limit=max(1, limit))
+            if not approved_drafts:
+                return {"skipped": True, "reason": "no_approved_drafts", "queued": 0}
+
+        return await self.enqueue_approved_sends(
+            account_label="auto",
+            limit=limit,
+            actor_id=actor_id,
+            actor_scope=actor_scope,
+            correlation_id=correlation_id,
+        )
 
     async def send_manual_email(
         self,

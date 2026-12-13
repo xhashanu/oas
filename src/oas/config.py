@@ -110,6 +110,7 @@ class Settings(BaseSettings):
     # Telegram Bot
     telegram_bot_token: SecretStr | None = None
     telegram_admin_chat_ids: list[int] = Field(default_factory=list)
+    deadman_ping_url: str | None = None
 
     # Search Providers (Google Custom Search) & Optional LLM Classifier
     google_cse_api_key: SecretStr | None = None

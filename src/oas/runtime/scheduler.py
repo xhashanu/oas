@@ -6,7 +6,7 @@ import asyncio
 import os
 import socket
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,34 @@ def _slot_key(granularity: str, dt: datetime) -> str:
     return utc_dt.strftime("%Y%m%d")
 
 
+def _resolve_due_fire_time(
+    spec: ScheduledJobSpec, ref_now: datetime
+) -> tuple[datetime | None, bool]:
+    """Return (due_dt, is_catchup) with anti-thundering-herd bounds and brief freshness cutoffs."""
+    cur_min = ref_now.replace(second=0, microsecond=0)
+    if cron_matches(spec.cron, cur_min):
+        return cur_min, False
+
+    if spec.slot_granularity == "minute":
+        return None, False
+
+    lookback_minutes = {
+        "hour": 120,
+        "day": 1560,
+        "week": 11520,
+    }.get(spec.slot_granularity, 120)
+
+    for offset in range(1, lookback_minutes + 1):
+        cand = cur_min - timedelta(minutes=offset)
+        if cron_matches(spec.cron, cand):
+            if spec.job_type in {"daily_ceo_brief", "backlink_human_digest"} and (
+                cur_min - cand
+            ) > timedelta(hours=2):
+                return None, False
+            return cand, True
+    return None, False
+
+
 class SchedulerRuntime:
     """Redis-leader-elected native cron dispatcher for OAS and autonomous agents."""
 
@@ -186,6 +214,12 @@ class SchedulerRuntime:
         self._last_tick_minute = minute_key
 
         async with self._c.uow_factory() as uow:
+            await uow.workers.upsert_heartbeat(
+                worker_id=self._scheduler_id,
+                hostname=socket.gethostname(),
+                pid=os.getpid(),
+                concurrency=0,
+            )
             active_accounts = await uow.workspaces.list_active_syncable()
 
         outreach_accts = [
@@ -201,12 +235,24 @@ class SchedulerRuntime:
 
         dispatched: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
+        catchup_idx = 0
 
         for spec in self._specs:
-            if not force_due and not cron_matches(spec.cron, ref_now):
-                continue
+            if force_due:
+                due_dt: datetime = ref_now.replace(second=0, microsecond=0)
+                is_catchup = False
+            else:
+                maybe_due, is_catchup = _resolve_due_fire_time(spec, ref_now)
+                if maybe_due is None:
+                    continue
+                due_dt = maybe_due
 
-            slot = _slot_key(spec.slot_granularity, ref_now)
+            slot = _slot_key(spec.slot_granularity, due_dt)
+            sched_at: datetime | None = None
+            if is_catchup:
+                sched_at = ref_now + timedelta(seconds=45 * catchup_idx)
+                catchup_idx += 1
+
             if spec.job_type == "inbox_sync":
                 if not outreach_accts:
                     skipped.append({"job_type": "inbox_sync", "reason": "no_active_outreach_account"})
@@ -217,6 +263,7 @@ class SchedulerRuntime:
                         job_type="inbox_sync",
                         payload={"account_label": acct.label},
                         priority=spec.priority,
+                        scheduled_at=sched_at,
                         idempotency_key=idem,
                         actor_id=f"scheduler:{self._scheduler_id}",
                         actor_scope="worker",
@@ -229,6 +276,7 @@ class SchedulerRuntime:
                             "job_id": job["id"],
                             "created": created,
                             "idempotency_key": idem,
+                            "catchup": is_catchup,
                         }
                     )
                 continue
@@ -255,6 +303,7 @@ class SchedulerRuntime:
                 job_type=spec.job_type,
                 payload=dict(spec.payload),
                 priority=spec.priority,
+                scheduled_at=sched_at,
                 idempotency_key=idem,
                 actor_id=f"scheduler:{self._scheduler_id}",
                 actor_scope="worker",
@@ -266,6 +315,7 @@ class SchedulerRuntime:
                     "job_id": job["id"],
                     "created": created,
                     "idempotency_key": idem,
+                    "catchup": is_catchup,
                 }
             )
 

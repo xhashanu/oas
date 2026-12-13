@@ -51,7 +51,7 @@ class RuntimeConfig(BaseModel):
     browser_use_otp_account_label: str | None = None
     browser_use_allow_password_signup: bool = True
     browser_use_daily_limit: int = Field(default=0, ge=0, le=100000)
-    funnel_auto_discover_enabled: bool = False
+    funnel_auto_discover_enabled: bool = True
     funnel_auto_preview_enabled: bool = True
     funnel_auto_execute_approved: bool = True
     funnel_auto_approve_safe_directories: bool = False
@@ -164,6 +164,11 @@ class PolicyContext(BaseModel):
     backlink_is_preview: bool = False
     backlink_is_auto_cycle: bool = False
     backlink_approved_by: str | None = None
+    backlink_target_url: str | None = None
+    backlink_funnel_check_status: str | None = None
+    domain_backlinks_submitted_90d: int = 0
+    backlink_velocity_daily_cap: int | None = None
+    email_verifier_api_configured: bool = True
 
     # On-Page SEO DB Bridge inputs
     onpage_edits_today: int = 0

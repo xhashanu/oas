@@ -24,7 +24,9 @@ from oas.observability import configure_logging, get_logger
 
 app = typer.Typer(name="oas", help="OAS v2.0 Autonomous Multi-Agent & Workspace Host CLI")
 db_app = typer.Typer(name="db", help="Database migrations, seeding, and key generation")
+config_app = typer.Typer(name="config", help="Inspect and update DB-backed OAS runtime config")
 app.add_typer(db_app, name="db")
+app.add_typer(config_app, name="config")
 
 DEFAULT_SEED_QUERIES: list[tuple[str, str, int]] = [
     ('intitle:"resources" "unit conversion" site:.edu', "broken_link", 80),
@@ -32,6 +34,11 @@ DEFAULT_SEED_QUERIES: list[tuple[str, str, int]] = [
     ('intitle:"engineering" "calculators" site:.edu', "broken_link", 70),
     ('"libguides" "unit converter" OR "metric conversion" site:.edu', "libguide", 85),
     ('inurl:libguides "conversion" "calculator" site:.edu', "libguide", 85),
+    ('intitle:"resources" ("pdf converter" OR "pdf tools") site:.edu', "broken_link", 75),
+    ('intitle:"resources" ("image converter" OR "webp" OR "avif") site:.org', "broken_link", 75),
+    ('intitle:"developer tools" ("json formatter" OR "base64" OR "regex tester") site:.org', "broken_link", 72),
+    ('intitle:"calculators" ("torque" OR "pressure" OR "temperature") site:.edu', "broken_link", 78),
+    ('"toolbox24" -site:toolbox24.org -site:toolbox24.at', "brand_mention", 90),
 ]
 
 
@@ -316,12 +323,73 @@ def run_scheduler(
         get_logger(__name__).info("scheduler_interrupted")
 
 
+@config_app.command("get")
+def config_get(key: str | None = typer.Argument(None, help="Optional single config key")) -> None:
+    """Print active DB-backed RuntimeConfig (or a single key)."""
+    from oas.container import build_container
+
+    settings = get_settings()
+    if settings.env != "test":
+        ensure_database_migrated(settings.database_url)
+
+    async def _run() -> object:
+        container = build_container(settings, can_spawn_local_browser=False)
+        try:
+            cfg = await container.config.get_runtime_config()
+            data = cfg.model_dump(mode="json")
+            if key is not None:
+                if key not in data:
+                    raise typer.BadParameter(f"Unknown config key '{key}'")
+                return {key: data[key]}
+            return data
+        finally:
+            await container.close()
+
+    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@config_app.command("set")
+def config_set(
+    key: str = typer.Argument(..., help="RuntimeConfig key"),
+    value: str = typer.Argument(..., help="JSON value (or plain string/bool)"),
+) -> None:
+    """Update a DB-backed RuntimeConfig key safely via ConfigService."""
+    from oas.container import build_container
+
+    settings = get_settings()
+    if settings.env != "test":
+        ensure_database_migrated(settings.database_url)
+
+    try:
+        parsed_val = json.loads(value)
+    except ValueError:
+        parsed_val = value
+
+    async def _run() -> dict[str, object]:
+        container = build_container(settings, can_spawn_local_browser=False)
+        try:
+            updated = await container.config.update_config(
+                {key: parsed_val},
+                actor_id="cli:operator",
+                actor_scope="admin:*",
+                correlation_id="cli-config-set",
+            )
+            return dict(updated.model_dump(mode="json"))
+        finally:
+            await container.close()
+
+    out = asyncio.run(_run())
+    typer.echo(json.dumps({key: out.get(key)}, indent=2))
+
+
 @app.command("dev")
 def run_dev(
     host: str | None = typer.Option(None, help="Bind host"),
     port: int | None = typer.Option(None, help="Bind port"),
     worker_concurrency: int = typer.Option(2, min=1, max=8),
-    with_scheduler: bool = typer.Option(False, help="Also run embedded fallback scheduler"),
+    with_scheduler: bool = typer.Option(
+        True, "--with-scheduler/--no-scheduler", help="Also run embedded native scheduler"
+    ),
 ) -> None:
     """Run local single-process development mode (API + embedded worker)."""
     import uvicorn

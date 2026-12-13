@@ -10,8 +10,10 @@ from bs4 import BeautifulSoup
 
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
+from oas.domain.enums import BacklinkActionStatus, SiteAuthState
 from oas.domain.urls import canonical_domain
 from oas.infra.http_safe import SafeHttpClient
+from oas.infra.politeness import DomainPolitenessLimiter, RobotsDisallowedError
 from oas.observability import get_logger
 from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_context_service import SharedContextService
@@ -30,6 +32,10 @@ _SOFT_404_RE = re.compile(
     r"(page not found|404 not found|this page doesn't exist|no longer available|domain is for sale)",
     re.IGNORECASE,
 )
+_TOXIC_FARM_RE = re.compile(
+    r"(buy backlinks|paid guest post|link farm|pbn links|buy dofollow|casino link directory|cheap seo links)",
+    re.IGNORECASE,
+)
 
 
 class FunnelCheckerService:
@@ -40,11 +46,13 @@ class FunnelCheckerService:
         *,
         uow_factory: UoWFactory,
         http_client: SafeHttpClient,
+        politeness: DomainPolitenessLimiter | None = None,
         shared_context: SharedContextService | None = None,
         memory_rag: MemoryRagService | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._http = http_client
+        self._politeness = politeness
         self._shared_context = shared_context
         self._memory_rag = memory_rag
 
@@ -63,31 +71,59 @@ class FunnelCheckerService:
         has_form = False
         has_captcha = False
         has_login_wall = False
+        is_toxic_farm = False
+        robots_blocked = False
 
-        try:
-            resp = await self._http.get(target_url, timeout=12.0, max_read_bytes=262_144)
-            status_code = int(resp.status_code)
-            html = resp.text or ""
-            if status_code >= 400:
-                funnel_status = "dead_404" if status_code in {404, 410} else "blocked"
-                reason = f"http_{status_code}"
-            elif _SOFT_404_RE.search(html[:20_000]):
-                funnel_status = "dead_404"
-                reason = "soft_404_detected"
-            else:
-                has_captcha = bool(_CAPTCHA_RE.search(html))
-                has_login_wall = bool(_LOGIN_WALL_RE.search(html))
-                soup = BeautifulSoup(html, "html.parser")
-                has_form = bool(soup.find("form"))
-                if has_captcha:
-                    funnel_status = "blocked"
-                    reason = "captcha_wall_detected"
-                elif has_login_wall:
-                    funnel_status = "login_required"
-                    reason = "login_wall_detected"
-        except Exception as exc:
-            funnel_status = "blocked"
-            reason = f"fetch_error: {str(exc)[:140]}"
+        if self._politeness is not None:
+            try:
+                await self._politeness.acquire(
+                    target_url,
+                    user_agent="Mozilla/5.0 (compatible; OAS-LinkChecker/2.0)",
+                    check_robots=True,
+                )
+            except RobotsDisallowedError as exc:
+                robots_blocked = True
+                funnel_status = "robots_disallowed"
+                reason = str(exc)[:180]
+
+        if not robots_blocked:
+            try:
+                resp = await self._http.get(target_url, timeout=12.0, max_read_bytes=262_144)
+                status_code = int(resp.status_code)
+                html = resp.text or ""
+                if status_code >= 400:
+                    funnel_status = "dead_404" if status_code in {404, 410} else "blocked"
+                    reason = f"http_{status_code}"
+                elif _SOFT_404_RE.search(html[:20_000]):
+                    funnel_status = "dead_404"
+                    reason = "soft_404_detected"
+                else:
+                    has_captcha = bool(_CAPTCHA_RE.search(html))
+                    has_login_wall = bool(_LOGIN_WALL_RE.search(html))
+                    soup = BeautifulSoup(html, "html.parser")
+                    has_form = bool(soup.find("form"))
+                    ext_domains = {
+                        canonical_domain(str(a.get("href") or ""))
+                        for a in soup.find_all("a", href=True)
+                        if str(a.get("href") or "").startswith(("http://", "https://"))
+                    }
+                    ext_domains.discard("")
+                    ext_domains.discard(canonical_domain(target_url))
+                    is_toxic_farm = bool(_TOXIC_FARM_RE.search(html[:30_000])) or len(ext_domains) > 250
+                    if is_toxic_farm:
+                        funnel_status = "toxic_link_farm"
+                        reason = (
+                            f"toxic_link_farm_detected (ext_domains={len(ext_domains)})"
+                        )
+                    elif has_captcha:
+                        funnel_status = "captcha_required"
+                        reason = "captcha_wall_detected"
+                    elif has_login_wall:
+                        funnel_status = "login_required"
+                        reason = "login_wall_detected"
+            except Exception as exc:
+                funnel_status = "blocked"
+                reason = f"fetch_error: {str(exc)[:140]}"
 
         evidence = {
             "phase": "preflight",
@@ -96,9 +132,12 @@ class FunnelCheckerService:
             "has_form": has_form,
             "has_captcha": has_captcha,
             "has_login_wall": has_login_wall,
+            "is_toxic_farm": is_toxic_farm,
+            "robots_blocked": robots_blocked,
             "reason": reason,
         }
         checked_at = utcnow()
+        current_status = str(action.get("status") or "")
         async with self._uow_factory() as uow:
             updated = await uow.backlinks.update_funnel_check(
                 action_id,
@@ -106,16 +145,76 @@ class FunnelCheckerService:
                 checked_at=checked_at,
                 evidence=evidence,
             )
+            # URL-level vs Domain-level handling:
+            # 1) 404/410 & path-specific robots_disallowed reject ONLY the action URL (never block whole domain)
+            if funnel_status in {"dead_404", "robots_disallowed"}:
+                updated = await uow.backlinks.update_fields(
+                    action_id,
+                    status=BacklinkActionStatus.REJECTED.value,
+                )
+            # 2) CAPTCHA/Turnstile parks ONLY the action in needs_human_action (never block whole domain)
+            elif funnel_status == "captcha_required":
+                updated = await uow.backlinks.update_fields(
+                    action_id,
+                    status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value,
+                    needs_human_reason="captcha_wall_detected",
+                )
+            # 3) Confirmed toxic link farm rejects action AND blocks TargetDomain
+            elif funnel_status == "toxic_link_farm":
+                updated = await uow.backlinks.update_fields(
+                    action_id,
+                    status=BacklinkActionStatus.REJECTED.value,
+                )
+                td = await uow.target_domains.get_by_domain(domain)
+                if td is not None:
+                    await uow.target_domains.update_fields(
+                        int(td["id"]),
+                        auth_state=SiteAuthState.BLOCKED.value,
+                        auto_run_supported=False,
+                        blocked_reason="toxic_link_farm",
+                        auth_checked_at=checked_at,
+                    )
+            # 4) Login wall classifies unclassified domain as LOGIN_REQUIRED and advances discovered -> pending_approval
+            elif funnel_status == "login_required":
+                td = await uow.target_domains.get_by_domain(domain)
+                if td is not None and td.get("auth_state") == SiteAuthState.UNCLASSIFIED.value:
+                    await uow.target_domains.update_fields(
+                        int(td["id"]),
+                        auth_state=SiteAuthState.LOGIN_REQUIRED.value,
+                        auto_run_supported=False,
+                        auth_checked_at=checked_at,
+                    )
+                if current_status == BacklinkActionStatus.DISCOVERED.value:
+                    updated = await uow.backlinks.update_fields(
+                        action_id,
+                        status=BacklinkActionStatus.PENDING_APPROVAL.value,
+                    )
+            # 5) Clean reachable form classifies unclassified domain as PUBLIC_SUPPORTED and advances discovered -> pending_approval
+            elif funnel_status == "preflight_ok":
+                if has_form and not has_captcha and not has_login_wall:
+                    td = await uow.target_domains.get_by_domain(domain)
+                    if td is not None and td.get("auth_state") == SiteAuthState.UNCLASSIFIED.value:
+                        await uow.target_domains.update_fields(
+                            int(td["id"]),
+                            auth_state=SiteAuthState.PUBLIC_SUPPORTED.value,
+                            auto_run_supported=True,
+                            auth_checked_at=checked_at,
+                        )
+                if current_status == BacklinkActionStatus.DISCOVERED.value:
+                    updated = await uow.backlinks.update_fields(
+                        action_id,
+                        status=BacklinkActionStatus.PENDING_APPROVAL.value,
+                    )
             await uow.commit()
 
-        if funnel_status in {"dead_404", "blocked"} and self._memory_rag is not None:
+        if funnel_status in {"dead_404", "blocked", "robots_disallowed", "toxic_link_farm"} and self._memory_rag is not None:
             await self._memory_rag.ingest(
                 memory_type="domain_gotcha",
                 author_agent="sentinel",
                 domain=domain,
                 entity_type="backlink_action",
                 entity_id=action_id,
-                content_text=f"Preflight blocked on {domain}: {reason} (HTTP {status_code}).",
+                content_text=f"Preflight {funnel_status} on {domain}: {reason} (HTTP {status_code}).",
                 importance=7,
                 ttl_days=45,
             )
@@ -256,16 +355,9 @@ class FunnelCheckerService:
         return {"action": updated, "funnel_check_status": funnel_status, "evidence": evidence}
 
     async def run_sweep(self, *, limit: int = 20) -> dict[str, Any]:
-        """Sweep submitted/verified BacklinkActions that have not been funnel-checked recently."""
+        """Sweep submitted/verified BacklinkActions that have not been funnel-checked recently (oldest-checked first)."""
         async with self._uow_factory() as uow:
-            actions, _ = await uow.backlinks.list_filtered(limit=limit * 2)
-
-        targets = [
-            a
-            for a in actions
-            if a.get("status") in {"submitted", "verified_live"}
-            and a.get("funnel_check_status") in {None, "pending_moderation"}
-        ][:limit]
+            targets = await uow.backlinks.list_pending_moderation_fair(limit=limit)
 
         results: list[dict[str, Any]] = []
         for act in targets:

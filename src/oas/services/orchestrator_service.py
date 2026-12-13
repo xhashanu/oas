@@ -16,6 +16,8 @@ from oas.domain.enums import AccountRole, AutonomyTier, BacklinkFunnel, SiteAuth
 from oas.domain.errors import (
     BrowserBusyHumanError,
     ConflictError,
+    LlmUnavailableError,
+    PolicyDeniedError,
     ProxyUnreachableError,
     QuietHoursError,
     TabBudgetExhaustedError,
@@ -454,7 +456,7 @@ class OrchestratorService:
                 dom = str(act.get("target_domain") or "").lower()
                 if dom in blocked_domains:
                     continue
-                if act.get("status") == "discovered" and act.get("funnel_check_status") is None:
+                if act.get("status") in {"discovered", "pending_approval"} and act.get("funnel_check_status") is None:
                     if not self._has_active_task(active_tasks, "sentinel", entity_key="action_id", entity_val=aid):
                         t = await self.delegate_task(
                             agent_slug="sentinel",
@@ -493,6 +495,32 @@ class OrchestratorService:
                     delegated.append(t)
                     active_tasks.append(t)
                     sentinel_count += 1
+
+            # 2b) Policy-gated auto-approval sweep on preflight-checked pending_approval actions
+            if self._container is not None and hasattr(self._container, "backlinks"):
+                for act in actions:
+                    if act.get("status") != "pending_approval":
+                        continue
+                    fn_name = str(act.get("funnel") or "")
+                    fstatus = act.get("funnel_check_status")
+                    if fn_name in _BROWSER_FUNNELS and fstatus != "preflight_ok":
+                        continue
+                    aid = int(act["id"])
+                    try:
+                        app_res = await self._container.backlinks.approve_action(
+                            aid,
+                            enqueue_execution=False,
+                            actor_id="agent:atlas",
+                            actor_scopes={"worker"},
+                            correlation_id="atlas-auto-approve",
+                            is_auto_cycle=True,
+                        )
+                        if isinstance(app_res, dict) and isinstance(app_res.get("action"), dict):
+                            act["status"] = app_res["action"].get("status", "approved")
+                    except PolicyDeniedError:
+                        continue
+                    except Exception:
+                        continue
 
             # 3) Navigator execution for approved browser actions (cap 3, respect 6/day soft directory cap)
             nav_count = 0
@@ -1372,7 +1400,13 @@ class OrchestratorService:
                 )
                 await uow.commit()
             return updated or {"id": task_id, "status": "completed"}
-        except (QuietHoursError, BrowserBusyHumanError, TabBudgetExhaustedError, ProxyUnreachableError) as exc:
+        except (
+            QuietHoursError,
+            BrowserBusyHumanError,
+            TabBudgetExhaustedError,
+            ProxyUnreachableError,
+            LlmUnavailableError,
+        ) as exc:
             async with self._uow_factory() as uow:
                 await uow.agents.update_task_status(
                     task_id, status="queued", error_message=f"Deferred: {exc}"[:500]

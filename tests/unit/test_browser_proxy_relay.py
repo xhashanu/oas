@@ -41,7 +41,7 @@ async def test_proxy_relay_require_sync_ssrf_and_fail_closed_behavior() -> None:
         assert b"503 Service Unavailable" in raw
 
         # 2. Unauthorized control push -> 403; Authorized push -> 200
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             bad = await client.put(
                 f"http://127.0.0.1:{ctrl.port}/config",
                 json={"enabled": True, "fail_closed": True, "protocol": "http", "host": "127.0.0.1", "port": 19999},
@@ -111,7 +111,7 @@ async def test_proxy_relay_require_sync_ssrf_and_fail_closed_behavior() -> None:
         up_srv = await asyncio.start_server(_fake_http_upstream, "127.0.0.1", 0)
         up_port = int(up_srv.sockets[0].getsockname()[1])
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(trust_env=False) as client:
                 await client.put(
                     f"http://127.0.0.1:{ctrl.port}/config",
                     json={

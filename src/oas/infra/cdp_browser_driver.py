@@ -458,7 +458,6 @@ class CdpBrowserDriver:
             allowed_domains=allowed_domains,
             keep_alive=True,
             block_ip_addresses=True,
-            captcha_solver=False,
         )
         await browser.start()
         return browser

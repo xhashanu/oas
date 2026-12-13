@@ -336,6 +336,141 @@ class BacklinkActionRepository(BaseRepository):
         stmt = select(func.count(BacklinkAction.id)).where(*filters)
         return int((await self.session.execute(stmt)).scalar_one() or 0)
 
+    async def list_canonical_keys_for_funnel(self, funnel: str) -> set[str]:
+        """Return all existing canonical_url_key values for the given funnel."""
+        stmt = select(BacklinkAction.canonical_url_key).where(BacklinkAction.funnel == funnel)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {str(r) for r in rows if r}
+
+    async def count_domain_submitted_since(self, domain: str, *, since: datetime) -> int:
+        """Count non-rejected submissions to target_domain since the cutoff timestamp."""
+        clean = domain.strip().lower()
+        if not clean:
+            return 0
+        stmt = select(func.count(BacklinkAction.id)).where(
+            func.lower(BacklinkAction.target_domain) == clean,
+            BacklinkAction.status.in_(
+                [
+                    BacklinkActionStatus.SUBMITTED.value,
+                    BacklinkActionStatus.VERIFIED_LIVE.value,
+                ]
+            ),
+            BacklinkAction.submitted_at.is_not(None),
+            BacklinkAction.submitted_at >= since,
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
+    async def list_pending_moderation_fair(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """List submitted/verified actions needing moderation check, oldest-checked first."""
+        stmt = (
+            select(BacklinkAction)
+            .where(
+                BacklinkAction.status.in_(
+                    [
+                        BacklinkActionStatus.SUBMITTED.value,
+                        BacklinkActionStatus.VERIFIED_LIVE.value,
+                    ]
+                ),
+                or_(
+                    BacklinkAction.funnel_check_status.is_(None),
+                    BacklinkAction.funnel_check_status == "pending_moderation",
+                ),
+            )
+            .order_by(
+                BacklinkAction.funnel_checked_at.asc().nulls_first(),
+                BacklinkAction.submitted_at.asc().nulls_first(),
+                BacklinkAction.id.asc(),
+            )
+            .limit(limit)
+        )
+        rows = list((await self.session.execute(stmt)).scalars().all())
+        return [self._model_to_dict(r) for r in rows]
+
+    async def get_scoreboard_metrics(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Aggregate 24h/7d/30d backlink pipeline scoreboard metrics."""
+        ref_now = (now or utcnow()).replace(tzinfo=None)
+        stmt = select(BacklinkAction)
+        rows = list((await self.session.execute(stmt)).scalars().all())
+
+        def _window_stats(days: int | None, hours: int | None = None) -> dict[str, Any]:
+            cutoff = (
+                ref_now - timedelta(hours=hours)
+                if hours is not None
+                else ref_now - timedelta(days=days or 7)
+            )
+            discovered = 0
+            preflight_passed = 0
+            submitted = 0
+            verified_live = 0
+            dofollow = 0
+            nofollow = 0
+            canonical = 0
+            link_lost = 0
+            domains: set[str] = set()
+            cost_usd = 0.0
+
+            for r in rows:
+                created_at = r.created_at.replace(tzinfo=None) if r.created_at else None
+                sub_at = r.submitted_at.replace(tzinfo=None) if r.submitted_at else None
+                ver_at = r.verified_at.replace(tzinfo=None) if r.verified_at else None
+                if created_at and created_at >= cutoff:
+                    discovered += 1
+                    if r.funnel_check_status == "preflight_ok":
+                        preflight_passed += 1
+                if sub_at and sub_at >= cutoff:
+                    submitted += 1
+                    cost_usd += float(r.cost_usd or 0.0)
+                if r.status == BacklinkActionStatus.VERIFIED_LIVE.value and (
+                    (ver_at and ver_at >= cutoff) or (sub_at and sub_at >= cutoff)
+                ):
+                    verified_live += 1
+                    if r.target_domain:
+                        domains.add(str(r.target_domain).lower())
+                    rel = str(r.rel_attribute or "dofollow").lower()
+                    if rel == "nofollow":
+                        nofollow += 1
+                    elif rel == "canonical":
+                        canonical += 1
+                    else:
+                        dofollow += 1
+                if (
+                    r.status == BacklinkActionStatus.FAILED.value
+                    and r.funnel_check_status == "link_missing"
+                    and r.updated_at
+                    and r.updated_at.replace(tzinfo=None) >= cutoff
+                ):
+                    link_lost += 1
+
+            return {
+                "discovered": discovered,
+                "preflight_passed": preflight_passed,
+                "submitted": submitted,
+                "verified_live": verified_live,
+                "dofollow": dofollow,
+                "nofollow": nofollow,
+                "canonical": canonical,
+                "link_lost": link_lost,
+                "unique_referring_domains": len(domains),
+                "cost_usd": round(cost_usd, 6),
+                "cost_per_verified_link": round(cost_usd / verified_live, 6) if verified_live > 0 else 0.0,
+            }
+
+        needs_human = sum(
+            1 for r in rows if r.status == BacklinkActionStatus.NEEDS_HUMAN_ACTION.value
+        )
+        pending_approval = sum(
+            1 for r in rows if r.status == BacklinkActionStatus.PENDING_APPROVAL.value
+        )
+        return {
+            "windows": {
+                "24h": _window_stats(None, hours=24),
+                "7d": _window_stats(7),
+                "30d": _window_stats(30),
+            },
+            "needs_human_action": needs_human,
+            "pending_approval": pending_approval,
+        }
+
     @staticmethod
     def _model_to_dict(model: BacklinkAction) -> dict[str, Any]:
         data = {col.name: getattr(model, col.name) for col in BacklinkAction.__table__.columns}

@@ -4,6 +4,11 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
   oas-browser:
     build:
@@ -20,6 +25,12 @@ services:
       - oas_browser_profile:/data/browser_profile
     networks:
       - oas_internal
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   oas-api:
     build: .
@@ -39,9 +50,16 @@ services:
       - "8766:8766"
     volumes:
       - oas_data:/app/data
+      - ./backups:/app/backups
     networks:
       - default
       - oas_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8766/health/live', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       - redis
       - oas-browser
@@ -76,9 +94,16 @@ services:
     command: ["oas", "worker", "--concurrency", "4"]
     volumes:
       - oas_data:/app/data
+      - ./backups:/app/backups
     networks:
       - default
       - oas_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'oas worker' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       - oas-api
       - oas-browser
@@ -104,6 +129,12 @@ services:
     command: ["oas", "scheduler"]
     volumes:
       - oas_data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'oas scheduler' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       - oas-api
       - redis

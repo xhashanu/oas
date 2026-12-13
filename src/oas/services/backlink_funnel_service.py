@@ -33,12 +33,23 @@ from oas.domain.enums import (
     SiteAuthState,
     TargetDomainStatus,
 )
-from oas.domain.errors import ConflictError, NotFoundError, PolicyDeniedError, ValidationError
+from oas.domain.errors import (
+    ConflictError,
+    ExternalRateLimitError,
+    LlmUnavailableError,
+    NotFoundError,
+    PolicyDeniedError,
+    ValidationError,
+)
 from oas.domain.guardrails import GuardrailPolicyEngine
 from oas.domain.models import PolicyContext, RuntimeConfig
 from oas.domain.urls import canonical_domain, canonical_url_key, clean_url
 from oas.infra._browser_use_runner import compile_browser_task_prompt
-from oas.infra.browser_use_adapter import BrowserActionResult, BrowserUseAdapter
+from oas.infra.browser_use_adapter import (
+    BrowserActionResult,
+    BrowserUseAdapter,
+    is_transient_llm_error,
+)
 from oas.infra.cdp_browser_driver import CdpBrowserDriver
 from oas.infra.github_sync import GitHubSyncClient
 from oas.infra.gmail_client import WorkspaceApiClient
@@ -60,6 +71,7 @@ from oas.services.domain_prospect_service import ensure_target_domain_in_uow
 
 if TYPE_CHECKING:
     from oas.services.credential_service import CredentialService
+    from oas.services.funnel_checker_service import FunnelCheckerService
     from oas.services.memory_rag_service import MemoryRagService
 from oas.services.shared_browser_service import SharedBrowserService
 
@@ -299,6 +311,14 @@ FUNNEL_CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 
+def _canonical_site_base_url(raw_url: str) -> str:
+    """Normalize root toolbox24.org URLs to canonical https://www.toolbox24.org."""
+    clean = raw_url.strip().rstrip("/")
+    if canonical_domain(clean) == "toolbox24.org":
+        return "https://www.toolbox24.org"
+    return clean
+
+
 def _extract_github_slug(url: str) -> str | None:
     match = _GITHUB_REPO_RE.search(url)
     if not match:
@@ -336,6 +356,7 @@ class BacklinkFunnelService:
         shared_browser: SharedBrowserService | None = None,
         credential_service: CredentialService | None = None,
         memory_rag: MemoryRagService | None = None,
+        funnel_checker: FunnelCheckerService | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
@@ -354,6 +375,7 @@ class BacklinkFunnelService:
         self._shared_browser = shared_browser
         self._credentials = credential_service
         self._memory_rag = memory_rag
+        self._funnel_checker = funnel_checker
         self._otp_broker = (
             WorkspaceOtpBroker(uow_factory=uow_factory, gmail_client=gmail_client)
             if gmail_client is not None
@@ -1295,10 +1317,10 @@ class BacklinkFunnelService:
         return res
 
     async def _resolve_tool_target(self, tool_slug: str | None, kit: dict[str, Any]) -> dict[str, str]:
-        """Resolve an optional catalog tool_slug into submission target metadata, rejecting bogus slugs."""
+        """Resolve an optional indexable catalog tool_slug into canonical www submission target metadata."""
         clean_slug = (tool_slug or "").strip().strip("/").lower()
         base_name = str(kit.get("site_name") or self._settings.site_name)
-        base_url = str(kit.get("site_url") or self._settings.site_base_url).rstrip("/")
+        base_url = _canonical_site_base_url(str(kit.get("site_url") or self._settings.site_base_url))
         fallback = {
             "tool_slug": "",
             "tool_name": base_name,
@@ -1312,6 +1334,8 @@ class BacklinkFunnelService:
         if hasattr(self._catalog, "has_slug"):
             found = self._catalog.has_slug(clean_slug)
             if isinstance(found, dict):
+                if not bool(found.get("is_indexable", True)):
+                    return fallback
                 matched_title = str(found.get("title") or "").strip() or None
                 matched_url = f"{base_url}/{clean_slug}"
             elif found is False:
@@ -1319,11 +1343,16 @@ class BacklinkFunnelService:
 
         if matched_url is None and hasattr(self._catalog, "list_routes"):
             try:
-                res = await self._catalog.list_routes(q=clean_slug, limit=25, offset=0)
+                res = await self._catalog.list_routes(
+                    q=clean_slug, is_indexable=True, limit=25, offset=0
+                )
                 for item in res.get("items") or []:
-                    if str(item.get("slug") or "").strip("/").lower() == clean_slug:
+                    if (
+                        str(item.get("slug") or "").strip("/").lower() == clean_slug
+                        and bool(item.get("is_indexable", True))
+                    ):
                         matched_title = str(item.get("title") or "").strip() or None
-                        matched_url = str(item.get("url") or f"{base_url}/{clean_slug}")
+                        matched_url = f"{base_url}/{clean_slug}"
                         break
                 if matched_url is None:
                     return fallback
@@ -1340,6 +1369,84 @@ class BacklinkFunnelService:
             "tool_url": matched_url,
         }
 
+    async def _next_seed_context(self) -> tuple[str, str | None]:
+        """Rotate seed topics and canonical indexable tool_slugs across boost context, catalog, and Brand Kit."""
+        kit = await self.get_brand_kit()
+        pool: list[tuple[str, str | None]] = []
+        seen_entries: set[tuple[str, str | None]] = set()
+
+        def _add_entry(topic: str, slug: str | None) -> None:
+            t_clean = topic.strip()
+            s_clean = slug.strip().strip("/").lower() if slug else None
+            if not t_clean:
+                return
+            key = (t_clean.lower(), s_clean)
+            if key in seen_entries:
+                return
+            seen_entries.add(key)
+            pool.append((t_clean, s_clean))
+
+        # 1) Shared context boosted/keyword opportunities
+        async with self._uow_factory() as uow:
+            raw_cursor = await uow.config.get_json("backlinks:seed_cursor")
+            ctx_entries = await uow.agents.list_context_entries(
+                categories=["link_target_boost", "keyword_opportunity"], limit=20
+            )
+            indexable_slugs_lookup: set[str] = set()
+            if hasattr(self._catalog, "list_routes"):
+                try:
+                    cat_res = await self._catalog.list_routes(is_indexable=True, limit=500, offset=0)
+                    catalog_items = [
+                        it for it in (cat_res.get("items") or []) if bool(it.get("is_indexable", True))
+                    ]
+                except Exception:
+                    catalog_items = []
+            else:
+                catalog_items = []
+
+            for it in catalog_items:
+                s = str(it.get("slug") or "").strip("/").lower()
+                if s:
+                    indexable_slugs_lookup.add(s)
+
+            for ce in ctx_entries:
+                try:
+                    payload = json.loads(ce.get("payload_json") or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                for page in payload.get("pages") or []:
+                    if isinstance(page, dict) and page.get("page_url"):
+                        slug_part = str(page["page_url"]).rstrip("/").rsplit("/", 1)[-1].lower()
+                        if slug_part in indexable_slugs_lookup:
+                            _add_entry(slug_part.replace("-", " "), slug_part)
+                for kw in payload.get("keywords") or []:
+                    if isinstance(kw, dict) and kw.get("keyword"):
+                        _add_entry(str(kw["keyword"]), None)
+
+            # 2) Live indexable catalog routes
+            for it in catalog_items:
+                s = str(it.get("slug") or "").strip("/").lower()
+                title = str(it.get("title") or s.replace("-", " ").title()).strip()
+                if s:
+                    _add_entry(title, s)
+
+            # 3) Brand kit categories (root canonical URL)
+            for cat in kit.get("categories") or []:
+                if isinstance(cat, str) and cat.strip():
+                    _add_entry(cat.strip(), None)
+
+            if not pool:
+                pool.append(("online converter utilities", None))
+
+            idx = int(raw_cursor) if isinstance(raw_cursor, (int, float)) else 0
+            chosen = pool[idx % len(pool)]
+            next_idx = (idx + 1) % len(pool)
+            await uow.config.set_keys({"backlinks:seed_cursor": next_idx}, actor_id="system:seed_rotation")
+            await uow.commit()
+        return chosen
+
     async def _discover_urls(
         self,
         query: str,
@@ -1349,7 +1456,7 @@ class BacklinkFunnelService:
         seed_urls: list[str] | None = None,
         cfg: Any = None,
     ) -> list[dict[str, str]]:
-        """Discover URLs using SearchRouter and/or free unlimited browser-use Chromium browsing."""
+        """Discover URLs using Google CSE SearchRouter (never scrapes Google SERPs in Chromium)."""
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         src = (discovery_source or "auto").strip().lower()
@@ -1369,10 +1476,17 @@ class BacklinkFunnelService:
                             "provider": sr.provider,
                         }
                     )
+                if not out and not self._search.configured_providers:
+                    logger.warning("SEARCH_UNCONFIGURED", query=query)
+            except ExternalRateLimitError as exc:
+                logger.warning("SEARCH_QUOTA_EXHAUSTED", query=query, error=str(exc))
             except Exception as exc:
                 logger.warning("backlink_search_provider_failed", query=query, error=str(exc))
 
-        need_browser = src == "browser_use" or (src == "auto" and len(out) < limit)
+        safe_seeds = [
+            u for u in (seed_urls or []) if not canonical_domain(u).startswith("google.")
+        ]
+        need_browser = src == "browser_use" and bool(safe_seeds)
         browser_enabled = bool(getattr(cfg, "browser_use_enabled", self._settings.browser_use_enabled))
         if (
             need_browser
@@ -1381,8 +1495,8 @@ class BacklinkFunnelService:
             and self._browser_use.has_llm_credentials()
         ):
             b_res = await self._browser_use.discover_with_browser(
-                queries=[query],
-                seed_urls=seed_urls,
+                queries=[],
+                seed_urls=safe_seeds,
                 limit=limit,
                 enabled=browser_enabled,
                 headless=bool(getattr(cfg, "browser_use_headless", self._settings.browser_use_headless)),
@@ -1881,10 +1995,50 @@ class BacklinkFunnelService:
                     }
                 )
 
+        async with self._uow_factory() as uow:
+            existing_keys = await uow.backlinks.list_canonical_keys_for_funnel(fn.value)
+            blocked_rows, _ = await uow.target_domains.list_filtered(
+                auth_state=SiteAuthState.BLOCKED.value,
+                include_blocked=True,
+                limit=500,
+            )
+            blocked_domains = {str(d.get("domain") or "").lower() for d in blocked_rows}
+
+        filtered_curated: list[dict[str, Any]] = []
+        filtered_search: list[dict[str, Any]] = []
+        seen_batch_keys: set[str] = set()
+        for cand in candidates:
+            raw_u = str(cand.get("target_url") or "")
+            dom = canonical_domain(raw_u)
+            if not dom or dom in blocked_domains:
+                continue
+            cand_key = canonical_url_key(clean_url(raw_u))
+            if tool_slug_val:
+                cand_key = f"{cand_key}#tool={tool_slug_val}"[:510]
+            if cand_key in existing_keys or cand_key in seen_batch_keys:
+                continue
+            seen_batch_keys.add(cand_key)
+            prov = str((cand.get("payload") or {}).get("discovery_provider") or "")
+            if prov:
+                filtered_search.append(cand)
+            else:
+                filtered_curated.append(cand)
+
+        # Interleave live search hits and unsubmitted curated seeds so neither starves
+        ordered_candidates: list[dict[str, Any]] = []
+        max_len = max(len(filtered_search), len(filtered_curated))
+        for i in range(max_len):
+            if i < len(filtered_search):
+                ordered_candidates.append(filtered_search[i])
+            if i < len(filtered_curated):
+                ordered_candidates.append(filtered_curated[i])
+
         created_actions: list[dict[str, Any]] = []
         created_count = 0
-        dedup_count = 0
-        for cand in candidates[:bound_limit]:
+        dedup_count = max(0, len(candidates) - len(ordered_candidates))
+        for cand in ordered_candidates:
+            if created_count >= bound_limit:
+                break
             try:
                 res = await self.create_manual_action(
                     funnel=fn.value,
@@ -1892,7 +2046,7 @@ class BacklinkFunnelService:
                     target_url=str(cand["target_url"]),
                     payload=dict(cand.get("payload") or {}),
                     tool_slug=tool_slug_val or None,
-                    status=BacklinkActionStatus.PENDING_APPROVAL.value,
+                    status=BacklinkActionStatus.DISCOVERED.value,
                     actor_id=actor_id,
                     actor_scope=actor_scope,
                     correlation_id=correlation_id,
@@ -1948,6 +2102,11 @@ class BacklinkFunnelService:
                     BacklinkFunnel.BRAND_PROFILE.value,
                 ),
             )
+            domain_sub_90d = await uow.backlinks.count_domain_submitted_since(
+                domain, since=utcnow() - timedelta(days=90)
+            )
+            vel_phase_raw = await uow.config.get_json("backlink_velocity_phase")
+            vel_phase = str(vel_phase_raw or "week_1").strip().lower()
             td = await uow.target_domains.get_by_domain(domain)
             sess = await uow.backlink_sessions.get_latest_for_domain(domain)
 
@@ -1995,6 +2154,13 @@ class BacklinkFunnelService:
             )
         ]
         pitch_text = "\n".join(part for part in pitch_parts if part.strip())
+        cfg_rt = await self._config_service.get_runtime_config()
+        phase_caps = {
+            "week_1": min(4, cfg_rt.backlink_daily_directory_cap),
+            "week_2": min(6, cfg_rt.backlink_daily_directory_cap),
+            "week_3_plus": cfg_rt.backlink_daily_directory_cap,
+        }
+        vel_daily_cap = phase_caps.get(vel_phase, cfg_rt.backlink_daily_directory_cap)
         return PolicyContext(
             actor_id=actor_id,
             actor_scopes=actor_scopes,
@@ -2020,6 +2186,10 @@ class BacklinkFunnelService:
             backlink_is_preview=is_preview,
             backlink_is_auto_cycle=is_auto_cycle,
             backlink_approved_by=str(action.get("approved_by") or "") or None,
+            backlink_target_url=str(action.get("target_url") or ""),
+            backlink_funnel_check_status=action.get("funnel_check_status"),
+            domain_backlinks_submitted_90d=domain_sub_90d,
+            backlink_velocity_daily_cap=vel_daily_cap,
             now_local_hour=None,
         )
 
@@ -2171,6 +2341,14 @@ class BacklinkFunnelService:
         reason_str = str(res.human_reason or "").strip().lower()
         auth_confirmed = (is_completed or has_auth_milestone) and reason_str != "google_sso_login_required"
 
+        if not is_completed and (
+            is_transient_llm_error(res.error) or is_transient_llm_error(res.human_reason)
+        ):
+            raise LlmUnavailableError(
+                res.error or res.human_reason or "Browser LLM endpoint unreachable",
+                next_eligible_at=utcnow() + timedelta(minutes=30),
+            )
+
         if res.requires_reciprocal_link:
             new_status = BacklinkActionStatus.REJECTED.value
             reason_val: str | None = "reciprocal_link_required"
@@ -2186,6 +2364,14 @@ class BacklinkFunnelService:
         else:
             new_status = BacklinkActionStatus.FAILED.value
             reason_val = res.error[:80] if res.error else "execution_incomplete"
+
+        if not is_completed and (
+            is_transient_llm_error(res.error) or is_transient_llm_error(res.human_reason)
+        ):
+            raise LlmUnavailableError(
+                res.error or res.human_reason or "Browser LLM endpoint unreachable",
+                next_eligible_at=utcnow() + timedelta(minutes=30),
+            )
 
         if res.requires_reciprocal_link:
             v2.requires_reciprocal_link = True
@@ -3867,6 +4053,112 @@ class BacklinkFunnelService:
             "errors": errors,
         }
 
+    async def retry_transient_failures(
+        self,
+        *,
+        max_retries: int = 3,
+        actor_id: str = "worker:retry_transient",
+    ) -> dict[str, Any]:
+        """Re-queue transient LLM/network/timeout failures while never retrying permanent blocks or CAPTCHAs."""
+        async with self._uow_factory() as uow:
+            failed_rows, _ = await uow.backlinks.list_filtered(
+                status=BacklinkActionStatus.FAILED.value, limit=100
+            )
+            human_rows, _ = await uow.backlinks.list_filtered(
+                status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value, limit=100
+            )
+
+        permanent_markers = (
+            "captcha",
+            "turnstile",
+            "oauth_login",
+            "robots_disallowed",
+            "dead_404",
+            "manual_form_review",
+            "reciprocal_link_required",
+        )
+        retried_ids: list[int] = []
+        skipped_permanent = 0
+        now = utcnow()
+        for idx, row in enumerate([*failed_rows, *human_rows]):
+            aid = int(row["id"])
+            reason = str(row.get("needs_human_reason") or "").lower()
+            retries = int(row.get("retry_count") or 0)
+            if retries >= max_retries or any(pm in reason for pm in permanent_markers):
+                skipped_permanent += 1
+                continue
+            if not is_transient_llm_error(reason) and row.get("status") != BacklinkActionStatus.FAILED.value:
+                skipped_permanent += 1
+                continue
+            async with self._uow_factory() as uow:
+                updated = await uow.backlinks.update_fields(
+                    aid,
+                    status=BacklinkActionStatus.APPROVED.value,
+                    needs_human_reason=None,
+                    retry_count=retries + 1,
+                    approved_by=row.get("approved_by") or actor_id,
+                    approved_at=row.get("approved_at") or now,
+                )
+                await uow.backlinks.append_log(
+                    aid, {"event": "transient_retry_requeued", "retry_count": retries + 1}
+                )
+                await uow.jobs.enqueue(
+                    job_type="backlink_execute_action",
+                    payload_json=json.dumps({"action_id": aid}),
+                    priority=45,
+                    scheduled_at=now + timedelta(seconds=20 * idx),
+                    idempotency_key=f"transient_retry:{aid}:{retries + 1}",
+                )
+                await uow.outbox.emit(
+                    "ws.broadcast", {"type": "backlink_action.updated", "payload": updated}
+                )
+                await uow.commit()
+            retried_ids.append(aid)
+
+        return {
+            "retried_count": len(retried_ids),
+            "retried_ids": retried_ids,
+            "skipped_permanent": skipped_permanent,
+        }
+
+    async def build_and_send_human_digest(self) -> dict[str, Any]:
+        """Emit one consolidated daily digest of needs_human_action and pending_approval actions."""
+        async with self._uow_factory() as uow:
+            human_rows, human_total = await uow.backlinks.list_filtered(
+                status=BacklinkActionStatus.NEEDS_HUMAN_ACTION.value, limit=25
+            )
+            pending_rows, pending_total = await uow.backlinks.list_filtered(
+                status=BacklinkActionStatus.PENDING_APPROVAL.value, limit=25
+            )
+            if human_total == 0 and pending_total == 0:
+                return {"sent": False, "reason": "empty_queue", "human_total": 0, "pending_total": 0}
+
+            base = self._settings.public_base_url.rstrip("/")
+            lines: list[str] = [
+                f"Needs Human ({human_total}) | Pending Approval ({pending_total})",
+            ]
+            for r in human_rows[:10]:
+                aid = int(r["id"])
+                lines.append(
+                    f"- [HUMAN #{aid}] {r.get('target_domain')} ({r.get('needs_human_reason') or 'review'}) -> {base}/backlinks?action={aid}"
+                )
+            for r in pending_rows[:10]:
+                aid = int(r["id"])
+                lines.append(
+                    f"- [APPROVE #{aid}] {r.get('target_domain')} ({r.get('funnel')}) -> {base}/backlinks?action={aid}"
+                )
+
+            await uow.outbox.emit(
+                "telegram.alert",
+                {
+                    "severity": "info",
+                    "title": "OAS Daily Backlink Human Digest",
+                    "details": "\n".join(lines),
+                },
+            )
+            await uow.commit()
+        return {"sent": True, "human_total": human_total, "pending_total": pending_total}
+
     async def run_automation_cycle(
         self,
         *,
@@ -3883,10 +4175,18 @@ class BacklinkFunnelService:
         actor_scopes: set[str] | None = None,
         correlation_id: str = "backlink-automation",
     ) -> dict[str, Any]:
-        """Run end-to-end funnel automation: discover -> dry-run preview -> policy-gated approve -> execute."""
+        """Run end-to-end funnel automation: rotate seed -> discover -> preflight -> preview -> approve -> fan-out."""
         cfg = await self._config_service.get_runtime_config()
         scopes = actor_scopes or {"worker"}
         scope_str = ",".join(sorted(scopes))
+        eff_seed_topic = seed_topic
+        eff_tool_slug = tool_slug
+        if eff_seed_topic.strip().lower() == "auto":
+            rot_topic, rot_slug = await self._next_seed_context()
+            eff_seed_topic = rot_topic
+            if eff_tool_slug is None:
+                eff_tool_slug = rot_slug
+
         target_funnels = funnels or [
             BacklinkFunnel.BRAND_PROFILE.value,
             BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
@@ -3920,9 +4220,9 @@ class BacklinkFunnelService:
             try:
                 res = await self.discover_funnel(
                     funnel=fn_name,
-                    seed_topic=seed_topic,
+                    seed_topic=eff_seed_topic,
                     limit=limit_per_funnel,
-                    tool_slug=tool_slug,
+                    tool_slug=eff_tool_slug,
                     discovery_source=discovery_source,
                     actor_id=actor_id,
                     actor_scope=scope_str,
@@ -3940,46 +4240,72 @@ class BacklinkFunnelService:
                 for act in res.get("actions") or []:
                     aid = int(act["id"])
                     new_action_ids.append(aid)
-                    if act.get("status") == BacklinkActionStatus.PENDING_APPROVAL.value and act.get("action_type") in _BROWSER_ACTION_TYPES:
+                    if (
+                        act.get("status")
+                        in {
+                            BacklinkActionStatus.DISCOVERED.value,
+                            BacklinkActionStatus.PENDING_APPROVAL.value,
+                        }
+                        and act.get("action_type") in _BROWSER_ACTION_TYPES
+                    ):
                         new_browser_ids.append(aid)
             except Exception as exc:
                 discover_results.append({"funnel": fn_name, "error": str(exc)})
 
+        preflighted_count = 0
+        if self._funnel_checker is not None:
+            for aid in new_action_ids[: max(10, limit_per_funnel * 2)]:
+                try:
+                    await self._funnel_checker.check_funnel_preflight(aid)
+                    preflighted_count += 1
+                except Exception:
+                    continue
+
         do_preview = cfg.funnel_auto_preview_enabled if preview_new is None else bool(preview_new)
         previewed_count = 0
         preview_errors: list[dict[str, Any]] = []
+        browser_llm_unavailable = False
         if do_preview and cfg.browser_use_enabled and (
             cfg.browser_use_driver in {"human", "hermes"} or self._browser_use.is_available()
         ):
-            for aid in new_browser_ids[:limit_per_funnel]:
-                try:
-                    await self.prepare_browser_preview(
-                        aid,
-                        actor_id=actor_id,
-                        actor_scope=scope_str,
-                        actor_scopes=scopes,
-                        is_auto_cycle=True,
-                        correlation_id=correlation_id,
-                    )
-                    previewed_count += 1
-                except PolicyDeniedError:
-                    # Leave unauthenticated/unclassified sites quietly in pending_approval queue
-                    continue
-                except Exception as exc:
-                    preview_errors.append({"action_id": aid, "error": str(exc)})
+            llm_probe = await self._browser_use.probe_llm_health()
+            if not llm_probe.get("ok"):
+                browser_llm_unavailable = True
+            else:
+                for aid in new_browser_ids[:limit_per_funnel]:
+                    try:
+                        await self.prepare_browser_preview(
+                            aid,
+                            actor_id=actor_id,
+                            actor_scope=scope_str,
+                            actor_scopes=scopes,
+                            is_auto_cycle=True,
+                            correlation_id=correlation_id,
+                        )
+                        previewed_count += 1
+                    except PolicyDeniedError:
+                        continue
+                    except Exception as exc:
+                        preview_errors.append({"action_id": aid, "error": str(exc)})
 
         approved_count = 0
-        if approve_eligible or (
-            cfg.autonomy_tier.value == "full_autopilot"
-        ) or (
-            cfg.autonomy_tier.value in {"tier2", "tier3"}
-            and (cfg.funnel_auto_approve_safe_directories or cfg.auto_execute_awesome_draft_prs)
+        if (
+            approve_eligible
+            or cfg.autonomy_tier.value == "full_autopilot"
+            or (
+                cfg.autonomy_tier.value in {"tier2", "tier3"}
+                and (cfg.funnel_auto_approve_safe_directories or cfg.auto_execute_awesome_draft_prs)
+            )
         ):
+            disc_rows, _ = await self.list_actions(
+                status=BacklinkActionStatus.DISCOVERED.value,
+                limit=max(10, limit_per_funnel * 2),
+            )
             pending_rows, _ = await self.list_actions(
                 status=BacklinkActionStatus.PENDING_APPROVAL.value,
                 limit=max(10, limit_per_funnel * 3),
             )
-            for row in pending_rows:
+            for row in [*disc_rows, *pending_rows]:
                 try:
                     await self.approve_action(
                         int(row["id"]),
@@ -4003,27 +4329,33 @@ class BacklinkFunnelService:
                 status=BacklinkActionStatus.APPROVED.value,
                 limit=max(5, limit_per_funnel * 2),
             )
-            for row in approved_rows[: max(5, limit_per_funnel)]:
-                aid = int(row["id"])
-                try:
-                    await self.execute_action(
-                        aid,
-                        actor_id=actor_id,
-                        actor_scopes=scopes,
-                        is_auto_cycle=True,
-                        correlation_id=correlation_id,
-                    )
-                    executed_count += 1
-                except PolicyDeniedError:
-                    continue
-                except Exception as exc:
-                    exec_errors.append({"action_id": aid, "error": str(exc)})
+            now_exec = utcnow()
+            day_slot = now_exec.strftime("%Y%m%d")
+            async with self._uow_factory() as uow:
+                for idx, row in enumerate(approved_rows[: max(5, limit_per_funnel)]):
+                    aid = int(row["id"])
+                    try:
+                        await uow.jobs.enqueue(
+                            job_type="backlink_execute_action",
+                            payload_json=json.dumps({"action_id": aid}),
+                            priority=45,
+                            scheduled_at=now_exec + timedelta(seconds=15 * idx),
+                            idempotency_key=f"auto_exec:{aid}:{day_slot}",
+                        )
+                        executed_count += 1
+                    except Exception as exc:
+                        exec_errors.append({"action_id": aid, "error": str(exc)})
+                await uow.commit()
 
         return {
             "funnels": target_funnels,
+            "seed_topic": eff_seed_topic,
+            "tool_slug": eff_tool_slug,
             "discovered_created": discovered_total,
             "deduplicated": dedup_total,
+            "preflighted": preflighted_count,
             "previewed": previewed_count,
+            "browser_llm_unavailable": browser_llm_unavailable,
             "approved": approved_count,
             "executed": executed_count,
             "retried": retried_summary,

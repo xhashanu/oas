@@ -42,6 +42,7 @@ from oas.infra.workspace_ops_sync import WorkspaceOpsSyncClient
 from oas.services.analytics_service import AnalyticsService
 from oas.services.auth_service import AuthService
 from oas.services.backlink_funnel_service import BacklinkFunnelService
+from oas.services.backup_service import BackupService
 from oas.services.closed_loop_service import ClosedLoopService
 from oas.services.config_service import ConfigService
 from oas.services.credential_service import CredentialService
@@ -70,6 +71,7 @@ from oas.services.sync_guard import SyncGuard
 from oas.services.system_update_service import SystemUpdateService
 from oas.services.tool_orchestration_service import ToolPageOrchestrationService
 from oas.services.updater_service import UpdaterService
+from oas.services.watchdog_service import WatchdogService
 from oas.services.workspace_service import WorkspaceService
 from oas.services.workspace_sync_service import WorkspaceSyncService
 
@@ -138,6 +140,8 @@ class ServiceContainer:
     toolbox24_db: Toolbox24DbApiClient
     oas_db_accessor: OasDbToolAccessor
     closed_loop: ClosedLoopService
+    backup: BackupService
+    watchdog: WatchdogService
 
     async def close(self) -> None:
         await self.cdp_browser.close_all()
@@ -334,6 +338,13 @@ def build_container(
         credential_service=credential_svc,
         shared_browser=shared_browser_svc,
     )
+    funnel_checker_svc = FunnelCheckerService(
+        uow_factory=uow_factory,
+        http_client=safe_http,
+        politeness=discovery_politeness,
+        shared_context=shared_context_svc,
+        memory_rag=memory_rag_svc,
+    )
     backlinks_svc = BacklinkFunnelService(
         settings=cfg,
         uow_factory=uow_factory,
@@ -351,6 +362,7 @@ def build_container(
         shared_browser=shared_browser_svc,
         credential_service=credential_svc,
         memory_rag=memory_rag_svc,
+        funnel_checker=funnel_checker_svc,
     )
     draft_svc = DraftService(
         settings=cfg,
@@ -453,14 +465,17 @@ def build_container(
         spa_renderer=spa_renderer,
         lychee=lychee_adapter,
         browser_use=browser_use_adapter,
+        search_router=search_router,
+    )
+    backup_svc = BackupService(settings=cfg)
+    watchdog_svc = WatchdogService(
+        settings=cfg,
+        uow_factory=uow_factory,
+        config_service=config_svc,
+        browser_use=browser_use_adapter,
+        search_router=search_router,
     )
     system_updates_svc = SystemUpdateService(uow_factory=uow_factory)
-    funnel_checker_svc = FunnelCheckerService(
-        uow_factory=uow_factory,
-        http_client=safe_http,
-        shared_context=shared_context_svc,
-        memory_rag=memory_rag_svc,
-    )
     closed_loop_svc = ClosedLoopService(
         uow_factory=uow_factory,
         memory_rag=memory_rag_svc,
@@ -546,6 +561,8 @@ def build_container(
         toolbox24_db=toolbox24_db_client,
         oas_db_accessor=oas_db_accessor,
         closed_loop=closed_loop_svc,
+        backup=backup_svc,
+        watchdog=watchdog_svc,
     )
     orchestrator_svc._container = container
     reporting_svc._orchestrator = orchestrator_svc

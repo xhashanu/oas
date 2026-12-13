@@ -147,7 +147,7 @@ async def test_workspace_otp_broker_account_resolution_and_spam_safe_polling(
         max_polls=10,
         max_hits=2,
     ) as (broker_url, bearer_token, session):
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             # Unauthorized token rejected
             bad = await client.post(
                 broker_url,

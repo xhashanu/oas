@@ -16,6 +16,7 @@ from oas.infra.browser_use_adapter import BrowserUseAdapter
 from oas.infra.lychee_adapter import LycheeAdapter
 from oas.infra.pagespeed_client import PageSpeedClient
 from oas.infra.redis_client import EventBusClient
+from oas.infra.search_providers import SearchRouter
 from oas.infra.site_adapters.base import SiteCatalogAdapter
 from oas.infra.spa_renderer import SpaRenderer
 from oas.services.config_service import ConfigService
@@ -36,6 +37,7 @@ class HealthService:
         spa_renderer: SpaRenderer | None = None,
         lychee: LycheeAdapter | None = None,
         browser_use: BrowserUseAdapter | None = None,
+        search_router: SearchRouter | None = None,
     ) -> None:
         self._settings = settings
         self._uow_factory = uow_factory
@@ -46,6 +48,7 @@ class HealthService:
         self._spa = spa_renderer
         self._lychee = lychee
         self._browser_use = browser_use
+        self._search = search_router
 
     async def readiness(self, *, probe_external_catalog: bool = True) -> tuple[bool, dict[str, Any]]:
         """Execute live dependency probes; returns (is_ready, payload)."""
@@ -55,6 +58,8 @@ class HealthService:
         job_counts: dict[str, int] = {}
         pending_drafts = 0
         unhandled_replies = 0
+        undelivered_alerts_count = 0
+        scheduler_alive = False
         workspace_summary: list[dict[str, Any]] = []
 
         try:
@@ -64,6 +69,13 @@ class HealthService:
                 await uow.session.execute(text("SELECT 1 FROM agent_task_cycles LIMIT 0"))
                 db_ok = True
                 active_workers = await uow.workers.list_active(stale_after_seconds=90)
+                sched_workers = await uow.workers.list_active(stale_after_seconds=300)
+                scheduler_alive = any(
+                    str(w.get("worker_id") or "").startswith("scheduler-") for w in sched_workers
+                )
+                undelivered_raw = await uow.config.get_json("alerts:undelivered")
+                if isinstance(undelivered_raw, list):
+                    undelivered_alerts_count = len(undelivered_raw)
                 job_counts = await uow.jobs.count_by_status()
                 pending_drafts = await uow.drafts.count_pending()
                 unhandled_replies = await uow.replies.count_unhandled()
@@ -111,6 +123,11 @@ class HealthService:
             if self._browser_use is not None
             else {"configured": False, "provider": "unconfigured", "model": "", "source": "unconfigured"}
         )
+        browser_llm_probe = (
+            await self._browser_use.probe_llm_health()
+            if self._browser_use is not None
+            else {"ok": False}
+        )
         lychee_bin = (
             self._lychee.resolve_binary()
             if self._lychee is not None
@@ -144,6 +161,11 @@ class HealthService:
                 "redis": redis_status,
                 "catalog": catalog_status,
                 "active_workers": len(active_workers),
+                "scheduler_alive": scheduler_alive,
+                "search_providers": (
+                    self._search.configured_providers if self._search is not None else []
+                ),
+                "undelivered_alerts_count": undelivered_alerts_count,
                 "telegram_alerts": "configured" if self._settings.telegram_bot_token else "disabled",
                 "playwright_spa": "available" if spa_available else "not_installed",
                 "browser_use": {
@@ -154,6 +176,7 @@ class HealthService:
                     "provider": browser_llm_info.get("provider"),
                     "model": browser_llm_info.get("model"),
                     "llm_configured": bool(browser_llm_info.get("configured")),
+                    "llm_reachable": bool(browser_llm_probe.get("ok")),
                     "llm_source": browser_llm_info.get("source"),
                     "shared_browser_enabled": self._settings.shared_browser_enabled,
                 },

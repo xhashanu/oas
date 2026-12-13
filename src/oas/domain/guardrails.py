@@ -285,6 +285,22 @@ class GuardrailPolicyEngine:
                 and ctx.email_is_catch_all is not True
                 and ctx.deliverability_score >= cfg.min_guess_deliverability_score
             ):
+                if not ctx.email_verifier_api_configured:
+                    min_no_key_score = max(cfg.min_guess_deliverability_score, 0.80)
+                    dom_low = (ctx.target_domain or "").strip().lower()
+                    if (
+                        ctx.email_is_catch_all is not False
+                        or ctx.deliverability_score < min_no_key_score
+                        or (dom_low and not dom_low.endswith((".edu", ".org")))
+                    ):
+                        return PolicyDecision(
+                            allowed=False,
+                            code="EMAIL_NOT_VERIFIED",
+                            reason=(
+                                "Without Tier 2 verifier keys, mailto guess requires non-catch-all MX, "
+                                f"score >= {min_no_key_score:.2f}, and .edu/.org domain"
+                            ),
+                        )
                 return PolicyDecision(
                     allowed=True,
                     code="OK",
@@ -610,6 +626,62 @@ class GuardrailPolicyEngine:
         return PolicyDecision(allowed=True, code="OK", reason="Backlink browser preview allowed")
 
     @classmethod
+    def _eval_backlink_domain_quality(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
+        """Enforce HTTPS, non-blocked domain/preflight, 90-day domain cap, and velocity ramp for auto approvals."""
+        if not ctx.backlink_is_auto_cycle:
+            return PolicyDecision(allowed=True, code="OK", reason="Manual approval skips auto quality gate")
+
+        target_url = (ctx.backlink_target_url or "").strip().lower()
+        if target_url and not target_url.startswith("https://"):
+            return PolicyDecision(
+                allowed=False,
+                code="BACKLINK_HTTPS_REQUIRED",
+                reason="Autonomous backlink approvals require HTTPS target URLs",
+            )
+
+        if str(ctx.domain_auth_state or "") == SiteAuthState.BLOCKED.value:
+            return PolicyDecision(
+                allowed=False,
+                code="DOMAIN_BLOCKED",
+                reason=f"Domain '{ctx.target_domain}' is blocked",
+            )
+
+        if ctx.backlink_funnel_check_status in {"dead_404", "robots_disallowed", "toxic_link_farm"}:
+            return PolicyDecision(
+                allowed=False,
+                code="BACKLINK_PREFLIGHT_REJECTED",
+                reason=f"Action failed Sentinel preflight ({ctx.backlink_funnel_check_status})",
+            )
+
+        dom_clean = (ctx.target_domain or "").strip().lower()
+        if ctx.domain_backlinks_submitted_90d >= 1 and dom_clean != "github.com":
+            return PolicyDecision(
+                allowed=False,
+                code="BACKLINK_DOMAIN_COOLDOWN_90D",
+                reason=f"Domain '{ctx.target_domain}' already received a submission within 90 days",
+            )
+
+        if ctx.backlink_funnel in {
+            BacklinkFunnel.DIRECTORY_LAUNCHPAD.value,
+            BacklinkFunnel.BRAND_PROFILE.value,
+        }:
+            eff_cap = (
+                ctx.backlink_velocity_daily_cap
+                if ctx.backlink_velocity_daily_cap is not None
+                else cfg.backlink_daily_directory_cap
+            )
+            if ctx.backlink_directory_used_today >= eff_cap:
+                return PolicyDecision(
+                    allowed=False,
+                    code="BACKLINK_DAILY_VELOCITY_CAP",
+                    reason=(
+                        f"Autonomous directory/profile velocity cap ({ctx.backlink_directory_used_today}/{eff_cap}) reached"
+                    ),
+                )
+
+        return PolicyDecision(allowed=True, code="OK", reason="Backlink domain quality gate passed")
+
+    @classmethod
     def _eval_backlink_approve(cls, ctx: PolicyContext, cfg: RuntimeConfig) -> PolicyDecision:
         has_owner_scope = cls._is_owner_actor(ctx)
         tier2_auto_pr = (
@@ -667,6 +739,10 @@ class GuardrailPolicyEngine:
                 code="INVALID_BACKLINK_ACTION_STATE",
                 reason=f"Action status '{ctx.backlink_action_status}' cannot be approved",
             )
+
+        quality_dec = cls._eval_backlink_domain_quality(ctx, cfg)
+        if not quality_dec.allowed:
+            return quality_dec
 
         return cls._eval_backlink_content_safety(ctx)
 

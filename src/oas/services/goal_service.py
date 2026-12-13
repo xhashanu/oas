@@ -41,6 +41,10 @@ AUTOMATED_METRIC_KEYS = frozenset(
         "outreach.wins_30d",
         "engineering.bugs_resolved_7d",
         "engineering.prs_merged_7d",
+        "backlinks.submitted_7d",
+        "backlinks.verified_live_30d",
+        "backlinks_submitted_weekly",
+        "backlinks_verified_live_monthly",
     }
 )
 
@@ -251,6 +255,12 @@ class GoalService:
             return float(await uow.bugs.count_resolved_since(now_utc - timedelta(days=7)))
         if metric_key == "engineering.prs_merged_7d":
             return float(await uow.prs.count_merged_since(now_utc - timedelta(days=7)))
+        if metric_key in {"backlinks.submitted_7d", "backlinks_submitted_weekly"}:
+            return float(await uow.backlinks.count_submitted_since(since=now_utc - timedelta(days=7)))
+        if metric_key in {"backlinks.verified_live_30d", "backlinks_verified_live_monthly"}:
+            sb = await uow.backlinks.get_scoreboard_metrics(now=now_utc)
+            w30 = (sb.get("windows") or {}).get("30d") or {}
+            return float(w30.get("verified_live") or 0)
 
         return 0.0
 

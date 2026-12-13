@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -383,6 +384,7 @@ def build_scrubbed_subprocess_env(
     if py_paths:
         scrubbed["PYTHONPATH"] = os.pathsep.join(py_paths)
 
+    scrubbed["BU_CAPTCHA_SOLVER"] = "off"
     norm = provider.strip().lower()
     if norm == "gemini":
         if llm_api_key:
@@ -404,6 +406,29 @@ def build_scrubbed_subprocess_env(
     return scrubbed
 
 
+_TRANSIENT_LLM_MARKERS = (
+    "modelconnectionerror",
+    "connectionrefusederror",
+    "winerror 1225",
+    "apiconnectionerror",
+    "apitimeouterror",
+    "readtimeout",
+    "connecttimeout",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "temporarily unavailable",
+)
+
+
+def is_transient_llm_error(message: str | None) -> bool:
+    """Return True when an error string indicates an upstream LLM outage/timeout."""
+    low = (message or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _TRANSIENT_LLM_MARKERS)
+
+
 class BrowserUseAdapter:
     """Executes browser-use==1.0.12 LLM agent browsing in an isolated subprocess with SSRF guards."""
 
@@ -420,6 +445,7 @@ class BrowserUseAdapter:
         self._semaphore = asyncio.Semaphore(1)
         self._handoff_semaphore = asyncio.Semaphore(1)
         self._handoff_sessions: dict[int, _InteractiveHandoffSession] = {}
+        self._llm_probe_cache: tuple[float, dict[str, Any]] | None = None
         ensure_vendor_sys_path()
 
     @staticmethod
@@ -448,6 +474,79 @@ class BrowserUseAdapter:
     def has_llm_credentials(self, provider: str | None = None) -> bool:
         """Return True if the active .env LLM configuration has valid credentials (or local Ollama)."""
         return resolve_browser_llm_config(self._settings, provider_override=provider).configured
+
+    async def probe_llm_health(
+        self, *, ttl_seconds: int = 300, force: bool = False
+    ) -> dict[str, Any]:
+        """Cached reachability check for the configured browser-use LLM endpoint."""
+        now_m = time.monotonic()
+        if not force and self._llm_probe_cache is not None:
+            cached_at, cached_res = self._llm_probe_cache
+            if (now_m - cached_at) < max(5, ttl_seconds):
+                return dict(cached_res)
+
+        resolved = resolve_browser_llm_config(self._settings)
+        if not resolved.configured:
+            res: dict[str, Any] = {
+                "ok": False,
+                "provider": resolved.provider,
+                "model": resolved.model,
+                "reason": resolved.error or "unconfigured",
+            }
+            self._llm_probe_cache = (now_m, res)
+            return res
+
+        if resolved.provider in {"openai", "ollama"} and resolved.base_url:
+            base = resolved.base_url.rstrip("/")
+            probe_url = f"{base}/api/tags" if resolved.provider == "ollama" else f"{base}/models"
+            is_local = any(tok in probe_url.lower() for tok in ("127.0.0.1", "localhost", "::1"))
+            headers: dict[str, str] = {}
+            if resolved.api_key:
+                headers["Authorization"] = f"Bearer {resolved.api_key}"
+            try:
+                async with httpx.AsyncClient(
+                    timeout=8.0, trust_env=not is_local
+                ) as client:
+                    resp = await client.get(probe_url, headers=headers)
+                if resp.status_code in {401, 403}:
+                    res = {
+                        "ok": False,
+                        "provider": resolved.provider,
+                        "model": resolved.model,
+                        "reason": f"http_{resp.status_code}_auth_failed",
+                    }
+                elif resp.status_code >= 500:
+                    res = {
+                        "ok": False,
+                        "provider": resolved.provider,
+                        "model": resolved.model,
+                        "reason": f"http_{resp.status_code}_upstream_error",
+                    }
+                else:
+                    res = {
+                        "ok": True,
+                        "provider": resolved.provider,
+                        "model": resolved.model,
+                        "checked": "http_probe",
+                    }
+            except Exception as exc:
+                res = {
+                    "ok": False,
+                    "provider": resolved.provider,
+                    "model": resolved.model,
+                    "reason": f"{type(exc).__name__}: {str(exc)[:140]}",
+                }
+            self._llm_probe_cache = (now_m, res)
+            return res
+
+        res = {
+            "ok": True,
+            "provider": resolved.provider,
+            "model": resolved.model,
+            "checked": "config_only",
+        }
+        self._llm_probe_cache = (now_m, res)
+        return res
 
     def is_interactive_handoff_available(self) -> bool:
         """Return True when interactive headful handoff is permitted AND a local GUI display exists."""
@@ -1557,6 +1656,8 @@ class BrowserUseAdapter:
         for raw_u in seed_urls or []:
             try:
                 safe_u = await self._validate_safe_target(raw_u)
+                if canonical_domain(safe_u).startswith("google."):
+                    continue
                 safe_seeds.append(safe_u)
             except SSRFBlockedError:
                 continue
@@ -1566,7 +1667,7 @@ class BrowserUseAdapter:
         )
         spec: dict[str, Any] = {
             "action": "agent_discover",
-            "queries": [str(q).strip() for q in (queries or []) if str(q).strip()],
+            "queries": [],
             "seed_urls": safe_seeds,
             "limit": max(1, min(30, limit)),
             "exclude_domain": (exclude_domain or self._settings.site_domain).strip().lower(),

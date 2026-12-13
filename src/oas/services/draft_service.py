@@ -750,6 +750,11 @@ class DraftService:
                     email_mx_provider=draft.get("email_mx_provider"),
                     email_is_catch_all=draft.get("email_is_catch_all"),
                     deliverability_score=float(draft.get("deliverability_score") or 0.0),
+                    email_verifier_api_configured=bool(
+                        self._settings.reoon_api_key
+                        or self._settings.zerobounce_api_key
+                        or self._settings.emailverify_api_key
+                    ),
                 ),
                 cfg,
             )
