@@ -56,6 +56,12 @@ class IngestMemoryRequest(BaseModel):
     importance: int = Field(default=10, ge=1, le=10)
 
 
+class LogOfficeReportRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
+    send_telegram: bool = False
+    capture_snapshot: bool = True
+
+
 @router.get("/office")
 async def get_office_room_state(
     request: Request,
@@ -72,6 +78,7 @@ async def get_office_room_state(
         cycles = await uow.agents.list_cycles(limit=40)
         cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
     digest = await c.orchestrator.get_authority_digest()
+    brief_report = await c.reporting.get_office_brief_report(log_limit=10)
     return {
         "agents": profiles,
         "tasks": tasks,
@@ -80,6 +87,7 @@ async def get_office_room_state(
         "cycles": cycles,
         "cycle_scorecard": cycle_scorecard,
         "ceo_pace": digest.get("growth_ceo_pace"),
+        "brief_report": brief_report,
         "usage": {
             "global": usage_global,
             "by_agent": usage_by_agent,
@@ -88,6 +96,36 @@ async def get_office_room_state(
             "llm_configured": c.llm_gateway.configured,
         },
     }
+
+
+@router.get("/report")
+async def get_office_brief_report(
+    request: Request,
+    limit: int = 10,
+    _principal: Principal = Depends(require_scope("dashboard:read")),
+) -> dict[str, Any]:
+    c = get_container(request)
+    return await c.reporting.get_office_brief_report(log_limit=max(1, min(limit, 50)))
+
+
+@router.post("/report")
+async def log_office_brief_report(
+    request: Request,
+    body: LogOfficeReportRequest | None = None,
+    principal: Principal = Depends(require_scope("dashboard:write")),
+    corr_id: str = Depends(get_correlation_id),
+) -> dict[str, Any]:
+    _ensure_not_mcp_agent(principal)
+    c = get_container(request)
+    req = body or LogOfficeReportRequest()
+    return await c.reporting.log_office_brief_report(
+        note=req.note,
+        send_telegram=req.send_telegram,
+        capture_snapshot=req.capture_snapshot,
+        actor_id=principal.sub,
+        actor_scope=",".join(sorted(principal.scopes)),
+        correlation_id=corr_id,
+    )
 
 
 @router.get("/digest")

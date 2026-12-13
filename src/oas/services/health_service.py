@@ -61,6 +61,7 @@ class HealthService:
             since_24h = utcnow() - timedelta(hours=24)
             async with self._uow_factory() as uow:
                 await uow.session.execute(text("SELECT 1"))
+                await uow.session.execute(text("SELECT 1 FROM agent_task_cycles LIMIT 0"))
                 db_ok = True
                 active_workers = await uow.workers.list_active(stale_after_seconds=90)
                 job_counts = await uow.jobs.count_by_status()

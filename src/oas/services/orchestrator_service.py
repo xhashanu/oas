@@ -13,7 +13,13 @@ from oas.agents.tool_registry import get_tools_for_agent
 from oas.db.models import utcnow
 from oas.db.uow import UoWFactory
 from oas.domain.enums import AccountRole, AutonomyTier, BacklinkFunnel, SiteAuthState
-from oas.domain.errors import ConflictError
+from oas.domain.errors import (
+    BrowserBusyHumanError,
+    ConflictError,
+    ProxyUnreachableError,
+    QuietHoursError,
+    TabBudgetExhaustedError,
+)
 from oas.infra.llm_gateway import LlmGateway
 from oas.observability import get_logger
 from oas.services.closed_loop_service import ClosedLoopService
@@ -814,97 +820,124 @@ class OrchestratorService:
                     output = {"skipped": True, "reason": "no_action_id"}
                 else:
                     aid = int(input_data["action_id"])
-                    cycle = await _start_tracked_cycle(
-                        channel="offpage_seo",
-                        entity_type="backlink_action",
-                        entity_id=str(aid),
-                        aimed_result={"live_backlink_or_moderation": True},
-                    )
-                    pre = await self._funnel_checker.check_funnel_preflight(aid)
-                    pre_status = str(pre.get("funnel_check_status") or "")
-                    if pre_status in {"dead_404", "blocked"}:
-                        output = {"skipped": True, "reason": f"preflight_{pre_status}", "preflight": pre}
-                        if self._closed_loop is not None and cycle and cycle.get("id"):
-                            await self._closed_loop.record_gained_result(
-                                int(cycle["id"]),
-                                gained_result=output,
-                                drawback={"reason_code": f"preflight_{pre_status}", "blocking_factor": pre_status},
-                                immediate_failure=True,
-                            )
+                    async with self._uow_factory() as uow:
+                        current_act = await uow.backlinks.get_by_id(aid)
+                    if current_act is not None and current_act.get("status") in {
+                        "submitted",
+                        "verified_live",
+                        "needs_human_action",
+                        "rejected",
+                    }:
+                        output = {
+                            "skipped": True,
+                            "reason": f"action_already_{current_act.get('status')}",
+                            "action_id": aid,
+                        }
                     else:
-                        exec_res = await self._container.backlinks.execute_action(
-                            aid,
-                            actor_id="agent:navigator",
-                            actor_scopes={"worker"},
-                            correlation_id=f"task-{task_id}",
+                        cycle = await _start_tracked_cycle(
+                            channel="offpage_seo",
+                            entity_type="backlink_action",
+                            entity_id=str(aid),
+                            aimed_result={"live_backlink_or_moderation": True},
                         )
-                        post_res = None
-                        if isinstance(exec_res, dict) and exec_res.get("status") == "submitted":
-                            post_res = await self._funnel_checker.verify_live_backlink_dom(aid)
-                        output = {"execution": exec_res, "post_verify": post_res}
-                        if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
-                            st = str(exec_res.get("status") or "")
-                            await self._closed_loop.record_gained_result(
-                                int(cycle["id"]),
-                                gained_result={
-                                    "status": st,
-                                    "result_url": exec_res.get("result_url"),
-                                    "cost_usd": exec_res.get("cost_usd", 0.0),
-                                    "post_verify": post_res,
-                                },
-                                needs_human_browser=(st == "needs_human_action"),
-                                immediate_failure=(st == "failed"),
-                                delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                        pre = await self._funnel_checker.check_funnel_preflight(aid)
+                        pre_status = str(pre.get("funnel_check_status") or "")
+                        if pre_status in {"dead_404", "blocked"}:
+                            output = {"skipped": True, "reason": f"preflight_{pre_status}", "preflight": pre}
+                            if self._closed_loop is not None and cycle and cycle.get("id"):
+                                await self._closed_loop.record_gained_result(
+                                    int(cycle["id"]),
+                                    gained_result=output,
+                                    drawback={"reason_code": f"preflight_{pre_status}", "blocking_factor": pre_status},
+                                    immediate_failure=True,
+                                )
+                        else:
+                            exec_res = await self._container.backlinks.execute_action(
+                                aid,
+                                actor_id="agent:navigator",
+                                actor_scopes={"worker"},
+                                correlation_id=f"task-{task_id}",
                             )
+                            post_res = None
+                            if isinstance(exec_res, dict) and exec_res.get("status") == "submitted":
+                                post_res = await self._funnel_checker.verify_live_backlink_dom(aid)
+                            output = {"execution": exec_res, "post_verify": post_res}
+                            if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
+                                st = str(exec_res.get("status") or "")
+                                await self._closed_loop.record_gained_result(
+                                    int(cycle["id"]),
+                                    gained_result={
+                                        "status": st,
+                                        "result_url": exec_res.get("result_url"),
+                                        "cost_usd": exec_res.get("cost_usd", 0.0),
+                                        "post_verify": post_res,
+                                    },
+                                    needs_human_browser=(st == "needs_human_action"),
+                                    immediate_failure=(st == "failed"),
+                                    delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                                )
 
             elif slug == "forge" and self._container is not None:
                 executor = AgentToolExecutor(self._container)
                 if input_data.get("action_id"):
                     aid = int(input_data["action_id"])
                     fn = str(input_data.get("funnel") or "github_awesome")
-                    # Enforce Forge daily/weekly caps + (funnel, target_url) safety
                     async with self._uow_factory() as uow:
+                        current_act = await uow.backlinks.get_by_id(aid)
                         all_acts, _ = await uow.backlinks.list_filtered(funnel=fn, limit=200)
-                    now_utc = utcnow()
-                    day_ago = now_utc - timedelta(hours=24)
-                    week_ago = now_utc - timedelta(days=7)
-                    sub_24h = sum(
-                        1 for a in all_acts
-                        if a.get("submitted_at") is not None and a["submitted_at"] >= day_ago
-                    )
-                    sub_7d = sum(
-                        1 for a in all_acts
-                        if a.get("submitted_at") is not None and a["submitted_at"] >= week_ago
-                    )
-                    cap_hit = (
-                        (fn == "github_awesome" and sub_24h >= 3)
-                        or (fn == "syndication_reclaim" and sub_24h >= 2)
-                        or (fn == "dataset_magnet" and sub_7d >= 1)
-                    )
-                    if cap_hit:
-                        output = {"skipped": True, "reason": f"forge_rate_cap_reached:{fn}"}
+                    if current_act is not None and current_act.get("status") in {
+                        "submitted",
+                        "verified_live",
+                        "needs_human_action",
+                        "rejected",
+                    }:
+                        output = {
+                            "skipped": True,
+                            "reason": f"action_already_{current_act.get('status')}",
+                            "action_id": aid,
+                        }
                     else:
-                        cycle = await _start_tracked_cycle(
-                            channel="offpage_seo",
-                            entity_type="backlink_action",
-                            entity_id=str(aid),
-                            aimed_result={"funnel": fn, "live_backlink": True},
+                        # Enforce Forge daily/weekly caps + (funnel, target_url) safety
+                        now_utc = utcnow()
+                        day_ago = now_utc - timedelta(hours=24)
+                        week_ago = now_utc - timedelta(days=7)
+                        sub_24h = sum(
+                            1 for a in all_acts
+                            if a.get("submitted_at") is not None and a["submitted_at"] >= day_ago
                         )
-                        exec_res = await self._container.backlinks.execute_action(
-                            aid,
-                            actor_id="agent:forge",
-                            actor_scopes={"worker"},
-                            correlation_id=f"task-{task_id}",
+                        sub_7d = sum(
+                            1 for a in all_acts
+                            if a.get("submitted_at") is not None and a["submitted_at"] >= week_ago
                         )
-                        output = {"funnel": fn, "execution": exec_res}
-                        if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
-                            st = str(exec_res.get("status") or "")
-                            await self._closed_loop.record_gained_result(
-                                int(cycle["id"]),
-                                gained_result={"status": st, "result_url": exec_res.get("result_url")},
-                                immediate_failure=(st == "failed"),
-                                delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                        cap_hit = (
+                            (fn == "github_awesome" and sub_24h >= 3)
+                            or (fn == "syndication_reclaim" and sub_24h >= 2)
+                            or (fn == "dataset_magnet" and sub_7d >= 1)
+                        )
+                        if cap_hit:
+                            output = {"skipped": True, "reason": f"forge_rate_cap_reached:{fn}"}
+                        else:
+                            cycle = await _start_tracked_cycle(
+                                channel="offpage_seo",
+                                entity_type="backlink_action",
+                                entity_id=str(aid),
+                                aimed_result={"funnel": fn, "live_backlink": True},
                             )
+                            exec_res = await self._container.backlinks.execute_action(
+                                aid,
+                                actor_id="agent:forge",
+                                actor_scopes={"worker"},
+                                correlation_id=f"task-{task_id}",
+                            )
+                            output = {"funnel": fn, "execution": exec_res}
+                            if self._closed_loop is not None and cycle and cycle.get("id") and isinstance(exec_res, dict):
+                                st = str(exec_res.get("status") or "")
+                                await self._closed_loop.record_gained_result(
+                                    int(cycle["id"]),
+                                    gained_result={"status": st, "result_url": exec_res.get("result_url")},
+                                    immediate_failure=(st == "failed"),
+                                    delayed_days=3 if st in {"submitted", "verified_live"} else None,
+                                )
                 else:
                     async with self._uow_factory() as uow:
                         audits = await uow.seo_audits.list_filtered(has_critical=True, limit=3)
@@ -1339,6 +1372,13 @@ class OrchestratorService:
                 )
                 await uow.commit()
             return updated or {"id": task_id, "status": "completed"}
+        except (QuietHoursError, BrowserBusyHumanError, TabBudgetExhaustedError, ProxyUnreachableError) as exc:
+            async with self._uow_factory() as uow:
+                await uow.agents.update_task_status(
+                    task_id, status="queued", error_message=f"Deferred: {exc}"[:500]
+                )
+                await uow.commit()
+            raise
         except Exception as exc:
             async with self._uow_factory() as uow:
                 await uow.agents.update_task_status(

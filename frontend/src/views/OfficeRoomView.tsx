@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Brain, Play, RefreshCw, RotateCcw, Send, Trash2, TrendingUp, Users } from "lucide-react";
+import { Bot, Brain, FileText, Play, RefreshCw, RotateCcw, Send, Trash2, TrendingUp, Users } from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
@@ -12,6 +14,7 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Layout, LayoutContent, LayoutHeader } from "@astryxdesign/core/Layout";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Section } from "@astryxdesign/core/Section";
 import { Selector } from "@astryxdesign/core/Selector";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import {
@@ -30,10 +33,12 @@ import {
   AgentProfileItem,
   AgentTaskCycleItem,
   api,
+  OfficeBriefReport,
+  OfficeBriefReportLogItem,
   OfficeRoomStateResponse,
 } from "../api/client";
 import { AgentSoulModal } from "../components/AgentSoulModal";
-import { LoadingState } from "../components/ui";
+import { formatTime, LoadingState } from "../components/ui";
 
 const STATUS_BADGE_VARIANT: Record<string, "neutral" | "info" | "success" | "warning" | "error"> = {
   idle: "neutral",
@@ -80,6 +85,11 @@ export function OfficeRoomView({
   const [evaluatingLoops, setEvaluatingLoops] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<number | null>(null);
   const [sendingBrief, setSendingBrief] = useState(false);
+  const [loggingReport, setLoggingReport] = useState(false);
+  const [reportNote, setReportNote] = useState("");
+  const [sendReportTelegram, setSendReportTelegram] = useState(false);
+  const [showFullReportMd, setShowFullReportMd] = useState(false);
+  const [selectedLoggedReport, setSelectedLoggedReport] = useState<OfficeBriefReportLogItem | null>(null);
 
   const [meetingTopic, setMeetingTopic] = useState("");
   const [activeMeeting, setActiveMeeting] = useState<AgentMeetingDetail | null>(null);
@@ -228,6 +238,34 @@ export function OfficeRoomView({
     }
   }
 
+  async function handleLogReport() {
+    setLoggingReport(true);
+    try {
+      const trimmedNote = reportNote.trim();
+      const res = await api.logOfficeReport({
+        note: trimmedNote || undefined,
+        send_telegram: sendReportTelegram,
+        capture_snapshot: true,
+      });
+      setState((prev) => (prev ? { ...prev, brief_report: res.brief_report } : prev));
+      setReportNote("");
+      const extras = [
+        res.snapshot_saved ? "snapshot saved" : null,
+        res.telegram_sent ? "Telegram sent" : null,
+      ].filter(Boolean);
+      onNotify(
+        extras.length > 0
+          ? `Logged Office Brief Report (${extras.join(", ")})`
+          : "Logged Office Brief Report"
+      );
+      await loadOffice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to log brief report", "error");
+    } finally {
+      setLoggingReport(false);
+    }
+  }
+
   if (loading && !state) {
     return <LoadingState text="Loading OAS Office Room..." />;
   }
@@ -243,6 +281,63 @@ export function OfficeRoomView({
     100,
     Math.round(((usageGlobal?.total_tokens ?? 0) / Math.max(1, budgetTokens)) * 100)
   );
+
+  const failedTasks = (state?.tasks ?? []).filter((t) => t.status === "failed");
+  const fallbackBriefReport: OfficeBriefReport = {
+    generated_at: new Date().toISOString(),
+    headline: `MAU ${mauCurrent.toLocaleString()}/${mauTarget.toLocaleString()} · ${(state?.agents ?? []).length} agents · ${failedTasks.length} task errors`,
+    summary_text: [
+      `MAU (28d): ${mauCurrent.toLocaleString()} / ${mauTarget.toLocaleString()}`,
+      `Agents: ${(state?.agents ?? []).length} configured`,
+      `Tasks: ${(state?.tasks ?? []).length} recent (${failedTasks.length} failed)`,
+      `Tokens Today: ${(usageGlobal?.total_tokens ?? 0).toLocaleString()} / ${budgetTokens.toLocaleString()} ($${(usageGlobal?.est_cost_usd ?? 0).toFixed(3)})`,
+    ].join("\n"),
+    markdown: `# Office Room Brief Report\n\n- **MAU (28d):** ${mauCurrent.toLocaleString()} / ${mauTarget.toLocaleString()}\n- **Tasks:** ${(state?.tasks ?? []).length} recent (${failedTasks.length} failed)`,
+    priority_shift: ceoPace?.recommended_priority_shift ?? "Review agent queues and run Atlas Tick",
+    priorities: [ceoPace?.recommended_priority_shift ?? "Review agent queues and run Atlas Tick"],
+    metrics: {
+      mau_28d: mauCurrent,
+      target_mau: mauTarget,
+      mau_7d_delta_pct: ceoPace?.mau_7d_delta_pct ?? null,
+      days_remaining: ceoPace?.days_remaining ?? 0,
+      daily_pace_gap_to_100k: ceoPace?.daily_pace_gap_to_100k ?? 0,
+      gsc_clicks_7d: 0,
+      ga4_sessions_7d: 0,
+      verified_live_backlinks: 0,
+      onpage_keeps: state?.cycle_scorecard?.by_channel.onpage_seo?.keep ?? 0,
+      onpage_rollbacks: state?.cycle_scorecard?.by_channel.onpage_seo?.rollback ?? 0,
+      total_cycles: state?.cycle_scorecard?.total_cycles ?? 0,
+      emails_sent_7d: 0,
+      replies_received_7d: 0,
+      links_won_7d: 0,
+      bounce_rate_7d: 0,
+      usd_spent_today: usageGlobal?.est_cost_usd ?? 0,
+      usd_daily_cap: state?.usage.daily_usd_cap ?? 2,
+      tokens_used_today: usageGlobal?.total_tokens ?? 0,
+      pending_human_verifications: 0,
+      pending_approvals: 0,
+      active_agents_count: (state?.agents ?? []).filter((a) => a.status !== "idle").length,
+      total_agents_count: (state?.agents ?? []).length,
+      completed_tasks_count: (state?.tasks ?? []).filter((t) => t.status === "completed").length,
+      running_tasks_count: (state?.tasks ?? []).filter((t) => t.status === "running").length,
+      queued_tasks_count: (state?.tasks ?? []).filter((t) => t.status === "queued").length,
+      failed_tasks_count: failedTasks.length,
+      failed_jobs_count: 0,
+    },
+    recent_task_errors: failedTasks.slice(0, 5).map((t) => ({
+      id: t.id,
+      agent_slug: t.assigned_agent_slug,
+      title: t.title,
+      error_message: t.error_message || "Task failed",
+      created_at: t.created_at,
+    })),
+    recent_job_errors: [],
+    latest_logged_report: null,
+    report_logs: [],
+  };
+  const briefReport = state?.brief_report ?? fallbackBriefReport;
+  const totalErrorCount =
+    briefReport.metrics.failed_tasks_count + briefReport.metrics.failed_jobs_count;
 
   return (
     <>
@@ -272,6 +367,14 @@ export function OfficeRoomView({
                   onClick={() => void handleAtlasTick()}
                 />
                 <Button
+                  label={loggingReport ? "Logging..." : "Log & Report"}
+                  icon={<Icon icon={FileText} size="xsm" />}
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={loggingReport}
+                  onClick={() => void handleLogReport()}
+                />
+                <Button
                   label="Refresh"
                   icon={<Icon icon={RefreshCw} size="xsm" />}
                   variant="secondary"
@@ -285,6 +388,194 @@ export function OfficeRoomView({
         content={
           <LayoutContent padding={0}>
             <VStack gap={5}>
+              <Card>
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" width="100%" wrap="wrap" gap={2}>
+                    <HStack gap={2} align="center" wrap="wrap">
+                      <Icon icon={FileText} size="sm" />
+                      <Heading level={3}>Office Brief Report</Heading>
+                      <Badge
+                        label={
+                          briefReport.report_logs.length > 0
+                            ? `${briefReport.report_logs.length} Logged`
+                            : "Live Brief"
+                        }
+                        variant="info"
+                      />
+                      {totalErrorCount > 0 && (
+                        <Badge label={`${totalErrorCount} Errors`} variant="error" />
+                      )}
+                    </HStack>
+                    <HStack gap={2} align="center" wrap="wrap">
+                      <Text type="supporting" color="secondary">
+                        {briefReport.latest_logged_report
+                          ? `Last logged: ${formatTime(briefReport.latest_logged_report.logged_at)}`
+                          : `Updated: ${formatTime(briefReport.generated_at)}`}
+                      </Text>
+                      <Button
+                        label={showFullReportMd ? "Compact Brief" : "Full Report"}
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setShowFullReportMd((v) => !v)}
+                      />
+                      <Button
+                        label={loggingReport ? "Logging..." : "Log & Report"}
+                        icon={<Icon icon={FileText} size="xsm" />}
+                        size="sm"
+                        variant="primary"
+                        isDisabled={loggingReport}
+                        onClick={() => void handleLogReport()}
+                      />
+                    </HStack>
+                  </HStack>
+
+                  {totalErrorCount > 0 && (
+                    <Banner
+                      status="error"
+                      container="section"
+                      title={`${totalErrorCount} Task / Job Error(s) Detected`}
+                      description={
+                        briefReport.recent_task_errors[0]?.error_message ??
+                        briefReport.recent_job_errors[0]?.error_message ??
+                        "Inspect Delegated Tasks or Jobs for full error details."
+                      }
+                    />
+                  )}
+
+                  <Grid columns={{ minWidth: 165, max: 4 }} gap={2}>
+                    <Section variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <Text type="supporting" color="secondary">MAU &amp; Traffic (7d)</Text>
+                        <Text size="sm" weight="semibold">
+                          {briefReport.metrics.mau_28d.toLocaleString()} / {briefReport.metrics.target_mau.toLocaleString()}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {briefReport.metrics.gsc_clicks_7d.toLocaleString()} clicks · {briefReport.metrics.ga4_sessions_7d.toLocaleString()} sessions
+                        </Text>
+                      </VStack>
+                    </Section>
+                    <Section variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <Text type="supporting" color="secondary">Authority &amp; Outreach</Text>
+                        <Text size="sm" weight="semibold">
+                          {briefReport.metrics.verified_live_backlinks} live links · {briefReport.metrics.links_won_7d} won
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {briefReport.metrics.emails_sent_7d} sent · {briefReport.metrics.pending_human_verifications} human gate
+                        </Text>
+                      </VStack>
+                    </Section>
+                    <Section variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <Text type="supporting" color="secondary">Tasks &amp; Closed Loops</Text>
+                        <Text size="sm" weight="semibold">
+                          {briefReport.metrics.completed_tasks_count} done · {briefReport.metrics.failed_tasks_count} failed
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {briefReport.metrics.total_cycles} cycles · {briefReport.metrics.running_tasks_count} running · {briefReport.metrics.queued_tasks_count} queued
+                        </Text>
+                      </VStack>
+                    </Section>
+                    <Section variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <Text type="supporting" color="secondary">LLM Budget Today</Text>
+                        <Text size="sm" weight="semibold">
+                          ${briefReport.metrics.usd_spent_today.toFixed(3)} / ${briefReport.metrics.usd_daily_cap.toFixed(2)}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {briefReport.metrics.tokens_used_today.toLocaleString()} tokens
+                        </Text>
+                      </VStack>
+                    </Section>
+                  </Grid>
+
+                  <CodeBlock
+                    title={showFullReportMd ? "Full Office Brief Report (Markdown)" : "Executive Brief Summary"}
+                    language={showFullReportMd ? "markdown" : "plaintext"}
+                    code={showFullReportMd ? briefReport.markdown : briefReport.summary_text}
+                    hasCopyButton
+                    isWrapped
+                    width="100%"
+                    maxHeight={260}
+                    container="section"
+                  />
+
+                  <HStack gap={3} align="end" wrap="wrap">
+                    <TextInput
+                      label="Manual Log Note (optional)"
+                      placeholder="e.g. Verified backlinks, reviewed task errors, forced snapshot..."
+                      value={reportNote}
+                      onChange={setReportNote}
+                      width="100%"
+                    />
+                    <CheckboxInput
+                      label="Send to Telegram"
+                      value={sendReportTelegram}
+                      onChange={setSendReportTelegram}
+                    />
+                    <Button
+                      label={loggingReport ? "Logging Report..." : "Log & Report Now"}
+                      icon={<Icon icon={FileText} size="xsm" />}
+                      variant="primary"
+                      size="sm"
+                      isDisabled={loggingReport}
+                      onClick={() => void handleLogReport()}
+                    />
+                  </HStack>
+
+                  {briefReport.report_logs.length > 0 && (
+                    <>
+                      <Divider />
+                      <VStack gap={2}>
+                        <Heading level={4}>Recent Logged Reports</Heading>
+                        <Table aria-label="Logged Office Brief Reports" density="compact" dividers="rows">
+                          <TableHeader>
+                            <TableRow isHeaderRow>
+                              <TableHeaderCell>Logged At</TableHeaderCell>
+                              <TableHeaderCell>By</TableHeaderCell>
+                              <TableHeaderCell>Summary / Note</TableHeaderCell>
+                              <TableHeaderCell>Action</TableHeaderCell>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {briefReport.report_logs.slice(0, 5).map((entry) => (
+                              <TableRow key={entry.id}>
+                                <TableCell>
+                                  <Text size="sm" hasTabularNumbers>
+                                    {formatTime(entry.logged_at)}
+                                  </Text>
+                                </TableCell>
+                                <TableCell>
+                                  <Badge label={entry.author} variant="neutral" />
+                                </TableCell>
+                                <TableCell>
+                                  <VStack gap={0.5}>
+                                    <Text size="sm" weight="semibold">{entry.headline}</Text>
+                                    {entry.note && (
+                                      <Text type="supporting" color="secondary">
+                                        Note: {entry.note}
+                                      </Text>
+                                    )}
+                                  </VStack>
+                                </TableCell>
+                                <TableCell>
+                                  <Button
+                                    label="View"
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => setSelectedLoggedReport(entry)}
+                                  />
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </VStack>
+                    </>
+                  )}
+                </VStack>
+              </Card>
+
               {ceoPace && (
                 <Card>
                   <VStack gap={3}>
@@ -437,6 +728,9 @@ export function OfficeRoomView({
                   variant={subtab === "tasks" ? "primary" : "secondary"}
                   onClick={() => setSubtab("tasks")}
                 />
+                {failedTasks.length > 0 && (
+                  <Badge label={`${failedTasks.length} failed`} variant="error" />
+                )}
               </HStack>
 
               {subtab === "scorecard" && (
@@ -756,29 +1050,40 @@ export function OfficeRoomView({
                     ) : (
                       (state?.tasks ?? []).map((t) => (
                         <Card key={t.id}>
-                          <HStack justify="between" align="center" width="100%">
-                            <VStack gap={1}>
-                              <HStack gap={1}>
-                                <Badge label={t.assigned_agent_slug} variant="info" />
-                                <Text size="sm" weight="semibold">
-                                  {t.title}
+                          <VStack gap={2}>
+                            <HStack justify="between" align="center" width="100%">
+                              <VStack gap={1}>
+                                <HStack gap={1}>
+                                  <Badge label={`#${t.id}`} variant="neutral" />
+                                  <Badge label={t.assigned_agent_slug} variant="info" />
+                                  <Text size="sm" weight="semibold">
+                                    {t.title}
+                                  </Text>
+                                </HStack>
+                                <Text type="supporting" color="secondary">
+                                  {t.objective}
                                 </Text>
-                              </HStack>
-                              <Text type="supporting" color="secondary">
-                                {t.objective}
-                              </Text>
-                            </VStack>
-                            <Badge
-                              label={t.status}
-                              variant={
-                                t.status === "completed"
-                                  ? "success"
-                                  : t.status === "failed"
-                                  ? "error"
-                                  : "neutral"
-                              }
-                            />
-                          </HStack>
+                              </VStack>
+                              <Badge
+                                label={t.status}
+                                variant={
+                                  t.status === "completed"
+                                    ? "success"
+                                    : t.status === "failed"
+                                    ? "error"
+                                    : "neutral"
+                                }
+                              />
+                            </HStack>
+                            {t.error_message && (
+                              <Banner
+                                status={t.status === "failed" ? "error" : "warning"}
+                                container="section"
+                                title={t.status === "failed" ? "Task Error" : "Task Deferred"}
+                                description={t.error_message}
+                              />
+                            )}
+                          </VStack>
                         </Card>
                       ))
                     )}
@@ -797,6 +1102,55 @@ export function OfficeRoomView({
         onSaved={() => void loadOffice()}
         onNotify={onNotify}
       />
+
+      <Dialog
+        isOpen={selectedLoggedReport !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedLoggedReport(null);
+        }}
+      >
+        <DialogHeader
+          title={
+            selectedLoggedReport
+              ? `Logged Office Report #${selectedLoggedReport.id}`
+              : "Logged Office Report"
+          }
+        />
+        {selectedLoggedReport && (
+          <VStack gap={3}>
+            <HStack gap={2} wrap="wrap">
+              <Badge label={selectedLoggedReport.author} variant="info" />
+              <Text type="supporting" color="secondary">
+                {formatTime(selectedLoggedReport.logged_at)}
+              </Text>
+              {selectedLoggedReport.snapshot_saved && (
+                <Badge label="Snapshot Saved" variant="success" />
+              )}
+              {selectedLoggedReport.telegram_sent && (
+                <Badge label="Telegram Sent" variant="info" />
+              )}
+            </HStack>
+            {selectedLoggedReport.note && (
+              <Banner
+                status="info"
+                container="section"
+                title="Operator Note"
+                description={selectedLoggedReport.note}
+              />
+            )}
+            <CodeBlock
+              title="Logged Brief Report"
+              language={selectedLoggedReport.markdown ? "markdown" : "plaintext"}
+              code={selectedLoggedReport.markdown || selectedLoggedReport.summary_text}
+              hasCopyButton
+              isWrapped
+              width="100%"
+              maxHeight={420}
+              container="section"
+            />
+          </VStack>
+        )}
+      </Dialog>
 
       <Dialog isOpen={selectedCycle !== null} onOpenChange={(open) => { if (!open) setSelectedCycle(null); }}>
         <DialogHeader

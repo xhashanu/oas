@@ -47,6 +47,7 @@ _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
         "meeting_decision",
         "blocker",
         "cycle_drawback",
+        "office_brief_report",
     ],
     "meeting": [
         "keyword_opportunity",
@@ -57,6 +58,7 @@ _ROLE_CONTEXT_CATEGORIES: dict[str, list[str]] = {
         "meeting_decision",
         "blocker",
         "cycle_drawback",
+        "office_brief_report",
     ],
 }
 

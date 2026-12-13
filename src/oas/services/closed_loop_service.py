@@ -193,6 +193,12 @@ class ClosedLoopService:
     ) -> dict[str, Any]:
         """Capture pre-execution baseline and open a tracked AgentTaskCycle."""
         clean_entity = str(entity_id).strip()
+        if task_id is not None:
+            async with self._uow_factory() as uow:
+                existing_for_task = await uow.agents.get_cycle_by_task(task_id)
+            if existing_for_task is not None and existing_for_task.get("reevaluation_phase") != "closed":
+                return existing_for_task
+
         if channel == "onpage_seo" and enforce_onpage_lock:
             async with self._uow_factory() as uow:
                 if await uow.agents.has_active_onpage_cycle(clean_entity):

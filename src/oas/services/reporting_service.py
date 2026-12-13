@@ -338,12 +338,9 @@ class ReportingService:
             "snapshots_count": len(recent_snapshots),
         }
 
-    async def generate_and_send_daily_ceo_brief(
-        self,
-        *,
-        send_telegram: bool = True,
-    ) -> dict[str, Any]:
-        """Generate the 09:00 IST Daily Growth CEO Brief and optionally dispatch via Telegram."""
+    async def _compile_office_brief_data(self, *, log_limit: int = 10) -> dict[str, Any]:
+        """Compile real-time executive brief data across growth, outreach, agents, and task errors."""
+        generated_at = utcnow()
         digest = (
             await self._orchestrator.get_authority_digest()
             if self._orchestrator is not None
@@ -351,13 +348,24 @@ class ReportingService:
         )
         pace = digest.get("growth_ceo_pace") or {}
         overview = await self.get_overview_metrics(period_days=7)
+        curr = overview.get("current") or {}
         pending = overview.get("pending_actions") or {}
         pending_human = int(pending.get("backlink_needs_human") or 0)
+        pending_approvals = int(pending.get("drafts_awaiting_approval") or 0) + int(
+            pending.get("backlink_pending_approval") or 0
+        )
 
         async with self._uow_factory() as uow:
             w7 = await uow.analytics.aggregate_window(days=7)
             cycle_scorecard = await uow.agents.get_cycle_scorecard_summary()
             usage_today = await uow.agents.get_daily_usage_summary()
+            profiles = await uow.agents.list_profiles()
+            recent_tasks = await uow.agents.list_tasks(limit=100)
+            failed_jobs, failed_jobs_total = await uow.jobs.list_filtered(status="failed", limit=5)
+            dead_jobs, dead_jobs_total = await uow.jobs.list_filtered(status="dead_letter", limit=5)
+            logged_entries = await uow.agents.list_context_entries(
+                categories=["office_brief_report"], limit=max(1, log_limit)
+            )
 
         mau_28d = int(pace.get("current_mau") or 0)
         target_mau = int(pace.get("target_mau") or 100_000)
@@ -371,12 +379,72 @@ class ReportingService:
         onpage_stats = cycle_scorecard.get("by_channel", {}).get("onpage_seo", {})
         onpage_keeps = int(onpage_stats.get("keep") or 0)
         onpage_rollbacks = int(onpage_stats.get("rollback") or 0)
+        total_cycles = int(cycle_scorecard.get("total_cycles") or 0)
         live_backlinks = int(digest.get("verified_live_backlinks") or 0)
         usd_spent = float(usage_today.get("est_cost_usd") or 0.0)
         usd_cap = float(self._settings.llm_daily_usd_cap) if self._settings else 2.0
+        tokens_today = int(usage_today.get("total_tokens") or 0)
         priority_shift = str(
             pace.get("recommended_priority_shift")
             or "Scale high-velocity direct funnels + striking-distance SEO"
+        )
+
+        failed_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "failed")
+        running_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "running")
+        queued_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "queued")
+        completed_tasks_count = sum(1 for t in recent_tasks if t.get("status") == "completed")
+        failed_jobs_count = int(failed_jobs_total) + int(dead_jobs_total)
+        active_agents_count = sum(
+            1 for p in profiles if p.get("status") in {"working", "thinking", "in_meeting"}
+        )
+
+        recent_task_errors = [
+            {
+                "id": int(t["id"]),
+                "agent_slug": str(t.get("assigned_agent_slug") or ""),
+                "title": str(t.get("title") or ""),
+                "error_message": str(t.get("error_message") or "Unknown task error"),
+                "created_at": t.get("created_at"),
+            }
+            for t in recent_tasks
+            if t.get("status") == "failed" or t.get("error_message")
+        ][:5]
+
+        recent_job_errors = [
+            {
+                "id": int(j["id"]),
+                "job_type": str(j.get("job_type") or ""),
+                "status": str(j.get("status") or ""),
+                "error_message": str(j.get("error_message") or "Unknown job error"),
+                "updated_at": j.get("updated_at"),
+            }
+            for j in [*failed_jobs, *dead_jobs]
+        ][:5]
+
+        priorities: list[str] = []
+        if failed_tasks_count > 0 or failed_jobs_count > 0:
+            priorities.append(
+                f"Resolve {failed_tasks_count} failed agent task(s) and {failed_jobs_count} failed background job(s)."
+            )
+        if pending_human > 0:
+            priorities.append(
+                f"Complete {pending_human} live browser verification(s) waiting in Human Gate."
+            )
+        if pending_approvals > 0:
+            priorities.append(f"Review {pending_approvals} pending draft/backlink approval(s).")
+        if priority_shift not in priorities:
+            priorities.append(priority_shift)
+        priorities = priorities[:3]
+
+        emails_sent_7d = int(curr.get("emails_sent") or 0)
+        replies_7d = int(curr.get("replies_received") or 0)
+        links_won_7d = int(curr.get("links_won") or 0)
+        bounce_rate_7d = float(curr.get("bounce_rate") or 0.0)
+
+        headline = (
+            f"MAU {mau_28d:,}/{target_mau:,} · {live_backlinks} live links · "
+            f"{completed_tasks_count} tasks done / {failed_tasks_count} errors · "
+            f"${usd_spent:.3f}/${usd_cap:.2f} today"
         )
 
         lines = [
@@ -384,11 +452,247 @@ class ReportingService:
             f"Sprint Pace: {days_rem}d left | Need +{daily_gap:,.1f} users/day",
             f"7d Traffic: {gsc_clicks_7d:,} GSC clicks | {ga4_sessions_7d:,} GA4 sessions",
             f"Authority: {live_backlinks} verified live links | On-Page: {onpage_keeps} keep / {onpage_rollbacks} rollback",
-            f"Budget: ${usd_spent:.3f} / ${usd_cap:.2f} today",
-            f"Human Gate Queue: {pending_human} Live Browser verification(s)",
+            f"Outreach (7d): {emails_sent_7d} sent | {replies_7d} replies | {links_won_7d} won | {bounce_rate_7d:.1%} bounce",
+            f"Office Ops: {len(profiles)} agents ({active_agents_count} active) | Tasks: {completed_tasks_count} done, {running_tasks_count} running, {queued_tasks_count} queued, {failed_tasks_count} failed | Cycles: {total_cycles}",
+            f"Budget: ${usd_spent:.3f} / ${usd_cap:.2f} today ({tokens_today:,} tokens)",
+            f"Human Gate Queue: {pending_human} Live Browser verification(s) | Pending Approvals: {pending_approvals}",
             f"Priority #1: {priority_shift}",
         ]
         summary_text = "\n".join(lines)
+
+        error_lines = [
+            f"- Task #{err['id']} ({err['agent_slug']}): {str(err['error_message'])[:180]}"
+            for err in recent_task_errors
+        ] + [
+            f"- Job #{err['id']} ({err['job_type']} [{err['status']}]): {str(err['error_message'])[:180]}"
+            for err in recent_job_errors
+        ]
+        error_section = (
+            "\n## Task & Job Errors\n" + "\n".join(error_lines) + "\n"
+            if error_lines
+            else "\n## Task & Job Errors\n- None (all recent agent tasks & jobs healthy)\n"
+        )
+
+        markdown = (
+            f"# Office Room Brief Report ({generated_at.strftime('%Y-%m-%d %H:%M UTC')})\n\n"
+            f"**Headline:** {headline}\n\n"
+            f"## Growth & Traffic\n"
+            f"- **MAU (28d):** {mau_28d:,} / {target_mau:,} ({delta_str} vs 7d ago)\n"
+            f"- **Sprint Pace:** {days_rem}d remaining · Need +{daily_gap:,.1f} users/day\n"
+            f"- **7d Traffic:** {gsc_clicks_7d:,} GSC clicks · {ga4_sessions_7d:,} GA4 sessions\n\n"
+            f"## Authority & Outreach\n"
+            f"- **Verified Live Backlinks:** {live_backlinks}\n"
+            f"- **Closed-Loop Cycles:** {total_cycles} total ({onpage_keeps} on-page keep / {onpage_rollbacks} rollback)\n"
+            f"- **7d Email Outreach:** {emails_sent_7d} sent · {replies_7d} replies · {links_won_7d} wins · {bounce_rate_7d:.1%} bounce\n"
+            f"- **Queues:** {pending_human} human browser handoff(s) · {pending_approvals} pending approval(s)\n\n"
+            f"## Agent Operations & Budget\n"
+            f"- **Agents:** {len(profiles)} total ({active_agents_count} active)\n"
+            f"- **Tasks:** {completed_tasks_count} completed · {running_tasks_count} running · {queued_tasks_count} queued · {failed_tasks_count} failed\n"
+            f"- **LLM Usage Today:** {tokens_today:,} tokens (${usd_spent:.3f} / ${usd_cap:.2f})\n"
+            f"{error_section}\n"
+            f"## Top Priorities\n"
+            + "\n".join(f"{idx}. {p}" for idx, p in enumerate(priorities, start=1))
+        )
+
+        report_logs: list[dict[str, Any]] = []
+        for entry in logged_entries:
+            try:
+                parsed = json.loads(str(entry.get("payload_json") or "{}"))
+            except ValueError:
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            report_logs.append(
+                {
+                    "id": int(entry["id"]),
+                    "author": str(parsed.get("logged_by") or entry.get("author_agent_slug") or "system"),
+                    "headline": str(parsed.get("headline") or entry.get("summary_text") or ""),
+                    "note": parsed.get("note"),
+                    "summary_text": str(parsed.get("summary_text") or entry.get("summary_text") or ""),
+                    "markdown": parsed.get("markdown"),
+                    "telegram_sent": bool(parsed.get("telegram_sent")),
+                    "snapshot_saved": bool(parsed.get("snapshot_saved")),
+                    "logged_at": parsed.get("logged_at") or entry.get("created_at"),
+                }
+            )
+
+        metrics = {
+            "mau_28d": mau_28d,
+            "target_mau": target_mau,
+            "mau_7d_delta_pct": delta_pct,
+            "days_remaining": days_rem,
+            "daily_pace_gap_to_100k": daily_gap,
+            "gsc_clicks_7d": gsc_clicks_7d,
+            "ga4_sessions_7d": ga4_sessions_7d,
+            "verified_live_backlinks": live_backlinks,
+            "onpage_keeps": onpage_keeps,
+            "onpage_rollbacks": onpage_rollbacks,
+            "total_cycles": total_cycles,
+            "emails_sent_7d": emails_sent_7d,
+            "replies_received_7d": replies_7d,
+            "links_won_7d": links_won_7d,
+            "bounce_rate_7d": bounce_rate_7d,
+            "usd_spent_today": usd_spent,
+            "usd_daily_cap": usd_cap,
+            "tokens_used_today": tokens_today,
+            "pending_human_verifications": pending_human,
+            "pending_approvals": pending_approvals,
+            "active_agents_count": active_agents_count,
+            "total_agents_count": len(profiles),
+            "completed_tasks_count": completed_tasks_count,
+            "running_tasks_count": running_tasks_count,
+            "queued_tasks_count": queued_tasks_count,
+            "failed_tasks_count": failed_tasks_count,
+            "failed_jobs_count": failed_jobs_count,
+        }
+
+        return {
+            "generated_at": generated_at.isoformat(),
+            "headline": headline,
+            "summary_text": summary_text,
+            "markdown": markdown,
+            "priority_shift": priority_shift,
+            "priorities": priorities,
+            "metrics": metrics,
+            "recent_task_errors": recent_task_errors,
+            "recent_job_errors": recent_job_errors,
+            "latest_logged_report": report_logs[0] if report_logs else None,
+            "report_logs": report_logs,
+        }
+
+    async def get_office_brief_report(self, *, log_limit: int = 10) -> dict[str, Any]:
+        """Return the always-available Office Room brief report plus recent logged entries."""
+        return await self._compile_office_brief_data(log_limit=log_limit)
+
+    async def log_office_brief_report(
+        self,
+        *,
+        note: str | None = None,
+        send_telegram: bool = False,
+        capture_snapshot: bool = True,
+        actor_id: str = "owner",
+        actor_scope: str = "dashboard:write",
+        correlation_id: str = "office-report",
+    ) -> dict[str, Any]:
+        """Manually log an Office Room brief report to context, snapshot, audit log, and optional Telegram."""
+        clean_note = note.strip() if note and note.strip() else None
+        snapshot_saved = False
+        snapshot_error: str | None = None
+        if capture_snapshot:
+            try:
+                await self.capture_daily_snapshot(
+                    force=True,
+                    actor_id=actor_id,
+                    actor_scope=actor_scope,
+                )
+                snapshot_saved = True
+            except Exception as exc:
+                snapshot_error = str(exc)[:200]
+
+        brief = await self._compile_office_brief_data(log_limit=10)
+        summary_with_note = (
+            f"{brief['summary_text']}\nOperator Note: {clean_note}"
+            if clean_note
+            else str(brief["summary_text"])
+        )
+        markdown_with_note = (
+            f"{brief['markdown']}\n\n## Operator Note\n{clean_note}"
+            if clean_note
+            else str(brief["markdown"])
+        )
+
+        telegram_sent = False
+        if send_telegram and self._telegram is not None and self._telegram.enabled:
+            metrics = brief["metrics"]
+            severity = (
+                "warning"
+                if metrics["failed_tasks_count"] > 0
+                or metrics["failed_jobs_count"] > 0
+                or metrics["pending_human_verifications"] > 0
+                else "info"
+            )
+            telegram_sent = await self._telegram.send_alert(
+                title="OAS Office Room Brief Report",
+                details=summary_with_note,
+                severity=severity,
+            )
+
+        logged_at = utcnow().isoformat()
+        logged_entry: dict[str, Any] | None = None
+        if self._shared_context is not None:
+            summary_line = (
+                f"Office Brief Logged ({actor_id}): {brief['headline']}"
+                + (f" — Note: {clean_note}" if clean_note else "")
+            )
+            logged_entry = await self._shared_context.publish(
+                author_agent_slug="owner",
+                category="office_brief_report",
+                summary_text=summary_line[:500],
+                payload={
+                    "logged_by": actor_id,
+                    "logged_at": logged_at,
+                    "note": clean_note,
+                    "headline": brief["headline"],
+                    "summary_text": summary_with_note,
+                    "markdown": markdown_with_note,
+                    "telegram_sent": telegram_sent,
+                    "snapshot_saved": snapshot_saved,
+                    "snapshot_error": snapshot_error,
+                    "metrics": brief["metrics"],
+                },
+                importance=9,
+                ttl_hours=None,
+            )
+
+        async with self._uow_factory() as uow:
+            await uow.audit.record(
+                correlation_id=correlation_id,
+                actor_id=actor_id,
+                actor_scope=actor_scope,
+                action="office.brief_logged",
+                entity_type="office_brief_report",
+                entity_id=logged_entry["id"] if logged_entry else 0,
+                after={
+                    "headline": brief["headline"],
+                    "note": clean_note,
+                    "telegram_sent": telegram_sent,
+                    "snapshot_saved": snapshot_saved,
+                },
+            )
+            await uow.commit()
+
+        refreshed = await self._compile_office_brief_data(log_limit=10)
+        return {
+            "logged_entry": logged_entry,
+            "telegram_sent": telegram_sent,
+            "snapshot_saved": snapshot_saved,
+            "snapshot_error": snapshot_error,
+            "brief_report": refreshed,
+        }
+
+    async def generate_and_send_daily_ceo_brief(
+        self,
+        *,
+        send_telegram: bool = True,
+    ) -> dict[str, Any]:
+        """Generate the 09:00 IST Daily Growth CEO Brief and optionally dispatch via Telegram."""
+        brief = await self._compile_office_brief_data(log_limit=5)
+        m = brief["metrics"]
+        mau_28d = int(m["mau_28d"])
+        target_mau = int(m["target_mau"])
+        delta_pct = m["mau_7d_delta_pct"]
+        daily_gap = float(m["daily_pace_gap_to_100k"])
+        days_rem = int(m["days_remaining"])
+        gsc_clicks_7d = int(m["gsc_clicks_7d"])
+        ga4_sessions_7d = int(m["ga4_sessions_7d"])
+        onpage_keeps = int(m["onpage_keeps"])
+        onpage_rollbacks = int(m["onpage_rollbacks"])
+        live_backlinks = int(m["verified_live_backlinks"])
+        usd_spent = float(m["usd_spent_today"])
+        usd_cap = float(m["usd_daily_cap"])
+        pending_human = int(m["pending_human_verifications"])
+        priority_shift = str(brief["priority_shift"])
+        summary_text = str(brief["summary_text"])
 
         telegram_sent = False
         if send_telegram and self._telegram is not None and self._telegram.enabled:
@@ -413,6 +717,24 @@ class ReportingService:
                 },
                 importance=8,
                 ttl_hours=24,
+            )
+            await self._shared_context.publish(
+                author_agent_slug="atlas",
+                category="office_brief_report",
+                summary_text=f"Daily CEO Brief: {brief['headline']}",
+                payload={
+                    "logged_by": "atlas",
+                    "logged_at": utcnow().isoformat(),
+                    "note": "Daily CEO Brief",
+                    "headline": brief["headline"],
+                    "summary_text": summary_text,
+                    "markdown": brief["markdown"],
+                    "telegram_sent": telegram_sent,
+                    "snapshot_saved": False,
+                    "metrics": m,
+                },
+                importance=8,
+                ttl_hours=None,
             )
 
         return {

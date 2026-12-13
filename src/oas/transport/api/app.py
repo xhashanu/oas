@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from oas.config import Settings, get_settings
 from oas.container import ServiceContainer, build_container
+from oas.db.migrate import ensure_database_migrated
 from oas.domain.errors import (
     BrowserBusyHumanError,
     ConflictError,
@@ -77,6 +79,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if cfg.env != "test":
+            await asyncio.to_thread(ensure_database_migrated, cfg.database_url)
         owns_container = container is None
         app_container = container or build_container(cfg)
         app.state.container = app_container

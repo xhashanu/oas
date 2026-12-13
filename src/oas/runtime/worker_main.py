@@ -7,6 +7,7 @@ import signal
 
 from oas.config import get_settings
 from oas.container import build_container
+from oas.db.migrate import ensure_database_migrated
 from oas.observability import configure_logging, get_logger
 from oas.runtime.worker import WorkerRuntime
 
@@ -16,6 +17,8 @@ logger = get_logger(__name__)
 async def _run_worker_forever(concurrency: int) -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_output=settings.env == "prod")
+    if settings.env != "test":
+        await asyncio.to_thread(ensure_database_migrated, settings.database_url)
     container = build_container(settings, can_spawn_local_browser=False)
     runtime = WorkerRuntime(container, concurrency=concurrency)
     stop_event = asyncio.Event()

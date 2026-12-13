@@ -2352,6 +2352,19 @@ export const api = {
 
   getGrowthCeoDigest: () => request<Record<string, unknown>>("/agents/digest"),
 
+  getOfficeReport: (limit = 10) =>
+    request<OfficeBriefReport>(`/agents/report?limit=${limit}`),
+
+  logOfficeReport: (body?: {
+    note?: string;
+    send_telegram?: boolean;
+    capture_snapshot?: boolean;
+  }) =>
+    request<LogOfficeReportResponse>("/agents/report", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+
   triggerDailyCeoBrief: (sendTelegram = true) =>
     request<Record<string, unknown>>(`/agents/ceo-brief?send_telegram=${sendTelegram}`, {
       method: "POST",
@@ -3124,6 +3137,86 @@ export interface GrowthCeoPaceDigest {
   recommended_priority_shift: string;
 }
 
+export interface OfficeBriefReportMetrics {
+  mau_28d: number;
+  target_mau: number;
+  mau_7d_delta_pct: number | null;
+  days_remaining: number;
+  daily_pace_gap_to_100k: number;
+  gsc_clicks_7d: number;
+  ga4_sessions_7d: number;
+  verified_live_backlinks: number;
+  onpage_keeps: number;
+  onpage_rollbacks: number;
+  total_cycles: number;
+  emails_sent_7d: number;
+  replies_received_7d: number;
+  links_won_7d: number;
+  bounce_rate_7d: number;
+  usd_spent_today: number;
+  usd_daily_cap: number;
+  tokens_used_today: number;
+  pending_human_verifications: number;
+  pending_approvals: number;
+  active_agents_count: number;
+  total_agents_count: number;
+  completed_tasks_count: number;
+  running_tasks_count: number;
+  queued_tasks_count: number;
+  failed_tasks_count: number;
+  failed_jobs_count: number;
+}
+
+export interface OfficeBriefTaskErrorItem {
+  id: number;
+  agent_slug: string;
+  title: string;
+  error_message: string;
+  created_at: string;
+}
+
+export interface OfficeBriefJobErrorItem {
+  id: number;
+  job_type: string;
+  status: string;
+  error_message: string;
+  updated_at: string;
+}
+
+export interface OfficeBriefReportLogItem {
+  id: number;
+  author: string;
+  headline: string;
+  note: string | null;
+  summary_text: string;
+  markdown: string | null;
+  telegram_sent: boolean;
+  snapshot_saved: boolean;
+  logged_at: string;
+}
+
+export interface OfficeBriefReport {
+  generated_at: string;
+  headline: string;
+  summary_text: string;
+  markdown: string;
+  priority_shift: string;
+  priorities: string[];
+  metrics: OfficeBriefReportMetrics;
+  recent_task_errors: OfficeBriefTaskErrorItem[];
+  recent_job_errors: OfficeBriefJobErrorItem[];
+  latest_logged_report: OfficeBriefReportLogItem | null;
+  report_logs: OfficeBriefReportLogItem[];
+}
+
+export interface LogOfficeReportResponse {
+  logged_entry: SharedContextItem | null;
+  telegram_sent: boolean;
+  snapshot_saved: boolean;
+  snapshot_error: string | null;
+  brief_report: OfficeBriefReport;
+}
+
 export interface OfficeRoomStateResponse {
   agents: AgentProfileItem[];
   tasks: AgentTaskItem[];
@@ -3132,6 +3225,7 @@ export interface OfficeRoomStateResponse {
   cycles?: AgentTaskCycleItem[];
   cycle_scorecard?: CycleScorecardSummary;
   ceo_pace?: GrowthCeoPaceDigest | null;
+  brief_report?: OfficeBriefReport | null;
   usage: {
     global: {
       input_tokens: number;

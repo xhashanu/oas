@@ -483,10 +483,10 @@ if [ ! -x "$VENV_PY" ] || [ "$DEPS_CHANGED" -eq 1 ] || [ "$FORCE_DEPLOY" -eq 1 ]
   if [ "$INSTALL_PLAYWRIGHT_ON_CHANGE" = "1" ] && { [ ! -d "$DEPLOY_DIR/vendor/ms-playwright" ] || [ -z "$(ls -A "$DEPLOY_DIR/vendor/ms-playwright" 2>/dev/null)" ] || ! git diff --quiet "$PREV_SHA" "$TARGET_SHA" -- vendor/vendor-lock.json 2>/dev/null; }; then
     PLAYWRIGHT_BROWSERS_PATH="$DEPLOY_DIR/vendor/ms-playwright" "$VENV_PY" -m playwright install chromium
   fi
-else
-  log "Running Alembic database migrations..."
-  "$VENV_OAS" db upgrade
 fi
+
+log "Ensuring Alembic database migrations are at head..."
+"$VENV_OAS" db upgrade
 
 restart_services
 verify_health

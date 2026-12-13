@@ -18,6 +18,7 @@ from cryptography.fernet import Fernet
 
 from oas.config import get_settings
 from oas.db.engine import create_db_engine, create_session_factory
+from oas.db.migrate import ensure_database_migrated
 from oas.db.uow import AsyncUnitOfWork
 from oas.observability import configure_logging, get_logger
 
@@ -218,6 +219,8 @@ def run_api(
 
     settings = get_settings()
     configure_logging(settings.log_level, json_output=settings.env == "prod")
+    if settings.env != "test":
+        ensure_database_migrated(settings.database_url)
     get_logger(__name__).info("starting_api", host=host or settings.api_host, port=port or settings.api_port)
     uvicorn.run(
         "oas.transport.api.app:create_app",
@@ -272,6 +275,8 @@ def run_scheduler(
 
     settings = get_settings()
     configure_logging(settings.log_level, json_output=settings.env == "prod")
+    if settings.env != "test":
+        ensure_database_migrated(settings.database_url)
     parsed_at = datetime.fromisoformat(at) if at else None
 
     async def _run() -> dict[str, object] | None:
@@ -325,6 +330,8 @@ def run_dev(
 
     settings = get_settings()
     configure_logging(settings.log_level, json_output=False)
+    if settings.env != "test":
+        ensure_database_migrated(settings.database_url)
     get_logger(__name__).info(
         "starting_dev_embedded",
         host=host or settings.api_host,

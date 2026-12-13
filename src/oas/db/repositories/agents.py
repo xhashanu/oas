@@ -307,10 +307,18 @@ class AgentRepository:
     ) -> dict[str, Any] | None:
         values: dict[str, Any] = {"status": status}
         now = utcnow()
-        if status == "running":
+        if status == "queued":
+            values["started_at"] = None
+            values["completed_at"] = None
+        elif status == "running":
             values["started_at"] = now
-        if status in {"completed", "failed", "waiting_human"}:
+            values["completed_at"] = None
+            if error_message is None:
+                values["error_message"] = None
+        elif status in {"completed", "failed", "waiting_human"}:
             values["completed_at"] = now
+            if status == "completed" and error_message is None:
+                values["error_message"] = None
         if output_json is not None:
             values["output_json"] = output_json
         if error_message is not None:
@@ -703,6 +711,17 @@ class AgentRepository:
     async def get_cycle(self, cycle_id: int) -> dict[str, Any] | None:
         row = (
             await self._s.execute(select(AgentTaskCycle).where(AgentTaskCycle.id == cycle_id))
+        ).scalar_one_or_none()
+        return _cycle_dict(row) if row is not None else None
+
+    async def get_cycle_by_task(self, task_id: int) -> dict[str, Any] | None:
+        row = (
+            await self._s.execute(
+                select(AgentTaskCycle)
+                .where(AgentTaskCycle.task_id == task_id)
+                .order_by(AgentTaskCycle.id.desc())
+                .limit(1)
+            )
         ).scalar_one_or_none()
         return _cycle_dict(row) if row is not None else None
 
